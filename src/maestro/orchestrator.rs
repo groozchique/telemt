@@ -445,6 +445,12 @@ async fn run_bootstrapped(
     // The watch channel owns the published config. Release its startup source
     // before waiting for shutdown, including when the API is disabled.
     drop(runtime.config);
+    let limiter = Arc::clone(&active_runtime.load().proxy_shared.traffic_limiter);
+    process_control_plane
+        .spawn(limiter.run_cidr_cleanup())
+        .map_err(|_| {
+            std::io::Error::other("process control-plane closed during limiter startup")
+        })?;
 
     runtime_watch_tx.send_replace(Some(active_runtime.load_full().watch_state()));
     active_runtime_tx.send_replace(Some(active_runtime.clone()));
