@@ -382,3 +382,6 @@ async fn quiesce_exits_when_pending_reservation_is_dropped_without_commit() {
     assert_eq!(control.in_progress().await, None);
     runtime.stop_sessions().await;
 }
+
+#[path = "reload_supervisor_replay_tests.rs"]
+mod replay_tests;
