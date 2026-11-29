@@ -375,6 +375,8 @@ mod tests {
     use crate::transport::ListenOptions;
     use tokio::net::{TcpListener, TcpStream};
 
+    mod permit_wait;
+
     fn listener_config(addr: SocketAddr) -> ListenerConfig {
         ListenerConfig {
             ip: addr.ip(),
