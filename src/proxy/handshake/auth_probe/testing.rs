@@ -38,6 +38,16 @@ pub(crate) fn clear_auth_probe_state_for_testing_in_shared(shared: &ProxySharedS
             shared.handshake.auth_probe_saturation.clear_poison();
         }
     }
+    match shared.handshake.expensive_invalid_scan_burst.lock() {
+        Ok(mut burst) => {
+            *burst = None;
+        }
+        Err(poisoned) => {
+            let mut burst = poisoned.into_inner();
+            *burst = None;
+            shared.handshake.expensive_invalid_scan_burst.clear_poison();
+        }
+    }
 }
 
 /// Inserts one fixture entry while preserving exact registry capacity accounting.

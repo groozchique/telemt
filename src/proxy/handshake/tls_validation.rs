@@ -234,7 +234,10 @@ pub(super) async fn validate_tls_client(
                 validation_checks,
                 overload,
             );
-            auth_probe_record_failure_in(shared, peer.ip(), failure_now);
+            // Do not penalize a peer's fail streak when overload budget stopped validation early.
+            if !budget_exhausted {
+                auth_probe_record_failure_in(shared, peer.ip(), failure_now);
+            }
             maybe_apply_server_hello_delay(config).await;
             debug!(
                 peer = %peer,

@@ -1342,11 +1342,12 @@ async fn tls_expensive_invalid_scan_activates_saturation_budget() {
     let rng = SecureRandom::new();
     let shared = ProxySharedState::new();
     let attacker_secret = [0xEFu8; 16];
-    let handshake = make_valid_tls_handshake(&attacker_secret, 0);
+    let invalid_handshake = make_valid_tls_handshake(&attacker_secret, 0);
 
+    // Single stray expensive invalid scan must not activate global saturation.
     let first_peer: SocketAddr = "198.51.100.214:44326".parse().unwrap();
     let first = handle_tls_handshake_with_shared(
-        &handshake,
+        &invalid_handshake,
         tokio::io::empty(),
         tokio::io::sink(),
         first_peer,
@@ -1363,8 +1364,8 @@ async fn tls_expensive_invalid_scan_activates_saturation_budget() {
         auth_probe_saturation_state_for_testing_in_shared(shared.as_ref())
             .lock()
             .unwrap()
-            .is_some(),
-        "expensive invalid scan must activate global saturation"
+            .is_none(),
+        "single expensive invalid scan must not activate global saturation"
     );
     assert_eq!(
         shared
@@ -1372,7 +1373,65 @@ async fn tls_expensive_invalid_scan_activates_saturation_budget() {
             .auth_expensive_checks_total
             .load(Ordering::Relaxed),
         80,
-        "first invalid probe preserves full first-hit compatibility before enabling saturation"
+        "first invalid probe preserves full scan depth before burst threshold"
+    );
+
+    // A legitimate user on a new IP/prefix must still authenticate with zero budget exhaustion.
+    let legit_secret = 80u128.to_be_bytes();
+    let legit_handshake = make_valid_tls_handshake(&legit_secret, 0);
+    let legit_peer: SocketAddr = "203.0.113.10:44326".parse().unwrap();
+    let legit = handle_tls_handshake_with_shared(
+        &legit_handshake,
+        tokio::io::empty(),
+        tokio::io::sink(),
+        legit_peer,
+        &config,
+        &replay_checker,
+        &rng,
+        None,
+        shared.as_ref(),
+    )
+    .await;
+
+    assert!(
+        matches!(legit, HandshakeResult::Success(_)),
+        "legitimate user on a new IP must authenticate after a single stray invalid scan"
+    );
+    assert_eq!(
+        shared
+            .handshake
+            .auth_budget_exhausted_total
+            .load(Ordering::Relaxed),
+        0,
+        "single stray invalid scan must not trigger overload budget exhaustion"
+    );
+
+    // Complete a burst of EXPENSIVE_INVALID_SCAN_BURST_THRESHOLD scans within 1 second.
+    for burst_idx in 1..EXPENSIVE_INVALID_SCAN_BURST_THRESHOLD {
+        let peer: SocketAddr = format!("198.51.100.{}:44326", 215 + burst_idx)
+            .parse()
+            .unwrap();
+        let res = handle_tls_handshake_with_shared(
+            &invalid_handshake,
+            tokio::io::empty(),
+            tokio::io::sink(),
+            peer,
+            &config,
+            &replay_checker,
+            &rng,
+            None,
+            shared.as_ref(),
+        )
+        .await;
+        assert!(matches!(res, HandshakeResult::BadClient { .. }));
+    }
+
+    assert!(
+        auth_probe_saturation_state_for_testing_in_shared(shared.as_ref())
+            .lock()
+            .unwrap()
+            .is_some(),
+        "burst of expensive invalid scans must activate global saturation"
     );
 
     {
@@ -1383,12 +1442,16 @@ async fn tls_expensive_invalid_scan_activates_saturation_budget() {
         state.blocked_until = Instant::now() + Duration::from_millis(200);
     }
 
-    let second_peer: SocketAddr = "198.51.100.215:44326".parse().unwrap();
-    let second = handle_tls_handshake_with_shared(
-        &handshake,
+    let checks_before_capped = shared
+        .handshake
+        .auth_expensive_checks_total
+        .load(Ordering::Relaxed);
+    let capped_peer: SocketAddr = "198.51.100.225:44326".parse().unwrap();
+    let capped = handle_tls_handshake_with_shared(
+        &invalid_handshake,
         tokio::io::empty(),
         tokio::io::sink(),
-        second_peer,
+        capped_peer,
         &config,
         &replay_checker,
         &rng,
@@ -1397,22 +1460,113 @@ async fn tls_expensive_invalid_scan_activates_saturation_budget() {
     )
     .await;
 
-    assert!(matches!(second, HandshakeResult::BadClient { .. }));
+    assert!(matches!(capped, HandshakeResult::BadClient { .. }));
     assert_eq!(
         shared
             .handshake
             .auth_budget_exhausted_total
             .load(Ordering::Relaxed),
         1,
-        "second invalid probe must be capped by overload budget"
+        "follow-up invalid probe under saturation must be capped by overload budget"
     );
     assert_eq!(
         shared
             .handshake
             .auth_expensive_checks_total
-            .load(Ordering::Relaxed),
-        80 + OVERLOAD_CANDIDATE_BUDGET_UNHINTED as u64,
+            .load(Ordering::Relaxed)
+            - checks_before_capped,
+        OVERLOAD_CANDIDATE_BUDGET_UNHINTED as u64,
         "saturation budget must bound follow-up invalid scans"
+    );
+    assert!(
+        auth_probe_state_for_testing_in_shared(shared.as_ref())
+            .get(&capped_peer.ip())
+            .is_none(),
+        "peer rejected due to budget_exhausted must not be recorded in auth_probe"
+    );
+}
+
+#[test]
+fn auth_probe_saturation_streak_resets_after_quiet_interval() {
+    let shared = ProxySharedState::new();
+    clear_auth_probe_state_for_testing_in_shared(shared.as_ref());
+
+    let base = Instant::now();
+    auth_probe_note_saturation_in(shared.as_ref(), base);
+    for step in 1..=6u64 {
+        auth_probe_note_saturation_in(shared.as_ref(), base + Duration::from_secs(step));
+    }
+
+    let escalated_streak = auth_probe_saturation_state_lock_for_testing_in_shared(shared.as_ref())
+        .expect("saturation state must be active")
+        .fail_streak;
+    assert_eq!(
+        escalated_streak,
+        AUTH_PROBE_BACKOFF_START_FAILS + 6,
+        "repeated saturation notes within reset window must escalate fail_streak"
+    );
+
+    let after_quiet = base
+        + Duration::from_secs(6)
+        + Duration::from_secs(AUTH_PROBE_SATURATION_STREAK_RESET_SECS + 1);
+    auth_probe_note_saturation_in(shared.as_ref(), after_quiet);
+
+    let reset_state = auth_probe_saturation_state_lock_for_testing_in_shared(shared.as_ref())
+        .expect("saturation state must remain present after quiet reset");
+    assert_eq!(
+        reset_state.fail_streak, AUTH_PROBE_BACKOFF_START_FAILS,
+        "saturation fail_streak must reset after quiet interval"
+    );
+    assert_eq!(reset_state.last_seen, after_quiet);
+    assert_eq!(
+        reset_state.blocked_until,
+        after_quiet + auth_probe_backoff(AUTH_PROBE_BACKOFF_START_FAILS)
+    );
+}
+
+#[test]
+fn auth_probe_expensive_invalid_scan_burst_window_resets() {
+    let shared = ProxySharedState::new();
+    clear_auth_probe_state_for_testing_in_shared(shared.as_ref());
+
+    let base = Instant::now();
+    for step in 0..(EXPENSIVE_INVALID_SCAN_BURST_THRESHOLD - 1) {
+        auth_probe_note_expensive_invalid_scan_in(
+            shared.as_ref(),
+            base + Duration::from_millis(u64::from(step) * 100),
+            EXPENSIVE_INVALID_SCAN_SATURATION_THRESHOLD,
+            false,
+        );
+    }
+    assert!(
+        auth_probe_saturation_state_lock_for_testing_in_shared(shared.as_ref()).is_none(),
+        "sub-threshold scans must not activate saturation"
+    );
+
+    // Advance past the burst window; counter resets instead of carrying over.
+    let next_window = base + Duration::from_secs(EXPENSIVE_INVALID_SCAN_BURST_WINDOW_SECS);
+    auth_probe_note_expensive_invalid_scan_in(
+        shared.as_ref(),
+        next_window,
+        EXPENSIVE_INVALID_SCAN_SATURATION_THRESHOLD,
+        false,
+    );
+    assert!(
+        auth_probe_saturation_state_lock_for_testing_in_shared(shared.as_ref()).is_none(),
+        "expired burst window must reset count before triggering saturation"
+    );
+
+    for step in 1..EXPENSIVE_INVALID_SCAN_BURST_THRESHOLD {
+        auth_probe_note_expensive_invalid_scan_in(
+            shared.as_ref(),
+            next_window + Duration::from_millis(u64::from(step) * 100),
+            EXPENSIVE_INVALID_SCAN_SATURATION_THRESHOLD,
+            false,
+        );
+    }
+    assert!(
+        auth_probe_saturation_state_lock_for_testing_in_shared(shared.as_ref()).is_some(),
+        "reaching burst threshold within fresh window must activate saturation"
     );
 }
 

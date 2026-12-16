@@ -188,8 +188,8 @@ pub(super) fn auth_probe_note_saturation_in(shared: &ProxySharedState, now: Inst
 
     match guard.as_mut() {
         Some(state)
-            if now.duration_since(state.last_seen)
-                <= Duration::from_secs(AUTH_PROBE_TRACK_RETENTION_SECS) =>
+            if now.saturating_duration_since(state.last_seen)
+                <= Duration::from_secs(AUTH_PROBE_SATURATION_STREAK_RESET_SECS) =>
         {
             state.fail_streak = state.fail_streak.saturating_add(1);
             state.last_seen = now;
@@ -216,7 +216,32 @@ pub(super) fn auth_probe_note_expensive_invalid_scan_in(
         return;
     }
 
-    auth_probe_note_saturation_in(shared, now);
+    // Require a burst within a short window so a single stray scan cannot
+    // trip global saturation when >=64 users are configured.
+    let window = Duration::from_secs(EXPENSIVE_INVALID_SCAN_BURST_WINDOW_SECS);
+    let triggered = {
+        let mut guard = shared
+            .handshake
+            .expensive_invalid_scan_burst
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = match *guard {
+            Some((window_start, count)) if now.saturating_duration_since(window_start) < window => {
+                let next = count.saturating_add(1);
+                *guard = Some((window_start, next));
+                next
+            }
+            _ => {
+                *guard = Some((now, 1));
+                1
+            }
+        };
+        count >= EXPENSIVE_INVALID_SCAN_BURST_THRESHOLD
+    };
+
+    if triggered {
+        auth_probe_note_saturation_in(shared, now);
+    }
 }
 
 pub(super) fn auth_probe_record_failure_in(
