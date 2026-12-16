@@ -51,7 +51,11 @@ impl ApiEventStore {
             .as_secs();
         let mut context = context.into();
         if context.len() > 256 {
-            context.truncate(256);
+            let mut end = 256;
+            while !context.is_char_boundary(end) {
+                end -= 1;
+            }
+            context.truncate(end);
         }
 
         let mut guard = self.inner.lock().expect("api event store mutex poisoned");
@@ -86,5 +90,35 @@ impl ApiEventStore {
             dropped_total: guard.dropped_total,
             events: items,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ApiEventStore;
+
+    #[test]
+    fn record_truncates_utf8_on_char_boundary_and_preserves_short_ascii() {
+        let store = ApiEventStore::new(16);
+
+        let cyrillic = "я".repeat(200);
+        store.record("cyrillic", cyrillic);
+
+        let split_cyrillic = format!("{}яx", "a".repeat(255));
+        store.record("split_cyrillic", split_cyrillic);
+
+        let short_ascii = "a".repeat(256);
+        store.record("ascii", short_ascii.clone());
+
+        let snap = store.snapshot(16);
+        assert_eq!(snap.events.len(), 3);
+
+        assert_eq!(snap.events[0].context, "я".repeat(128));
+        assert!(snap.events[0].context.len() <= 256);
+
+        assert_eq!(snap.events[1].context, "a".repeat(255));
+        assert!(snap.events[1].context.len() <= 256);
+
+        assert_eq!(snap.events[2].context, short_ascii);
     }
 }
