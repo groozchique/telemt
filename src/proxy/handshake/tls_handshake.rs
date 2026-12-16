@@ -237,6 +237,21 @@ where
         }
     }
 
+    if client_sni.is_none()
+        && !config.censorship.tls_domain.is_empty()
+        && matches!(
+            config.censorship.unknown_sni_action,
+            UnknownSniAction::RejectHandshake | UnknownSniAction::Mask
+        )
+    {
+        debug!(
+            peer = %peer,
+            unknown_sni_action = ?config.censorship.unknown_sni_action,
+            "TLS ClientHello without SNI routed to masking without auth scan"
+        );
+        return HandshakeResult::BadClient { reader, writer };
+    }
+
     let Some(validation) = tls_validation::validate_tls_client(
         handshake,
         peer,

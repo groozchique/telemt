@@ -1211,6 +1211,84 @@ async fn tls_missing_sni_keeps_legacy_auth_path() {
 }
 
 #[tokio::test]
+async fn tls_missing_sni_skips_auth_scan_under_reject_handshake_and_mask() {
+    use tokio::io::{AsyncReadExt, duplex};
+
+    for action in [UnknownSniAction::RejectHandshake, UnknownSniAction::Mask] {
+        let mut config = ProxyConfig::default();
+        config.access.users.clear();
+        config.access.ignore_time_skew = true;
+        config.censorship.unknown_sni_action = action;
+        assert!(
+            !config.censorship.tls_domain.is_empty(),
+            "test requires non-empty tls_domain"
+        );
+        for idx in 0..80u8 {
+            config.access.users.insert(
+                format!("user-{idx}"),
+                format!("{:032x}", u128::from(idx) + 1),
+            );
+        }
+        config.rebuild_runtime_user_auth().unwrap();
+
+        let replay_checker = ReplayChecker::new(128, Duration::from_secs(60));
+        let rng = SecureRandom::new();
+        let shared = ProxySharedState::new();
+        let attacker_secret = [0xEEu8; 16];
+        let handshake = make_valid_tls_handshake(&attacker_secret, 0);
+
+        for burst_idx in 0..EXPENSIVE_INVALID_SCAN_BURST_THRESHOLD {
+            let peer: SocketAddr = format!("198.51.100.{}:44326", 193 + burst_idx)
+                .parse()
+                .unwrap();
+            let (server_side, mut peer_side) = duplex(256);
+            let (server_read, server_write) = tokio::io::split(server_side);
+
+            let result = handle_tls_handshake_with_shared(
+                &handshake,
+                server_read,
+                server_write,
+                peer,
+                &config,
+                &replay_checker,
+                &rng,
+                None,
+                shared.as_ref(),
+            )
+            .await;
+
+            assert!(
+                matches!(result, HandshakeResult::BadClient { .. }),
+                "SNI-less ClientHello under {action:?} must route to masking"
+            );
+            drop(result);
+            let mut written = Vec::new();
+            peer_side.read_to_end(&mut written).await.unwrap();
+            assert!(
+                written.is_empty(),
+                "SNI-less early mask path under {action:?} must not write bytes before masking backend"
+            );
+        }
+
+        assert_eq!(
+            shared
+                .handshake
+                .auth_expensive_checks_total
+                .load(Ordering::Relaxed),
+            0,
+            "SNI-less ClientHello under {action:?} must not run secret validation scans"
+        );
+        assert!(
+            auth_probe_saturation_state_for_testing_in_shared(shared.as_ref())
+                .lock()
+                .unwrap()
+                .is_none(),
+            "SNI-less ClientHello burst under {action:?} must not activate saturation"
+        );
+    }
+}
+
+#[tokio::test]
 async fn tls_runtime_snapshot_updates_sticky_and_recent_hints() {
     let secret = [0x5Au8; 16];
     let mut config = test_config_with_secret_hex("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a");
