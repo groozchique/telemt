@@ -35,9 +35,11 @@
 //! may still work.
 
 use bytes::{Bytes, BytesMut};
+use rand::RngExt;
 use std::io::{self, Error, ErrorKind, Result};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 use super::state::{HeaderBuffer, StreamState, YieldBuffer};
@@ -61,6 +63,76 @@ const MAX_PENDING_WRITE: usize = 64 * 1024;
 
 /// Maximum record buffer capacity retained between writes.
 const MAX_RETAINED_RECORD_CAPACITY: usize = 2 * (TLS_HEADER_SIZE + MAX_TLS_PAYLOAD);
+
+// Dynamic Record Sizing (DRS) parameters matching teleproxy slow-start -> accel -> max ramp.
+const DRS_PHASE1_END: u32 = 40;
+const DRS_PHASE2_END: u32 = 60;
+const DRS_SIZE_START: usize = 1450;
+const DRS_SIZE_ACCEL: usize = 4096;
+const DRS_SIZE_MAX: usize = 16144;
+const DRS_NOISE_OFFSET: usize = 100;
+const DRS_MIN_RECORD_SIZE: usize = 64;
+const DRS_RESET_AFTER: Duration = Duration::from_secs(1);
+const DRS_FALLBACK_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// Inline per-connection Dynamic Record Sizing state (zero allocations, zero locks).
+#[derive(Debug, Clone, Copy)]
+struct DrsState {
+    record_index: u32,
+    last_record_at: Option<Instant>,
+    rng_state: u64,
+}
+
+impl DrsState {
+    fn new() -> Self {
+        Self::with_seed(rand::rng().random::<u64>())
+    }
+
+    fn with_seed(seed: u64) -> Self {
+        Self {
+            record_index: 0,
+            last_record_at: None,
+            rng_state: if seed == 0 { DRS_FALLBACK_SEED } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn next_max_record_size(&mut self, now: Instant) -> usize {
+        if self
+            .last_record_at
+            .is_some_and(|last| now.saturating_duration_since(last) > DRS_RESET_AFTER)
+        {
+            self.record_index = 0;
+        }
+
+        let base = if self.record_index < DRS_PHASE1_END {
+            DRS_SIZE_START
+        } else if self.record_index < DRS_PHASE2_END {
+            DRS_SIZE_ACCEL
+        } else {
+            DRS_SIZE_MAX
+        };
+
+        let noise_span = (2 * DRS_NOISE_OFFSET + 1) as u64;
+        let noise = (self.next_u64() % noise_span) as usize;
+        let sized = base
+            .saturating_add(noise)
+            .saturating_sub(DRS_NOISE_OFFSET)
+            .clamp(DRS_MIN_RECORD_SIZE, MAX_TLS_PAYLOAD);
+
+        self.record_index = self.record_index.saturating_add(1);
+        self.last_record_at = Some(now);
+        sized
+    }
+}
 
 // ============= TLS Record Types =============
 
@@ -672,14 +744,14 @@ impl StreamState for TlsWriterState {
 
 /// Writer that wraps bytes into TLS 1.3 Application Data records.
 ///
-/// We chunk outgoing data into records of <= MAX_TLS_CIPHERTEXT_SIZE payload bytes.
-/// We do not try to mimic AEAD overhead on the wire; Telegram clients accept it.
-/// If you want to be more camouflage-accurate later, you could add optional padding
-/// to produce records sized closer to MAX_TLS_CIPHERTEXT_SIZE.
+/// Outgoing data is chunked with always-on Dynamic Record Sizing (DRS),
+/// ramping record payload limits from MTU-sized slow-start through an
+/// intermediate step up to near `MAX_TLS_CIPHERTEXT_SIZE`.
 pub struct FakeTlsWriter<W> {
     upstream: W,
     state: TlsWriterState,
     record_buffer: BytesMut,
+    drs: DrsState,
 }
 
 impl<W> FakeTlsWriter<W> {
@@ -688,6 +760,7 @@ impl<W> FakeTlsWriter<W> {
             upstream,
             state: TlsWriterState::Idle,
             record_buffer: BytesMut::new(),
+            drs: DrsState::new(),
         }
     }
 
@@ -839,15 +912,22 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FakeTlsWriter<W> {
             return Poll::Ready(Ok(0));
         }
 
-        // Chunk to maximum TLS payload size
-        let chunk_size = buf.len().min(MAX_TLS_PAYLOAD);
+        // Dynamic Record Sizing: ramp record payload limits across slow-start, accel, and bulk.
+        let max_record_size = this.drs.next_max_record_size(Instant::now());
+        let chunk_size = buf.len().min(max_record_size);
         let chunk = &buf[..chunk_size];
 
         // Build the complete record (header + payload)
         this.build_record(chunk);
 
         match Pin::new(&mut this.upstream).poll_write(cx, &this.record_buffer) {
-            Poll::Ready(Ok(n)) if n == this.record_buffer.len() => {
+            Poll::Ready(Ok(0)) => {
+                let err = Error::new(ErrorKind::WriteZero, "upstream returned 0 bytes written");
+                this.poison(Error::new(err.kind(), err.to_string()));
+                Poll::Ready(Err(err))
+            }
+
+            Poll::Ready(Ok(n)) if n >= this.record_buffer.len() => {
                 this.recycle_record_buffer();
                 Poll::Ready(Ok(chunk_size))
             }
@@ -956,17 +1036,9 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FakeTlsWriter<W> {
 impl<W: AsyncWrite + Unpin> FakeTlsWriter<W> {
     /// Write all data wrapped in TLS records.
     ///
-    /// Convenience method that chunks into <= MAX_TLS_CIPHERTEXT_SIZE records.
+    /// Convenience method that delegates record chunking to `poll_write` (DRS) and flushes.
     pub async fn write_all_tls(&mut self, data: &[u8]) -> Result<()> {
-        let mut written = 0;
-        while written < data.len() {
-            let chunk_size = (data.len() - written).min(MAX_TLS_PAYLOAD);
-            let chunk = &data[written..written + chunk_size];
-
-            AsyncWriteExt::write_all(self, chunk).await?;
-            written += chunk_size;
-        }
-
+        AsyncWriteExt::write_all(self, data).await?;
         self.flush().await
     }
 }
@@ -1381,6 +1453,119 @@ mod tests {
 
         let bytes = header.to_bytes();
         assert_eq!(bytes, [0x17, 0x03, 0x03, 0x12, 0x34]);
+    }
+
+    // ============= Dynamic Record Sizing Tests =============
+
+    #[test]
+    fn test_drs_phase_ranges_and_bounds() {
+        let mut drs = DrsState::with_seed(0x1234_5678_9ABC_DEF0);
+        let now = Instant::now();
+
+        for _ in 0..DRS_PHASE1_END {
+            let size = drs.next_max_record_size(now);
+            assert!(
+                (1350..=1550).contains(&size),
+                "phase 1 size out of range: {size}"
+            );
+        }
+
+        for _ in DRS_PHASE1_END..DRS_PHASE2_END {
+            let size = drs.next_max_record_size(now);
+            assert!(
+                (3996..=4196).contains(&size),
+                "phase 2 size out of range: {size}"
+            );
+        }
+
+        for _ in 0..64 {
+            let size = drs.next_max_record_size(now);
+            assert!(
+                (16044..=16244).contains(&size) && size <= MAX_TLS_PAYLOAD,
+                "phase 3 size out of range: {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_drs_idle_reset_after_one_second() {
+        let mut drs = DrsState::with_seed(0xDEAD_BEEF_CAFE_BABE);
+        let t0 = Instant::now();
+
+        // Advance past Phase 2 into Phase 3.
+        for _ in 0..(DRS_PHASE2_END + 5) {
+            let _ = drs.next_max_record_size(t0);
+        }
+
+        // Exact 1s boundary is not strictly greater than DRS_RESET_AFTER -> stay in Phase 3.
+        let t_boundary = t0 + DRS_RESET_AFTER;
+        let still_phase3 = drs.next_max_record_size(t_boundary);
+        assert!(
+            (16044..=16244).contains(&still_phase3),
+            "expected Phase 3 at exact 1s boundary, got {still_phase3}"
+        );
+
+        // Strictly > 1s idle gap -> reset to Phase 1 slow-start.
+        let t_reset = t_boundary + DRS_RESET_AFTER + Duration::from_millis(1);
+        let reset_size = drs.next_max_record_size(t_reset);
+        assert!(
+            (1350..=1550).contains(&reset_size),
+            "expected Phase 1 after >1s idle gap, got {reset_size}"
+        );
+        assert_eq!(drs.record_index, 1);
+    }
+
+    #[test]
+    fn test_drs_noise_varies_and_handles_zero_seed() {
+        let mut drs = DrsState::with_seed(0);
+        assert_eq!(drs.rng_state, DRS_FALLBACK_SEED);
+
+        let now = Instant::now();
+        let mut unique = std::collections::HashSet::new();
+        for _ in 0..DRS_PHASE1_END {
+            let size = drs.next_max_record_size(now);
+            assert!((1350..=1550).contains(&size));
+            unique.insert(size);
+        }
+
+        assert!(
+            unique.len() > 10,
+            "DRS noise should vary across records, got only {} distinct sizes",
+            unique.len()
+        );
+    }
+
+    struct WriteZeroWriter;
+
+    impl AsyncWrite for WriteZeroWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<Result<usize>> {
+            Poll::Ready(Ok(0))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tls_writer_write_zero_poisons_and_returns_error() {
+        let mut writer = FakeTlsWriter::new(WriteZeroWriter);
+
+        let err = writer.write(b"hello").await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+        assert!(writer.is_poisoned());
+        assert!(!writer.has_pending());
+
+        // Subsequent writes fail because the stream is poisoned.
+        assert!(writer.write(b"again").await.is_err());
     }
 }
 

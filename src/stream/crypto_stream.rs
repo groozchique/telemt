@@ -676,44 +676,44 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
 
         Self::encrypt_into_scratch(&mut this.encryptor, &mut this.scratch, plaintext);
 
-        match Pin::new(&mut this.upstream).poll_write(cx, &this.scratch) {
-            Poll::Pending => {
-                // Upstream blocked: buffer FULL ciphertext for accepted bytes.
-                let ciphertext = std::mem::take(&mut this.scratch);
+        // Drain scratch across multiple upstream writes (e.g., DRS-sized TLS records)
+        // so writable sockets never stall remaining records until the next poll/flush.
+        let mut written = 0;
+        while written < this.scratch.len() {
+            match Pin::new(&mut this.upstream).poll_write(cx, &this.scratch[written..]) {
+                Poll::Pending => {
+                    // Upstream blocked: buffer remaining ciphertext for accepted bytes.
+                    let mut remainder = std::mem::take(&mut this.scratch);
+                    if written > 0 {
+                        let _ = remainder.split_to(written);
+                    }
 
-                let pending = Self::ensure_pending(&mut this.state, this.max_pending_write);
-                pending.replace_with(ciphertext);
+                    let pending = Self::ensure_pending(&mut this.state, this.max_pending_write);
+                    pending.replace_with(remainder);
 
-                Poll::Ready(Ok(to_accept))
-            }
-
-            Poll::Ready(Err(e)) => {
-                this.poison(io::Error::new(e.kind(), e.to_string()));
-                Poll::Ready(Err(e))
-            }
-
-            Poll::Ready(Ok(0)) => {
-                let err = io::Error::new(ErrorKind::WriteZero, "upstream returned 0 bytes written");
-                this.poison(io::Error::new(err.kind(), err.to_string()));
-                Poll::Ready(Err(err))
-            }
-
-            Poll::Ready(Ok(n)) => {
-                if n == this.scratch.len() {
-                    Self::recycle_scratch(&mut this.scratch);
                     return Poll::Ready(Ok(to_accept));
                 }
 
-                // Partial upstream write of ciphertext
-                let mut remainder = std::mem::take(&mut this.scratch);
-                let _ = remainder.split_to(n);
+                Poll::Ready(Err(e)) => {
+                    this.poison(io::Error::new(e.kind(), e.to_string()));
+                    return Poll::Ready(Err(e));
+                }
 
-                let pending = Self::ensure_pending(&mut this.state, this.max_pending_write);
-                pending.replace_with(remainder);
+                Poll::Ready(Ok(0)) => {
+                    let err =
+                        io::Error::new(ErrorKind::WriteZero, "upstream returned 0 bytes written");
+                    this.poison(io::Error::new(err.kind(), err.to_string()));
+                    return Poll::Ready(Err(err));
+                }
 
-                Poll::Ready(Ok(to_accept))
+                Poll::Ready(Ok(n)) => {
+                    written = written.saturating_add(n).min(this.scratch.len());
+                }
             }
         }
+
+        Self::recycle_scratch(&mut this.scratch);
+        Poll::Ready(Ok(to_accept))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
@@ -869,5 +869,208 @@ mod tests {
 
         let expected = &baseline_plain[50..];
         assert_eq!(pending.pending_slice(), expected);
+    }
+
+    #[tokio::test]
+    async fn crypto_writer_over_fake_tls_emits_phase1_drs_records_without_flush_stall() {
+        use crate::protocol::constants::{TLS_RECORD_APPLICATION, TLS_VERSION};
+        use crate::stream::FakeTlsWriter;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+        let (client, mut peer) = duplex(64 * 1024);
+        let mut writer = CryptoWriter::new(FakeTlsWriter::new(client), test_ctr(), 64 * 1024);
+
+        let payload: Vec<u8> = (0usize..8192)
+            .map(|i| (i.wrapping_mul(31) % 256) as u8)
+            .collect();
+
+        // Single write() without flush() must emit all Phase-1 DRS records immediately.
+        let accepted = writer.write(&payload).await.unwrap();
+        assert_eq!(accepted, payload.len());
+        assert!(!writer.has_pending());
+        assert!(!writer.get_ref().has_pending());
+
+        let mut ciphertext = Vec::with_capacity(payload.len());
+        let mut record_lengths = Vec::new();
+        while ciphertext.len() < payload.len() {
+            let mut header = [0u8; 5];
+            peer.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[0], TLS_RECORD_APPLICATION);
+            assert_eq!(&header[1..3], &TLS_VERSION);
+
+            let len = u16::from_be_bytes([header[3], header[4]]) as usize;
+            let mut body = vec![0u8; len];
+            peer.read_exact(&mut body).await.unwrap();
+            record_lengths.push(len);
+            ciphertext.extend_from_slice(&body);
+        }
+
+        // 8192 / 1550 > 5 -> must produce at least 6 Phase-1 DRS records.
+        assert!(
+            record_lengths.len() >= 6,
+            "expected multiple Phase-1 DRS records, got {:?}",
+            record_lengths
+        );
+        for &len in &record_lengths[..record_lengths.len() - 1] {
+            assert!(
+                (1350..=1550).contains(&len),
+                "non-final Phase-1 DRS record out of range: {len}"
+            );
+        }
+        let last = *record_lengths.last().unwrap();
+        assert!(
+            (1..=1550).contains(&last),
+            "final record out of range: {last}"
+        );
+
+        let mut decryptor = test_ctr();
+        decryptor.apply(&mut ciphertext);
+        assert_eq!(ciphertext, payload);
+    }
+
+    struct BudgetSink {
+        bytes: Vec<u8>,
+        allowance: usize,
+        max_write: usize,
+    }
+
+    impl AsyncWrite for BudgetSink {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize>> {
+            if self.allowance == 0 {
+                return Poll::Pending;
+            }
+            let n = buf.len().min(self.allowance).min(self.max_write);
+            self.bytes.extend_from_slice(&buf[..n]);
+            self.allowance -= n;
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn crypto_writer_over_fake_tls_partial_pending_backpressure_preserves_order() {
+        use crate::protocol::constants::{TLS_RECORD_APPLICATION, TLS_VERSION};
+        use crate::stream::FakeTlsWriter;
+        use std::task::Waker;
+
+        let sink = BudgetSink {
+            bytes: Vec::new(),
+            allowance: 1000,
+            max_write: 300,
+        };
+        let mut writer = CryptoWriter::new(FakeTlsWriter::new(sink), test_ctr(), 64 * 1024);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let first: Vec<u8> = (0usize..8192)
+            .map(|i| (i.wrapping_mul(17) % 251) as u8)
+            .collect();
+        let second: Vec<u8> = (0usize..4096)
+            .map(|i| (i.wrapping_mul(29) % 241) as u8)
+            .collect();
+
+        // First write drains part of the first DRS record and stalls on Pending.
+        let r1 = Pin::new(&mut writer).poll_write(&mut cx, &first);
+        assert!(matches!(r1, Poll::Ready(Ok(n)) if n == first.len()));
+        assert!(writer.has_pending());
+        assert!(writer.get_ref().has_pending());
+        assert_eq!(writer.get_ref().get_ref().bytes.len(), 1000);
+
+        // Second write while upstream is Pending buffers into CryptoWriter's pending queue.
+        let r2 = Pin::new(&mut writer).poll_write(&mut cx, &second);
+        assert!(matches!(r2, Poll::Ready(Ok(n)) if n == second.len()));
+        assert!(writer.has_pending());
+
+        // Partial budget release advances more records then blocks again.
+        writer.get_mut().get_mut().allowance = 2500;
+        writer.get_mut().get_mut().max_write = 400;
+        assert!(Pin::new(&mut writer).poll_flush(&mut cx).is_pending());
+        assert_eq!(writer.get_ref().get_ref().bytes.len(), 3500);
+
+        // Full release drains everything cleanly.
+        writer.get_mut().get_mut().allowance = usize::MAX;
+        writer.get_mut().get_mut().max_write = 700;
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!writer.has_pending());
+        assert!(!writer.get_ref().has_pending());
+
+        // Parse TLS wire bytes and verify exact plaintext round-trip.
+        let wire = &writer.get_ref().get_ref().bytes;
+        let mut offset = 0;
+        let mut ciphertext = Vec::new();
+        while offset < wire.len() {
+            assert!(wire.len() - offset >= 5, "truncated TLS header");
+            assert_eq!(wire[offset], TLS_RECORD_APPLICATION);
+            assert_eq!(&wire[offset + 1..offset + 3], &TLS_VERSION);
+            let len = u16::from_be_bytes([wire[offset + 3], wire[offset + 4]]) as usize;
+            assert!(
+                (1..=1550).contains(&len),
+                "unexpected Phase-1 record len: {len}"
+            );
+            assert!(wire.len() - offset - 5 >= len, "truncated TLS body");
+            ciphertext.extend_from_slice(&wire[offset + 5..offset + 5 + len]);
+            offset += 5 + len;
+        }
+
+        let mut decryptor = test_ctr();
+        decryptor.apply(&mut ciphertext);
+
+        let mut expected = Vec::with_capacity(first.len() + second.len());
+        expected.extend_from_slice(&first);
+        expected.extend_from_slice(&second);
+        assert_eq!(ciphertext, expected);
+    }
+
+    struct PartialThenZeroWriter {
+        first_chunk: Option<usize>,
+    }
+
+    impl AsyncWrite for PartialThenZeroWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize>> {
+            if let Some(limit) = self.first_chunk.take() {
+                Poll::Ready(Ok(buf.len().min(limit)))
+            } else {
+                Poll::Ready(Ok(0))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn crypto_writer_poisons_on_write_zero_after_partial_progress() {
+        use tokio::io::AsyncWriteExt;
+
+        let upstream = PartialThenZeroWriter {
+            first_chunk: Some(1000),
+        };
+        let mut writer = CryptoWriter::new(upstream, test_ctr(), 64 * 1024);
+
+        let err = writer.write(&vec![0x55; 4096]).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+        assert!(writer.is_poisoned());
     }
 }
