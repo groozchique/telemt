@@ -72,7 +72,7 @@ impl FlowEntry {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WorkerFairnessSnapshot {
     pub(crate) pressure_state: PressureState,
     pub(crate) active_flows: usize,
@@ -135,6 +135,33 @@ impl WorkerFairnessState {
 
     pub(crate) fn pressure_state(&self) -> PressureState {
         self.pressure.state()
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.active_ring.is_empty()
+    }
+
+    pub(crate) fn defer_active_flow(&mut self, conn_id: u64) -> bool {
+        if !self.active_ring_members.remove(&conn_id) {
+            return false;
+        }
+        self.active_ring
+            .retain(|queued_conn_id| *queued_conn_id != conn_id);
+        if let Some(flow) = self.flows.get_mut(&conn_id) {
+            flow.fairness.in_active_ring = false;
+        }
+        true
+    }
+
+    pub(crate) fn requeue_deferred_flow(&mut self, conn_id: u64) {
+        let Some(flow) = self.flows.get_mut(&conn_id) else {
+            return;
+        };
+        if flow.queue.is_empty() || flow.fairness.in_active_ring {
+            return;
+        }
+        flow.fairness.in_active_ring = true;
+        self.enqueue_active_conn(conn_id);
     }
 
     pub(crate) fn set_backpressure_enabled(&mut self, enabled: bool) {
@@ -287,6 +314,13 @@ impl WorkerFairnessState {
     }
 
     pub(crate) fn next_decision(&mut self, now: Instant) -> SchedulerDecision {
+        if self.active_ring.is_empty() {
+            if self.pressure.state() != PressureState::Normal {
+                self.evaluate_pressure(now, false);
+            }
+            return SchedulerDecision::Idle;
+        }
+
         self.scheduler_rounds = self.scheduler_rounds.saturating_add(1);
         self.evaluate_pressure(now, false);
 

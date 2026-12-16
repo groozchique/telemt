@@ -189,34 +189,50 @@ impl Stats {
                 .fetch_add(1, Ordering::Relaxed);
         }
     }
+    fn apply_atomic_gauge_delta(gauge: &AtomicU64, prev: u64, current: u64) {
+        if current > prev {
+            gauge.fetch_add(current - prev, Ordering::Relaxed);
+        } else if current < prev {
+            let delta = prev - current;
+            let mut observed = gauge.load(Ordering::Relaxed);
+            while observed > 0 {
+                let next = observed.saturating_sub(delta);
+                match gauge.compare_exchange_weak(
+                    observed,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => observed = actual,
+                }
+            }
+        }
+    }
     pub fn set_me_fair_pressure_state_gauge(&self, value: u64) {
         if self.telemetry_me_allows_normal() {
             self.me_fair_pressure_state_gauge
                 .store(value, Ordering::Relaxed);
         }
     }
-    pub fn set_me_fair_active_flows_gauge(&self, value: u64) {
+    pub fn update_me_fair_active_flows_gauge_delta(&self, prev: u64, current: u64) {
         if self.telemetry_me_allows_normal() {
-            self.me_fair_active_flows_gauge
-                .store(value, Ordering::Relaxed);
+            Self::apply_atomic_gauge_delta(&self.me_fair_active_flows_gauge, prev, current);
         }
     }
-    pub fn set_me_fair_queued_bytes_gauge(&self, value: u64) {
+    pub fn update_me_fair_queued_bytes_gauge_delta(&self, prev: u64, current: u64) {
         if self.telemetry_me_allows_normal() {
-            self.me_fair_queued_bytes_gauge
-                .store(value, Ordering::Relaxed);
+            Self::apply_atomic_gauge_delta(&self.me_fair_queued_bytes_gauge, prev, current);
         }
     }
-    pub fn set_me_fair_standing_flows_gauge(&self, value: u64) {
+    pub fn update_me_fair_standing_flows_gauge_delta(&self, prev: u64, current: u64) {
         if self.telemetry_me_allows_normal() {
-            self.me_fair_standing_flows_gauge
-                .store(value, Ordering::Relaxed);
+            Self::apply_atomic_gauge_delta(&self.me_fair_standing_flows_gauge, prev, current);
         }
     }
-    pub fn set_me_fair_backpressured_flows_gauge(&self, value: u64) {
+    pub fn update_me_fair_backpressured_flows_gauge_delta(&self, prev: u64, current: u64) {
         if self.telemetry_me_allows_normal() {
-            self.me_fair_backpressured_flows_gauge
-                .store(value, Ordering::Relaxed);
+            Self::apply_atomic_gauge_delta(&self.me_fair_backpressured_flows_gauge, prev, current);
         }
     }
     pub fn add_me_fair_scheduler_rounds_total(&self, value: u64) {

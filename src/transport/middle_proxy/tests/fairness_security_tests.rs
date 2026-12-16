@@ -246,3 +246,45 @@ fn fairness_randomized_sequence_preserves_memory_bounds() {
         assert!(fairness.debug_max_deficit_bytes() <= 4 * 1024);
     }
 }
+
+#[test]
+fn fairness_idle_next_decision_does_not_increment_scheduler_rounds() {
+    let mut now = Instant::now();
+    let mut fairness = WorkerFairnessState::new(WorkerFairnessConfig::default(), now);
+
+    assert!(!fairness.has_pending());
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        assert!(matches!(
+            fairness.next_decision(now),
+            SchedulerDecision::Idle
+        ));
+    }
+    assert_eq!(fairness.snapshot().scheduler_rounds, 0);
+
+    assert_eq!(
+        fairness.enqueue_data(7, 0, enqueue_payload(128), now),
+        AdmissionDecision::Admit
+    );
+    assert!(fairness.has_pending());
+    let SchedulerDecision::Dispatch(candidate) = fairness.next_decision(now) else {
+        panic!("expected dispatch candidate");
+    };
+    assert_eq!(
+        fairness.apply_dispatch_feedback(7, candidate, DispatchFeedback::Routed, now),
+        DispatchAction::Continue
+    );
+    assert!(!fairness.has_pending());
+
+    let rounds_after_drain = fairness.snapshot().scheduler_rounds;
+    assert_eq!(rounds_after_drain, 1);
+
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        assert!(matches!(
+            fairness.next_decision(now),
+            SchedulerDecision::Idle
+        ));
+    }
+    assert_eq!(fairness.snapshot().scheduler_rounds, rounds_after_drain);
+}

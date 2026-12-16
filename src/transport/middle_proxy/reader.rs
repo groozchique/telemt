@@ -133,11 +133,28 @@ fn apply_fairness_metrics_delta(
     prev: &mut WorkerFairnessSnapshot,
     current: WorkerFairnessSnapshot,
 ) {
-    stats.set_me_fair_active_flows_gauge(current.active_flows as u64);
-    stats.set_me_fair_queued_bytes_gauge(current.total_queued_bytes);
-    stats.set_me_fair_standing_flows_gauge(current.standing_flows as u64);
-    stats.set_me_fair_backpressured_flows_gauge(current.backpressured_flows as u64);
-    stats.set_me_fair_pressure_state_gauge(current.pressure_state.as_u8() as u64);
+    if *prev == current {
+        return;
+    }
+    stats.update_me_fair_active_flows_gauge_delta(
+        prev.active_flows as u64,
+        current.active_flows as u64,
+    );
+    stats.update_me_fair_queued_bytes_gauge_delta(
+        prev.total_queued_bytes,
+        current.total_queued_bytes,
+    );
+    stats.update_me_fair_standing_flows_gauge_delta(
+        prev.standing_flows as u64,
+        current.standing_flows as u64,
+    );
+    stats.update_me_fair_backpressured_flows_gauge_delta(
+        prev.backpressured_flows as u64,
+        current.backpressured_flows as u64,
+    );
+    if current.pressure_state != prev.pressure_state {
+        stats.set_me_fair_pressure_state_gauge(current.pressure_state.as_u8() as u64);
+    }
     stats.add_me_fair_scheduler_rounds_total(
         current
             .scheduler_rounds
@@ -164,15 +181,51 @@ fn apply_fairness_metrics_delta(
     *prev = current;
 }
 
+struct FairnessMetricsGuard<'a> {
+    stats: &'a Stats,
+    prev: WorkerFairnessSnapshot,
+}
+
+impl<'a> FairnessMetricsGuard<'a> {
+    fn new(stats: &'a Stats, initial: WorkerFairnessSnapshot) -> Self {
+        Self {
+            stats,
+            prev: initial,
+        }
+    }
+
+    fn snapshot(&self) -> &WorkerFairnessSnapshot {
+        &self.prev
+    }
+
+    fn sync(&mut self, current: WorkerFairnessSnapshot) {
+        apply_fairness_metrics_delta(self.stats, &mut self.prev, current);
+    }
+}
+
+impl Drop for FairnessMetricsGuard<'_> {
+    fn drop(&mut self) {
+        let zero = WorkerFairnessSnapshot {
+            pressure_state: PressureState::Normal,
+            active_flows: 0,
+            total_queued_bytes: 0,
+            standing_flows: 0,
+            backpressured_flows: 0,
+            ..self.prev
+        };
+        apply_fairness_metrics_delta(self.stats, &mut self.prev, zero);
+    }
+}
+
 async fn drain_fairness_scheduler(
     fairness: &mut WorkerFairnessState,
     reg: &ConnRegistry,
     tx: &mpsc::Sender<WriterCommand>,
     data_route_queue_full_streak: &mut HashMap<u64, u8>,
     backpressure_enabled: bool,
-    route_wait_ms: u64,
     stats: &Stats,
 ) {
+    let mut deferred_stalled = Vec::new();
     for _ in 0..FAIRNESS_DRAIN_BUDGET_PER_LOOP {
         let now = Instant::now();
         let SchedulerDecision::Dispatch(candidate) = fairness.next_decision(now) else {
@@ -181,14 +234,16 @@ async fn drain_fairness_scheduler(
         let cid = candidate.frame.conn_id;
         let pressure_state = candidate.pressure_state;
         let _flow_class = candidate.flow_class;
-        let routed = route_data_with_retry(
-            reg,
-            cid,
-            candidate.frame.flags,
-            candidate.frame.data.clone(),
-            route_wait_ms,
-        )
-        .await;
+        let routed = reg
+            .route_nowait(
+                cid,
+                MeResponse::Data {
+                    flags: candidate.frame.flags,
+                    data: candidate.frame.data.clone(),
+                    route_permit: None,
+                },
+            )
+            .await;
         if matches!(routed, RouteResult::Routed) {
             data_route_queue_full_streak.remove(&cid);
         } else {
@@ -209,6 +264,9 @@ async fn drain_fairness_scheduler(
                 send_close_conn(tx, cid).await;
                 continue;
             }
+            if action != DispatchAction::CloseFlow && fairness.defer_active_flow(cid) {
+                deferred_stalled.push(cid);
+            }
         }
         if action == DispatchAction::CloseFlow || should_close_on_route_result_for_data(routed) {
             fairness.remove_flow(cid);
@@ -216,6 +274,9 @@ async fn drain_fairness_scheduler(
             reg.unregister(cid).await;
             send_close_conn(tx, cid).await;
         }
+    }
+    for cid in deferred_stalled {
+        fairness.requeue_deferred_flow(cid);
     }
 }
 
@@ -258,12 +319,12 @@ pub(crate) async fn reader_loop(
         },
         Instant::now(),
     );
-    let mut fairness_snapshot = fairness.snapshot();
+    let mut fairness_metrics = FairnessMetricsGuard::new(stats.as_ref(), fairness.snapshot());
     loop {
         let backpressure_enabled = route_backpressure_enabled.load(Ordering::Relaxed);
         let fairshare_enabled = route_fairshare_enabled.load(Ordering::Relaxed);
         fairness.set_backpressure_enabled(backpressure_enabled);
-        let fairness_has_backlog = should_schedule_fairness_retry(&fairness_snapshot);
+        let fairness_has_backlog = should_schedule_fairness_retry(fairness_metrics.snapshot());
         let backlog_retry_enabled = fairness_has_backlog;
         let backlog_retry_delay =
             fairness_retry_delay(reader_route_data_wait_ms.load(Ordering::Relaxed));
@@ -278,19 +339,20 @@ pub(crate) async fn reader_loop(
             },
         };
         if retry_only {
-            let route_wait_ms = reader_route_data_wait_ms.load(Ordering::Relaxed);
-            drain_fairness_scheduler(
-                &mut fairness,
-                reg.as_ref(),
-                &tx,
-                &mut data_route_queue_full_streak,
-                backpressure_enabled,
-                route_wait_ms,
-                stats.as_ref(),
-            )
-            .await;
-            let current_snapshot = fairness.snapshot();
-            apply_fairness_metrics_delta(stats.as_ref(), &mut fairness_snapshot, current_snapshot);
+            if fairness.has_pending() {
+                drain_fairness_scheduler(
+                    &mut fairness,
+                    reg.as_ref(),
+                    &tx,
+                    &mut data_route_queue_full_streak,
+                    backpressure_enabled,
+                    stats.as_ref(),
+                )
+                .await;
+            } else if fairness.pressure_state() != PressureState::Normal {
+                let _ = fairness.next_decision(Instant::now());
+            }
+            fairness_metrics.sync(fairness.snapshot());
             continue;
         }
         if n == 0 {
@@ -322,8 +384,7 @@ pub(crate) async fn reader_loop(
             }
             if !(12..=(1 << 24)).contains(&fl) {
                 warn!(frame_len = fl, "Invalid RPC frame len");
-                dec.clear();
-                break;
+                return Err(ProxyError::Proxy(format!("Invalid RPC frame len: {fl}")));
             }
             if dec.len() < fl {
                 break;
@@ -515,39 +576,47 @@ pub(crate) async fn reader_loop(
                     "Unknown RPC"
                 );
             }
+        }
 
-            let route_wait_ms = reader_route_data_wait_ms.load(Ordering::Relaxed);
+        if fairness.has_pending() {
             drain_fairness_scheduler(
                 &mut fairness,
                 reg.as_ref(),
                 &tx,
                 &mut data_route_queue_full_streak,
                 backpressure_enabled,
-                route_wait_ms,
                 stats.as_ref(),
             )
             .await;
-            let current_snapshot = fairness.snapshot();
-            apply_fairness_metrics_delta(stats.as_ref(), &mut fairness_snapshot, current_snapshot);
+        } else if fairness.pressure_state() != PressureState::Normal {
+            let _ = fairness.next_decision(Instant::now());
         }
+        fairness_metrics.sync(fairness.snapshot());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    use std::time::{Duration, Instant};
 
-    use bytes::Bytes;
-
-    use super::PressureState;
-    use crate::transport::middle_proxy::ConnRegistry;
+    use bytes::{Bytes, BytesMut};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::{Mutex, mpsc};
+    use tokio_util::sync::CancellationToken;
 
     use super::{
-        MeResponse, RouteResult, WorkerFairnessSnapshot, fairness_retry_delay,
-        is_data_route_queue_full, route_data_with_retry,
+        AdmissionDecision, FairnessMetricsGuard, MeResponse, PressureState, ProxyError,
+        RouteResult, RpcChecksumMode, Stats, WorkerFairnessConfig, WorkerFairnessSnapshot,
+        WorkerFairnessState, drain_fairness_scheduler, fairness_retry_delay,
+        is_data_route_queue_full, reader_loop, route_data_with_retry,
         should_close_on_queue_full_streak_with_policy, should_close_on_route_result_for_ack,
         should_close_on_route_result_for_data, should_schedule_fairness_retry,
     };
+    use crate::transport::middle_proxy::ConnRegistry;
 
     #[test]
     fn data_route_only_fatal_results_close_immediately() {
@@ -662,6 +731,222 @@ mod tests {
             routed,
             RouteResult::QueueFullBase | RouteResult::QueueFullHigh
         ));
+    }
+
+    #[test]
+    fn fairness_metrics_delta_preserves_other_readers_and_cleans_up_on_drop() {
+        let stats = Stats::new();
+
+        let mut active_guard = FairnessMetricsGuard::new(&stats, WorkerFairnessSnapshot::default());
+        let mut idle_guard = FairnessMetricsGuard::new(&stats, WorkerFairnessSnapshot::default());
+
+        active_guard.sync(WorkerFairnessSnapshot {
+            pressure_state: PressureState::Pressured,
+            active_flows: 3,
+            total_queued_bytes: 4096,
+            standing_flows: 1,
+            backpressured_flows: 2,
+            scheduler_rounds: 5,
+            ..WorkerFairnessSnapshot::default()
+        });
+
+        assert_eq!(stats.get_me_fair_active_flows_gauge(), 3);
+        assert_eq!(stats.get_me_fair_queued_bytes_gauge(), 4096);
+        assert_eq!(stats.get_me_fair_standing_flows_gauge(), 1);
+        assert_eq!(stats.get_me_fair_backpressured_flows_gauge(), 2);
+        assert_eq!(
+            stats.get_me_fair_pressure_state_gauge(),
+            PressureState::Pressured.as_u8() as u64
+        );
+
+        idle_guard.sync(WorkerFairnessSnapshot::default());
+        assert_eq!(stats.get_me_fair_active_flows_gauge(), 3);
+        assert_eq!(stats.get_me_fair_queued_bytes_gauge(), 4096);
+        assert_eq!(stats.get_me_fair_standing_flows_gauge(), 1);
+        assert_eq!(stats.get_me_fair_backpressured_flows_gauge(), 2);
+        assert_eq!(
+            stats.get_me_fair_pressure_state_gauge(),
+            PressureState::Pressured.as_u8() as u64
+        );
+
+        idle_guard.sync(WorkerFairnessSnapshot {
+            active_flows: 2,
+            total_queued_bytes: 1024,
+            ..WorkerFairnessSnapshot::default()
+        });
+        assert_eq!(stats.get_me_fair_active_flows_gauge(), 5);
+        assert_eq!(stats.get_me_fair_queued_bytes_gauge(), 5120);
+
+        drop(active_guard);
+        assert_eq!(stats.get_me_fair_active_flows_gauge(), 2);
+        assert_eq!(stats.get_me_fair_queued_bytes_gauge(), 1024);
+        assert_eq!(stats.get_me_fair_standing_flows_gauge(), 0);
+        assert_eq!(stats.get_me_fair_backpressured_flows_gauge(), 0);
+        assert_eq!(
+            stats.get_me_fair_pressure_state_gauge(),
+            PressureState::Normal.as_u8() as u64
+        );
+
+        drop(idle_guard);
+        assert_eq!(stats.get_me_fair_active_flows_gauge(), 0);
+        assert_eq!(stats.get_me_fair_queued_bytes_gauge(), 0);
+        assert_eq!(stats.get_me_fair_standing_flows_gauge(), 0);
+        assert_eq!(stats.get_me_fair_backpressured_flows_gauge(), 0);
+    }
+
+    #[tokio::test]
+    async fn drain_fairness_scheduler_routes_ready_flow_past_stalled_neighbor() {
+        let reg = ConnRegistry::with_route_channel_capacity(8);
+        let (slow_cid, _slow_rx) = reg.register().await;
+        let (fast_cid, mut fast_rx) = reg.register().await;
+
+        for seq in 0..8u32 {
+            assert!(matches!(
+                reg.route_nowait(slow_cid, MeResponse::Ack(seq)).await,
+                RouteResult::Routed
+            ));
+        }
+
+        let now = Instant::now();
+        let mut fairness = WorkerFairnessState::new(WorkerFairnessConfig::default(), now);
+        assert_eq!(
+            fairness.enqueue_data(slow_cid, 0, Bytes::from_static(b"slow"), now),
+            AdmissionDecision::Admit
+        );
+        for _ in 0..6 {
+            assert_eq!(
+                fairness.enqueue_data(fast_cid, 0, Bytes::from_static(b"fast"), now),
+                AdmissionDecision::Admit
+            );
+        }
+
+        let (tx, _rx) = mpsc::channel(8);
+        let mut streak = HashMap::new();
+        let stats = Stats::new();
+
+        drain_fairness_scheduler(&mut fairness, &reg, &tx, &mut streak, true, &stats).await;
+
+        for _ in 0..6 {
+            match fast_rx.try_recv() {
+                Ok(MeResponse::Data { data, .. }) => assert_eq!(data, Bytes::from_static(b"fast")),
+                other => {
+                    panic!("expected fast flow frame to route without blocking, got {other:?}")
+                }
+            }
+        }
+        assert!(fast_rx.try_recv().is_err());
+
+        let snapshot = fairness.snapshot();
+        assert_eq!(snapshot.downstream_stalls, 1);
+        assert_eq!(stats.get_me_route_drop_queue_full(), 1);
+        assert_eq!(streak.get(&slow_cid).copied(), Some(1));
+        assert!(fairness.has_pending());
+        assert_eq!(snapshot.total_queued_bytes, 4);
+    }
+
+    #[tokio::test]
+    async fn drain_fairness_scheduler_drains_healthy_neighbor_after_shed_drop() {
+        let reg = ConnRegistry::with_route_channel_capacity(2);
+        let (stalled_cid, _stalled_rx) = reg.register().await;
+        let (healthy_cid, mut healthy_rx) = reg.register().await;
+
+        for seq in 0..2u32 {
+            assert!(matches!(
+                reg.route_nowait(stalled_cid, MeResponse::Ack(seq)).await,
+                RouteResult::Routed
+            ));
+        }
+
+        let t0 = Instant::now() - Duration::from_millis(50);
+        let mut cfg = WorkerFairnessConfig {
+            max_total_queued_bytes: 16,
+            max_flow_queued_bytes: 16,
+            standing_queue_min_age: Duration::from_millis(10),
+            standing_queue_min_backlog_bytes: 4,
+            standing_stall_threshold: 1,
+            max_consecutive_stalls_before_shed: 1,
+            ..WorkerFairnessConfig::default()
+        };
+        cfg.pressure.evaluate_every_rounds = 1;
+        cfg.pressure.transition_hysteresis_rounds = 1;
+        cfg.pressure.queue_ratio_shedding_pct = 50;
+
+        let mut fairness = WorkerFairnessState::new(cfg, t0);
+        assert_eq!(
+            fairness.enqueue_data(stalled_cid, 0, Bytes::from_static(b"shed"), t0),
+            AdmissionDecision::Admit
+        );
+        assert_eq!(
+            fairness.enqueue_data(healthy_cid, 0, Bytes::from_static(b"good"), t0),
+            AdmissionDecision::Admit
+        );
+        assert_eq!(fairness.pressure_state(), PressureState::Shedding);
+
+        let (tx, _rx) = mpsc::channel(8);
+        let mut streak = HashMap::new();
+        let stats = Stats::new();
+
+        drain_fairness_scheduler(&mut fairness, &reg, &tx, &mut streak, true, &stats).await;
+
+        match healthy_rx.try_recv() {
+            Ok(MeResponse::Data { data, .. }) => assert_eq!(data, Bytes::from_static(b"good")),
+            other => panic!("expected healthy neighbor to drain after shed-drop, got {other:?}"),
+        }
+        let snapshot = fairness.snapshot();
+        assert_eq!(snapshot.shed_drops, 1);
+        assert_eq!(snapshot.total_queued_bytes, 0);
+        assert!(!fairness.has_pending());
+    }
+
+    #[tokio::test]
+    async fn reader_loop_aborts_on_invalid_rpc_frame_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(&[0xAA]).await.unwrap();
+            sock
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let _peer = peer_task.await.unwrap();
+        let (rd, _wr) = tokio::io::split(stream);
+
+        let mut dec = BytesMut::new();
+        dec.extend_from_slice(&8u32.to_le_bytes());
+        dec.extend_from_slice(&[0u8; 8]);
+
+        let (tx, _rx) = mpsc::channel(8);
+        let err = reader_loop(
+            rd,
+            [0u8; 32],
+            [0u8; 16],
+            RpcChecksumMode::Crc32,
+            Arc::new(ConnRegistry::with_route_channel_capacity(8)),
+            BytesMut::new(),
+            dec,
+            tx,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Stats::new()),
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicU64::new(5)),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("invalid RPC frame length must abort reader_loop");
+
+        match err {
+            ProxyError::Proxy(msg) => assert!(
+                msg.contains("Invalid RPC frame len: 8"),
+                "unexpected error message: {msg}"
+            ),
+            other => panic!("expected ProxyError::Proxy, got {other:?}"),
+        }
     }
 }
 
