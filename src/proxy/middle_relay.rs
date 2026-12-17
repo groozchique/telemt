@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+#[cfg(test)]
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -36,8 +38,11 @@ use crate::stats::{
     UserQuotaHandle, UserStats,
 };
 use crate::stream::{BufferPool, CryptoReader, CryptoWriter, PooledBuffer};
-use crate::transport::middle_proxy::{ConnLease, MePool, MeResponse, proto_flags_for_tag};
+use crate::transport::middle_proxy::{
+    BoundWriterHandle, ConnLease, MePool, MeResponse, proto_flags_for_tag,
+};
 
+#[cfg(test)]
 mod c2me;
 mod d2c;
 mod desync;
@@ -49,10 +54,6 @@ pub(crate) use self::desync::DesyncDedupRotationState;
 pub(crate) use self::idle::{RelayIdleCandidateRegistry, note_global_relay_pressure};
 pub(crate) use self::session::handle_via_middle_proxy_with_conntrack;
 
-use self::c2me::{
-    C2MeCommand, acquire_c2me_payload_permit, c2me_queued_permit_budget, enqueue_c2me_command_in,
-    should_yield_c2me_sender,
-};
 use self::d2c::{
     D2cCommitCtx, D2cWriteBatch, MeD2cFlushPolicy, MeWriterResponseOutcome, SessionOctetsBatch,
     UserOctetsDirection, classify_me_d2c_flush_reason, flush_client_or_cancel,
@@ -71,7 +72,7 @@ use self::quota::{
 };
 
 #[cfg(test)]
-use self::c2me::enqueue_c2me_command;
+use self::c2me::{C2MeCommand, enqueue_c2me_command};
 #[cfg(test)]
 use self::d2c::{
     compute_intermediate_secure_wire_len, process_me_writer_response,
@@ -143,12 +144,8 @@ const DESYNC_DEDUP_WINDOW: Duration = Duration::from_secs(60);
 const DESYNC_DEDUP_MAX_ENTRIES: usize = 65_536;
 const DESYNC_FULL_CACHE_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(1000);
 const DESYNC_ERROR_CLASS: &str = "frame_too_large_crypto_desync";
-const C2ME_CHANNEL_CAPACITY_FALLBACK: usize = 128;
+#[cfg(test)]
 const C2ME_SOFT_PRESSURE_MIN_FREE_SLOTS: usize = 64;
-const C2ME_SENDER_FAIRNESS_BUDGET: usize = 32;
-
-const C2ME_QUEUED_BYTE_PERMIT_UNIT: usize = 16 * 1024;
-const C2ME_QUEUED_PERMITS_PER_SLOT: usize = 4;
 const RELAY_IDLE_IO_POLL_MAX: Duration = Duration::from_secs(1);
 const TINY_FRAME_DEBT_PER_TINY: u32 = 8;
 const TINY_FRAME_DEBT_LIMIT: u32 = 512;

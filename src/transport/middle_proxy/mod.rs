@@ -76,8 +76,8 @@ pub use pool::MePool;
 #[allow(unused_imports)]
 pub use pool_nat::{detect_public_ip, stun_probe};
 pub(crate) use pool_status::MeApiHardswapSnapshot;
-pub(crate) use registry::ConnLease;
 pub use registry::ConnRegistry;
+pub(crate) use registry::{BoundWriterHandle, ConnLease};
 pub use rotation::{MeReinitTrigger, me_reinit_scheduler, me_rotation_task};
 #[allow(unused_imports)]
 pub use secret::{fetch_proxy_secret, fetch_proxy_secret_with_upstream};

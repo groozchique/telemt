@@ -174,7 +174,9 @@ async fn writer_command_loop(
                     command.writer_permit.mark_inflight();
                     rpc_writer.append_proxy_req(&command);
                     inflight_permits.push(command.writer_permit);
-                    inflight_c2me_permits.push(command._permit);
+                    if let Some(permit) = command._permit {
+                        inflight_c2me_permits.push(permit);
+                    }
                 }
                 WriterCommand::ControlAndFlush(payload) => {
                     rpc_writer.append_payload(&payload);
@@ -528,7 +530,7 @@ mod tests {
             proto_flags,
             proxy_tag: None,
             payload: proxy_payload,
-            _permit: c2me_budget.clone().try_acquire_owned().unwrap(),
+            _permit: Some(c2me_budget.clone().try_acquire_owned().unwrap()),
             writer_permit: WriterBytePermit::new(
                 writer_budget.clone().try_acquire_owned().unwrap(),
                 16 * 1024,
@@ -653,7 +655,7 @@ mod tests {
             proto_flags: RPC_FLAG_MAGIC | RPC_FLAG_EXTMODE2 | RPC_FLAG_INTERMEDIATE,
             proxy_tag: None,
             payload: proxy_payload,
-            _permit: c2me_budget.clone().try_acquire_owned().unwrap(),
+            _permit: Some(c2me_budget.clone().try_acquire_owned().unwrap()),
             writer_permit: WriterBytePermit::new(
                 writer_budget.clone().try_acquire_owned().unwrap(),
                 16 * 1024,

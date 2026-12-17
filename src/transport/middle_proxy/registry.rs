@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
@@ -61,6 +61,26 @@ pub struct ConnWriter {
     pub byte_budget: Arc<Semaphore>,
 }
 
+/// Session-cached handle to the bound ME writer, avoiding per-frame registry lookups.
+#[derive(Clone)]
+pub(crate) struct BoundWriterHandle {
+    pub(in crate::transport::middle_proxy) writer_id: u64,
+    pub(in crate::transport::middle_proxy) tx: mpsc::Sender<WriterCommand>,
+    pub(in crate::transport::middle_proxy) byte_budget: Arc<Semaphore>,
+    pub(in crate::transport::middle_proxy) our_addr: SocketAddr,
+    pub(in crate::transport::middle_proxy) alive: Arc<AtomicBool>,
+    pub(in crate::transport::middle_proxy) binding_alive: Arc<AtomicBool>,
+}
+
+impl BoundWriterHandle {
+    #[inline]
+    pub(in crate::transport::middle_proxy) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+            && self.binding_alive.load(Ordering::Acquire)
+            && !self.tx.is_closed()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct WriterActivitySnapshot {
     pub bound_clients_by_writer: HashMap<u64, usize>,
@@ -85,6 +105,7 @@ struct WriterTable {
 struct WriterRoute {
     tx: mpsc::Sender<WriterCommand>,
     byte_budget: Arc<Semaphore>,
+    alive: Arc<AtomicBool>,
     replacement_state: Arc<AtomicU8>,
     lifetime: Arc<super::pool_writer::overlap::ReplacementHandoff>,
 }
@@ -93,6 +114,7 @@ struct WriterRoute {
 struct HotConnBinding {
     writer_id: u64,
     meta: ConnMeta,
+    alive: Arc<AtomicBool>,
 }
 
 struct HotBindingTable {
@@ -334,7 +356,9 @@ impl ConnRegistry {
 
     fn remove_route_now(&self, id: u64) {
         self.routing.map.remove(&id);
-        self.hot_binding.map.remove(&id);
+        if let Some((_, hot)) = self.hot_binding.map.remove(&id) {
+            hot.alive.store(false, Ordering::Release);
+        }
     }
 }
 

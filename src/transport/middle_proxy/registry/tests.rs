@@ -403,3 +403,57 @@ async fn leased_registration_removes_hot_route_before_async_cleanup() {
     registry.unregister(conn_id).await;
     assert!(registry.active_conn_ids().await.is_empty());
 }
+
+#[tokio::test]
+async fn bound_writer_handle_invalidates_immediately_on_writer_lost() {
+    let registry = ConnRegistry::new();
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let budget = Arc::new(tokio::sync::Semaphore::new(64));
+    registry.register_writer(77, tx, budget).await;
+    let (conn_id, _me_rx) = registry.register().await;
+    assert!(registry.bind_writer(conn_id, 77, conn_meta()).await);
+
+    let handle = registry
+        .get_bound_writer_handle(conn_id)
+        .expect("bound connection should resolve cached handle");
+    assert_eq!(handle.writer_id, 77);
+    assert!(handle.is_alive());
+
+    // Even while `_rx` is still alive, writer_lost must flip atomic liveness immediately.
+    let _ = registry.writer_lost(77).await;
+    assert!(
+        !handle.is_alive(),
+        "cached BoundWriterHandle must invalidate immediately on writer_lost"
+    );
+    assert!(registry.get_bound_writer_handle(conn_id).is_none());
+}
+
+#[tokio::test]
+async fn bound_writer_handle_invalidates_on_unregister_and_rebind_while_writer_alive() {
+    let registry = ConnRegistry::new();
+    let (tx1, _rx1) = tokio::sync::mpsc::channel(8);
+    let (tx2, _rx2) = tokio::sync::mpsc::channel(8);
+    registry
+        .register_writer(10, tx1, Arc::new(tokio::sync::Semaphore::new(64)))
+        .await;
+    registry
+        .register_writer(20, tx2, Arc::new(tokio::sync::Semaphore::new(64)))
+        .await;
+
+    let (conn_id, _me_rx) = registry.register().await;
+    assert!(registry.bind_writer(conn_id, 10, conn_meta()).await);
+    let h1 = registry.get_bound_writer_handle(conn_id).unwrap();
+    assert!(h1.is_alive());
+
+    // Rebinding conn_id to writer 20 must invalidate h1 even though writer 10 stays alive.
+    assert!(registry.bind_writer(conn_id, 20, conn_meta()).await);
+    assert!(!h1.is_alive(), "old handle must invalidate on rebind");
+    let h2 = registry.get_bound_writer_handle(conn_id).unwrap();
+    assert_eq!(h2.writer_id, 20);
+    assert!(h2.is_alive());
+
+    // Unregistering conn_id must invalidate h2 even though writer 20 stays alive.
+    registry.unregister(conn_id).await;
+    assert!(!h2.is_alive(), "handle must invalidate on unregister");
+    assert!(registry.get_bound_writer_handle(conn_id).is_none());
+}

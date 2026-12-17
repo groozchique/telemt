@@ -27,7 +27,7 @@ pub(super) fn proxy_tag_array(tag: Option<&[u8]>) -> Option<[u8; 16]> {
 
 pub(super) fn proxy_req_payload_from_command(
     cmd: WriterCommand,
-) -> Option<(PooledBuffer, OwnedSemaphorePermit)> {
+) -> Option<(PooledBuffer, Option<OwnedSemaphorePermit>)> {
     match cmd {
         WriterCommand::ProxyReq(command) => Some((command.payload, command._permit)),
         _ => None,

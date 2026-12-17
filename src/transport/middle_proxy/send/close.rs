@@ -10,11 +10,58 @@ use crate::protocol::constants::{RPC_CLOSE_CONN_U32, RPC_CLOSE_EXT_U32};
 
 use super::super::MePool;
 use super::super::codec::{WriterCommand, build_control_payload};
+use super::super::registry::BoundWriterHandle;
 use super::{WriterCommandReserveError, reserve_writer_command_slot, writer_send_deadline};
 
 const ME_CLOSE_SIGNAL_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 
 impl MePool {
+    /// Sends an extended close signal using a session-cached writer handle when still live.
+    pub(crate) async fn send_close_cached(
+        self: &Arc<Self>,
+        conn_id: u64,
+        cached_writer: &mut Option<BoundWriterHandle>,
+    ) -> Result<()> {
+        if let Some(bound) = cached_writer.take().filter(BoundWriterHandle::is_alive) {
+            let payload = build_control_payload(RPC_CLOSE_EXT_U32, conn_id);
+            match bound.tx.try_send(WriterCommand::ControlAndFlush(payload)) {
+                Ok(()) => {}
+                Err(TrySendError::Full(cmd)) => {
+                    match reserve_writer_command_slot(
+                        &bound.tx,
+                        writer_send_deadline(Some(ME_CLOSE_SIGNAL_SEND_TIMEOUT)),
+                    )
+                    .await
+                    {
+                        Ok(permit) => {
+                            permit.send(cmd);
+                        }
+                        Err(WriterCommandReserveError::TimedOut) => {
+                            debug!(conn_id, "ME close skipped: writer command channel is full");
+                        }
+                        Err(WriterCommandReserveError::Closed) => {
+                            debug!(
+                                conn_id,
+                                "ME close skipped: writer command channel is closed"
+                            );
+                            self.remove_writer_and_close_clients(bound.writer_id).await;
+                        }
+                    }
+                }
+                Err(TrySendError::Closed(_)) => {
+                    debug!(
+                        conn_id,
+                        "ME close skipped: writer command channel is closed"
+                    );
+                    self.remove_writer_and_close_clients(bound.writer_id).await;
+                }
+            }
+            self.registry.unregister(conn_id).await;
+            return Ok(());
+        }
+        self.send_close(conn_id).await
+    }
+
     /// Sends an extended close signal for a client-bound ME connection.
     pub async fn send_close(self: &Arc<Self>, conn_id: u64) -> Result<()> {
         if let Some(w) = self.registry.get_writer(conn_id).await {

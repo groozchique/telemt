@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use tokio::sync::{MutexGuard, Semaphore, mpsc};
 
@@ -139,14 +139,17 @@ impl WriterRegistrationGuard<'_> {
             .writer_idle_since_epoch_secs
             .entry(writer_id)
             .or_insert_with(ConnRegistry::now_epoch_secs);
-        self.registry.writers.map.insert(
+        if let Some(old) = self.registry.writers.map.insert(
             writer_id,
             WriterRoute {
                 tx,
                 byte_budget,
+                alive: Arc::new(AtomicBool::new(true)),
                 replacement_state: Arc::new(AtomicU8::new(WriterReplacementState::Open as u8)),
                 lifetime,
             },
-        );
+        ) {
+            old.alive.store(false, Ordering::Release);
+        }
     }
 }

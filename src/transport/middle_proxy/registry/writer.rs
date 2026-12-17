@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -10,7 +10,7 @@ use super::super::codec::WriterCommand;
 use super::super::{MeResponse, RouteBytePermit};
 use super::replacement::WriterBindOutcome;
 use super::{
-    BoundConn, ConnMeta, ConnRegistry, ConnWriter, HotConnBinding, RouteResult,
+    BoundConn, BoundWriterHandle, ConnMeta, ConnRegistry, ConnWriter, HotConnBinding, RouteResult,
     WriterActivitySnapshot,
 };
 
@@ -73,9 +73,11 @@ impl ConnRegistry {
 
     /// Unregister connection, returning associated writer_id if any.
     pub async fn unregister(&self, id: u64) -> Option<u64> {
-        self.routing.map.remove(&id);
-        self.hot_binding.map.remove(&id);
+        self.remove_route_now(id);
         let mut binding = self.binding.inner.lock().await;
+        if let Some((_, hot)) = self.hot_binding.map.remove(&id) {
+            hot.alive.store(false, Ordering::Release);
+        }
         let previous_meta = binding.meta.remove(&id);
         if let Some(meta) = previous_meta.as_ref() {
             self.adjust_active_target_dc(meta.target_dc, -1);
@@ -344,9 +346,16 @@ impl ConnRegistry {
             set.len()
         };
         self.set_writer_bound_count(writer_id, next_count);
-        self.hot_binding
-            .map
-            .insert(conn_id, HotConnBinding { writer_id, meta });
+        if let Some(prev) = self.hot_binding.map.insert(
+            conn_id,
+            HotConnBinding {
+                writer_id,
+                meta,
+                alive: Arc::new(AtomicBool::new(true)),
+            },
+        ) {
+            prev.alive.store(false, Ordering::Release);
+        }
         WriterBindOutcome::Bound
     }
 
@@ -443,6 +452,31 @@ impl ConnRegistry {
         Some((writer, meta))
     }
 
+    /// Returns a session-cacheable handle to the currently bound writer for `conn_id`.
+    pub(crate) fn get_bound_writer_handle(&self, conn_id: u64) -> Option<BoundWriterHandle> {
+        if !self.routing.map.contains_key(&conn_id) {
+            return None;
+        }
+        let hot = self.hot_binding.map.get(&conn_id)?;
+        let writer_id = hot.writer_id;
+        let our_addr = hot.meta.our_addr;
+        let binding_alive = Arc::clone(&hot.alive);
+        drop(hot);
+        let handle = self
+            .writers
+            .map
+            .get(&writer_id)
+            .map(|entry| BoundWriterHandle {
+                writer_id,
+                tx: entry.tx.clone(),
+                byte_budget: entry.byte_budget.clone(),
+                our_addr,
+                alive: Arc::clone(&entry.alive),
+                binding_alive,
+            })?;
+        handle.is_alive().then_some(handle)
+    }
+
     pub async fn active_conn_ids(&self) -> Vec<u64> {
         let binding = self.binding.inner.lock().await;
         binding.writer_for_conn.keys().copied().collect()
@@ -450,7 +484,9 @@ impl ConnRegistry {
 
     pub async fn writer_lost(&self, writer_id: u64) -> Vec<BoundConn> {
         let mut binding = self.binding.inner.lock().await;
-        self.writers.map.remove(&writer_id);
+        if let Some((_, route)) = self.writers.map.remove(&writer_id) {
+            route.alive.store(false, Ordering::Release);
+        }
         self.binding.last_meta_for_writer.remove(&writer_id);
         self.binding.writer_idle_since_epoch_secs.remove(&writer_id);
         self.binding.bound_clients_by_writer.remove(&writer_id);
@@ -477,8 +513,8 @@ impl ConnRegistry {
                 .get(&conn_id)
                 .map(|hot| hot.writer_id == writer_id)
                 .unwrap_or(false);
-            if remove_hot {
-                self.hot_binding.map.remove(&conn_id);
+            if remove_hot && let Some((_, hot)) = self.hot_binding.map.remove(&conn_id) {
+                hot.alive.store(false, Ordering::Release);
             }
             if let Some(m) = meta {
                 out.push(BoundConn { conn_id, meta: m });
@@ -514,7 +550,9 @@ impl ConnRegistry {
             return false;
         }
 
-        self.writers.map.remove(&writer_id);
+        if let Some((_, route)) = self.writers.map.remove(&writer_id) {
+            route.alive.store(false, Ordering::Release);
+        }
         self.binding.last_meta_for_writer.remove(&writer_id);
         self.binding.writer_idle_since_epoch_secs.remove(&writer_id);
         self.binding.bound_clients_by_writer.remove(&writer_id);

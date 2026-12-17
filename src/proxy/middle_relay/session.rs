@@ -1,6 +1,6 @@
 use super::*;
 
-// Bounded C2ME sender and downstream writer tasks.
+// Downstream ME->Client writer task.
 mod tasks;
 // Child-task ownership aborts relay tasks when the parent future is cancelled.
 mod children;
@@ -9,7 +9,7 @@ mod close_reason;
 
 use children::RelayChildTasks;
 use close_reason::classify_conntrack_close_reason;
-use tasks::{run_c2me_sender, run_me_writer};
+use tasks::run_me_writer;
 
 struct RelayConnLease {
     connection: Option<ConnLease>,
@@ -177,27 +177,11 @@ where
     let mut relay_idle_state = RelayClientIdleState::new(session_started_at);
     let last_downstream_activity_ms = Arc::new(AtomicU64::new(0));
 
-    let c2me_channel_capacity = config
-        .general
-        .me_c2me_channel_capacity
-        .max(C2ME_CHANNEL_CAPACITY_FALLBACK);
     let c2me_send_timeout = match config.general.me_c2me_send_timeout_ms {
         0 => None,
         timeout_ms => Some(Duration::from_millis(timeout_ms)),
     };
-    let c2me_byte_budget = c2me_queued_permit_budget(c2me_channel_capacity, frame_limit);
-    let c2me_byte_semaphore = Arc::new(Semaphore::new(c2me_byte_budget));
-    let (c2me_tx, c2me_rx) = mpsc::channel::<C2MeCommand>(c2me_channel_capacity);
-    let me_pool_c2me = me_pool.clone();
-    let c2me_sender = AbortOnDropHandle::new(tokio::spawn(run_c2me_sender(
-        c2me_rx,
-        me_pool_c2me,
-        conn_id,
-        success,
-        peer,
-        translated_local_addr,
-        effective_tag_array,
-    )));
+    let mut cached_writer: Option<BoundWriterHandle> = None;
 
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let flow_cancel = CancellationToken::new();
@@ -232,7 +216,6 @@ where
         stop_rx,
     )));
     let mut child_tasks = RelayChildTasks {
-        c2me_sender,
         me_writer,
         flow_cancel: flow_cancel.clone(),
         stop_tx: Some(stop_tx),
@@ -245,7 +228,6 @@ where
     );
 
     let mut main_result: Result<()> = Ok(());
-    let mut c2me_completed = None;
     let mut writer_completed = None;
     let mut client_closed = false;
     let mut frame_counter: u64 = 0;
@@ -271,14 +253,7 @@ where
                 user = %user,
                 "Middle-relay pressure eviction for idle-candidate session"
             );
-            let _ = enqueue_c2me_command_in(
-                shared.as_ref(),
-                &c2me_tx,
-                C2MeCommand::Close,
-                c2me_send_timeout,
-                stats.as_ref(),
-            )
-            .await;
+            let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
             main_result = Err(ProxyError::Proxy(
                 "middle-relay session evicted under pressure (idle-candidate)".to_string(),
             ));
@@ -298,24 +273,13 @@ where
             );
             let _cutover_park_lease = stats.acquire_middle_cutover_park_lease();
             tokio::time::sleep(delay).await;
-            let _ = enqueue_c2me_command_in(
-                shared.as_ref(),
-                &c2me_tx,
-                C2MeCommand::Close,
-                c2me_send_timeout,
-                stats.as_ref(),
-            )
-            .await;
+            let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
             main_result = Err(ProxyError::RouteSwitched);
             break;
         }
 
         tokio::select! {
             // A terminal child result must wake an otherwise idle client relay.
-            joined = &mut child_tasks.c2me_sender => {
-                c2me_completed = Some(joined);
-                break;
-            }
             joined = &mut child_tasks.me_writer => {
                 writer_completed = Some(joined);
                 break;
@@ -326,14 +290,7 @@ where
                     conn_id,
                     "Disabled user middle session cancelled"
                 );
-                let _ = enqueue_c2me_command_in(
-                    shared.as_ref(),
-                    &c2me_tx,
-                    C2MeCommand::Close,
-                    c2me_send_timeout,
-                    stats.as_ref(),
-                )
-                .await;
+                let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
                 main_result = Err(ProxyError::UserDisabled {
                     user: user.clone(),
                 });
@@ -419,50 +376,78 @@ where
                         if payload.len() >= 8 && payload[..8].iter().all(|b| *b == 0) {
                             flags |= RPC_FLAG_NOT_ENCRYPTED;
                         }
-                        let payload_permit = match acquire_c2me_payload_permit(
-                            &c2me_byte_semaphore,
-                            payload.len(),
-                            c2me_send_timeout,
-                            stats.as_ref(),
-                        )
-                        .await
+                        // Send directly into the ME writer using the session-cached handle
+                        // while staying responsive to downstream exit, cancellation, and send timeout.
+                        let full_before = stats.get_me_c2me_send_full_total();
+                        let mut cancelled_during_send = false;
+                        let mut send_failed: Option<ProxyError> = None;
                         {
-                            Ok(permit) => permit,
-                            Err(e) => {
-                                main_result = Err(e);
-                                break;
+                            let send_fut = async {
+                                let direct = me_pool.send_proxy_req_pooled_cached(
+                                    conn_id,
+                                    success.dc_idx,
+                                    peer,
+                                    translated_local_addr,
+                                    payload,
+                                    flags,
+                                    effective_tag_array,
+                                    &mut cached_writer,
+                                );
+                                match c2me_send_timeout {
+                                    Some(send_timeout) => match timeout(send_timeout, direct).await
+                                    {
+                                        Ok(res) => res,
+                                        Err(_) => {
+                                            stats.increment_me_c2me_send_full_total();
+                                            stats.increment_me_c2me_send_timeout_total();
+                                            Err(ProxyError::Proxy("ME sender send timeout".into()))
+                                        }
+                                    },
+                                    None => direct.await,
+                                }
+                            };
+                            tokio::select! {
+                                biased;
+                                joined = &mut child_tasks.me_writer => {
+                                    writer_completed = Some(joined);
+                                }
+                                _ = session_cancel.cancelled() => {
+                                    cancelled_during_send = true;
+                                }
+                                send_res = send_fut => {
+                                    if let Err(e) = send_res {
+                                        send_failed = Some(e);
+                                    }
+                                }
                             }
-                        };
-                        // Keep client read loop lightweight: route heavy ME send path via a dedicated task.
-                        if enqueue_c2me_command_in(
-                            shared.as_ref(),
-                            &c2me_tx,
-                            C2MeCommand::Data {
-                                payload,
-                                flags,
-                                _permit: payload_permit,
-                            },
-                            c2me_send_timeout,
-                            stats.as_ref(),
-                        )
-                        .await
-                            .is_err()
-                        {
-                            main_result = Err(ProxyError::Proxy("ME sender channel closed".into()));
+                        }
+                        if stats.get_me_c2me_send_full_total() > full_before {
+                            note_relay_pressure_event_in(shared.as_ref());
+                        }
+                        if writer_completed.is_some() {
+                            break;
+                        }
+                        if cancelled_during_send {
+                            warn!(
+                                user = %user,
+                                conn_id,
+                                "Disabled user middle session cancelled"
+                            );
+                            let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
+                            main_result = Err(ProxyError::UserDisabled {
+                                user: user.clone(),
+                            });
+                            break;
+                        }
+                        if let Some(e) = send_failed {
+                            main_result = Err(e);
                             break;
                         }
                     }
                     Ok(None) => {
                         debug!(conn_id, "Client EOF");
                         client_closed = true;
-                        let _ = enqueue_c2me_command_in(
-                            shared.as_ref(),
-                            &c2me_tx,
-                            C2MeCommand::Close,
-                            c2me_send_timeout,
-                            stats.as_ref(),
-                        )
-                        .await;
+                        let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
                         break;
                     }
                     Err(e) => {
@@ -475,21 +460,18 @@ where
     }
 
     drop(c2me_octets_batch);
-    drop(c2me_tx);
-    let (c2me_result, mut writer_result) = child_tasks
-        .finish(c2me_completed, writer_completed, stats.as_ref())
-        .await;
+    drop(cached_writer);
+    let mut writer_result = child_tasks.finish(writer_completed, stats.as_ref()).await;
 
     // A client-initiated close can unregister the ME channel before its writer exits.
     if client_closed && matches!(writer_result, Err(ProxyError::MiddleConnectionLost)) {
         writer_result = Ok(());
     }
 
-    let result = match (main_result, c2me_result, writer_result) {
-        (Ok(()), Ok(()), Ok(())) => Ok(()),
-        (Err(e), _, _) => Err(e),
-        (_, Err(e), _) => Err(e),
-        (_, _, Err(e)) => Err(e),
+    let result = match (main_result, writer_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), _) => Err(e),
+        (_, Err(e)) => Err(e),
     };
 
     debug!(
