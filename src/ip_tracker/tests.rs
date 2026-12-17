@@ -486,7 +486,7 @@ async fn test_compact_prunes_stale_recent_entries() {
     let stale_ip = test_ipv4(10, 3, 0, 1);
     {
         let shard_idx = UserIpTracker::shard_idx(&stale_user);
-        let mut shard = tracker.shards[shard_idx].write().await;
+        let mut shard = tracker.shards[shard_idx].write();
         shard
             .recent_ips
             .entry(stale_user.clone())
@@ -498,7 +498,7 @@ async fn test_compact_prunes_stale_recent_entries() {
     tracker.maybe_compact_empty_users().await;
 
     let shard_idx = UserIpTracker::shard_idx(&stale_user);
-    let shard = tracker.shards[shard_idx].read().await;
+    let shard = tracker.shards[shard_idx].read();
     let stale_exists = shard
         .recent_ips
         .get(&stale_user)
@@ -520,4 +520,69 @@ async fn test_time_window_allows_same_ip_reconnect() {
     assert!(tracker.check_and_add("test_user", ip1).await.is_ok());
     tracker.remove_ip("test_user", ip1).await;
     assert!(tracker.check_and_add("test_user", ip1).await.is_ok());
+}
+
+#[tokio::test]
+async fn rejected_admission_does_not_leak_empty_user_maps() {
+    let tracker = UserIpTracker::new();
+    tracker.set_user_limit("tw_user", 1).await;
+    tracker
+        .set_limit_policy(UserMaxUniqueIpsMode::TimeWindow, 30)
+        .await;
+
+    let ip1 = test_ipv4(10, 5, 0, 1);
+    let ip2 = test_ipv4(10, 5, 0, 2);
+
+    tracker.check_and_add("tw_user", ip1).await.unwrap();
+    tracker.remove_ip("tw_user", ip1).await;
+
+    // Second unique IP is denied by TimeWindow; active_ips must not gain an empty map.
+    assert!(tracker.check_and_add("tw_user", ip2).await.is_err());
+    let stats = tracker.memory_stats().await;
+    assert_eq!(stats.active_users, 0);
+    assert_eq!(stats.active_entries, 0);
+    assert_eq!(stats.recent_users, 1);
+    assert!(tracker.get_stats().await.is_empty());
+
+    // Cap rejection on a brand-new user must not leak empty active or recent maps.
+    tracker
+        .active_entry_count
+        .store(MAX_ACTIVE_IP_ENTRIES, Ordering::Relaxed);
+    assert!(tracker.check_and_add("capped_user", ip1).await.is_err());
+    let shard_idx = UserIpTracker::shard_idx("capped_user");
+    let shard = tracker.shards[shard_idx].read();
+    assert!(!shard.active_ips.contains_key("capped_user"));
+    assert!(!shard.recent_ips.contains_key("capped_user"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_incarnation_admission_and_release_preserve_counts() {
+    let tracker = Arc::new(UserIpTracker::new());
+    tracker.set_user_limit("inc_user", 8).await;
+
+    let mut handles = Vec::new();
+    for worker in 0..8u8 {
+        let tracker = Arc::clone(&tracker);
+        handles.push(tokio::spawn(async move {
+            let ip = test_ipv4(10, 6, 0, worker + 1);
+            for _ in 0..256 {
+                if tracker
+                    .check_and_add_for_incarnation("inc_user", 2, ip)
+                    .await
+                    .is_ok()
+                {
+                    tracker.remove_ip_for_incarnation("inc_user", 2, ip).await;
+                }
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    assert_eq!(tracker.get_active_ip_count("inc_user").await, 0);
+    let stats = tracker.memory_stats().await;
+    assert_eq!(stats.active_users, 0);
+    assert_eq!(stats.active_entries, 0);
 }

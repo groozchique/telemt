@@ -1,17 +1,17 @@
 use std::borrow::Borrow;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use lru::LruCache;
 use parking_lot::Mutex;
 use tracing::debug;
 
 const REPLAY_INLINE_KEY_CAP: usize = 48;
+const EMPTY_SLOT: u64 = 0;
 
 #[derive(Clone)]
 enum ReplayKey {
@@ -78,15 +78,18 @@ pub struct ReplayChecker {
     next_claim_token: AtomicU64,
 }
 
-struct ReplayEntry {
-    seq: u64,
+struct CommittedEntry {
+    ts: Instant,
+    hash: u64,
+    key: ReplayKey,
 }
 
 struct ReplayShard {
-    cache: LruCache<ReplayKey, ReplayEntry>,
+    entries: VecDeque<CommittedEntry>,
+    table: Vec<u64>,
     pending: HashMap<ReplayKey, u64>,
-    queue: VecDeque<(Instant, ReplayKey, u64)>,
-    seq_counter: u64,
+    hasher: RandomState,
+    head_seq: u64,
     capacity: usize,
 }
 
@@ -97,32 +100,167 @@ enum ReplayClaimResult {
     Capacity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayAddResult {
+    Added,
+    Duplicate,
+    Capacity,
+}
+
 impl ReplayShard {
     fn new(cap: NonZeroUsize) -> Self {
         Self {
-            cache: LruCache::new(cap),
+            entries: VecDeque::new(),
+            table: Vec::new(),
             pending: HashMap::new(),
-            queue: VecDeque::with_capacity(cap.get()),
-            seq_counter: 0,
+            hasher: RandomState::new(),
+            head_seq: 1,
             capacity: cap.get(),
         }
     }
 
-    fn next_seq(&mut self) -> u64 {
-        self.seq_counter += 1;
-        self.seq_counter
+    fn hash_key(&self, key: &[u8]) -> u64 {
+        self.hasher.hash_one(key)
+    }
+
+    fn insert_into_table(table: &mut [u64], hash: u64, seq: u64) {
+        let mask = table.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        for _ in 0..table.len() {
+            if table[slot] == EMPTY_SLOT {
+                table[slot] = seq;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn rebuild_table(&mut self, new_len: usize) {
+        let size = new_len.max(8).next_power_of_two();
+        let mut new_table = vec![EMPTY_SLOT; size];
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let seq = self.head_seq + idx as u64;
+            Self::insert_into_table(&mut new_table, entry.hash, seq);
+        }
+        self.table = new_table;
+    }
+
+    fn contains_committed_with_hash(&self, key: &[u8], hash: u64) -> bool {
+        if self.table.is_empty() {
+            return false;
+        }
+        let mask = self.table.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        for _ in 0..self.table.len() {
+            let seq = self.table[slot];
+            if seq == EMPTY_SLOT {
+                return false;
+            }
+            if let Some(idx) = seq.checked_sub(self.head_seq)
+                && let Some(entry) = self.entries.get(idx as usize)
+                && entry.hash == hash
+                && entry.key.as_slice() == key
+            {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+        false
+    }
+
+    fn contains_committed(&self, key: &[u8]) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let hash = self.hash_key(key);
+        self.contains_committed_with_hash(key, hash)
+    }
+
+    fn remove_from_table(&mut self, hash: u64, target_seq: u64) {
+        if self.table.is_empty() {
+            return;
+        }
+        let mask = self.table.len() - 1;
+        let mut hole = (hash as usize) & mask;
+        let mut found = false;
+        for _ in 0..self.table.len() {
+            let seq = self.table[hole];
+            if seq == EMPTY_SLOT {
+                return;
+            }
+            if seq == target_seq {
+                found = true;
+                break;
+            }
+            hole = (hole + 1) & mask;
+        }
+        if !found {
+            return;
+        }
+
+        // Backward-shift deletion preserves linear-probing chains without tombstones.
+        let mut cur = (hole + 1) & mask;
+        for _ in 0..self.table.len() {
+            let seq = self.table[cur];
+            if seq == EMPTY_SLOT {
+                self.table[hole] = EMPTY_SLOT;
+                return;
+            }
+            let ideal = seq
+                .checked_sub(self.head_seq)
+                .and_then(|idx| self.entries.get(idx as usize))
+                .map(|entry| (entry.hash as usize) & mask)
+                .unwrap_or(cur);
+            if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
+                self.table[hole] = seq;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        self.table[hole] = EMPTY_SLOT;
+    }
+
+    fn push_committed(&mut self, entry: CommittedEntry) {
+        let seq = match self.head_seq.checked_add(self.entries.len() as u64) {
+            Some(seq) if seq != EMPTY_SLOT => seq,
+            _ => {
+                self.head_seq = 1;
+                let target = (self.entries.len().saturating_add(1) * 2)
+                    .max(8)
+                    .next_power_of_two();
+                self.entries.push_back(entry);
+                self.rebuild_table(target);
+                return;
+            }
+        };
+        let hash = entry.hash;
+        self.entries.push_back(entry);
+        if self.table.is_empty() || self.entries.len() * 8 > self.table.len() * 5 {
+            let target = (self.entries.len() * 2).max(8).next_power_of_two();
+            self.rebuild_table(target);
+        } else {
+            Self::insert_into_table(&mut self.table, hash, seq);
+        }
+    }
+
+    fn clear_committed(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.entries.clear();
+        self.table.clear();
+        self.head_seq = 1;
     }
 
     fn cleanup(&mut self, now: Instant, window: Duration) {
         if window.is_zero() {
-            self.cache.clear();
-            self.queue.clear();
+            self.clear_committed();
             return;
         }
         let cutoff = now.checked_sub(window).unwrap_or(now);
 
-        while let Some((ts, _, _)) = self.queue.front() {
-            if *ts >= cutoff {
+        while let Some(entry) = self.entries.front() {
+            if entry.ts >= cutoff {
                 break;
             }
             self.evict_queue_front();
@@ -130,14 +268,15 @@ impl ReplayShard {
     }
 
     fn evict_queue_front(&mut self) {
-        let Some((_, key, queue_seq)) = self.queue.pop_front() else {
+        let Some(front_hash) = self.entries.front().map(|entry| entry.hash) else {
             return;
         };
-
-        if let Some(entry) = self.cache.peek(key.as_slice())
-            && entry.seq == queue_seq
-        {
-            self.cache.pop(key.as_slice());
+        let front_seq = self.head_seq;
+        self.remove_from_table(front_hash, front_seq);
+        self.entries.pop_front();
+        self.head_seq = self.head_seq.wrapping_add(1);
+        if self.entries.is_empty() {
+            self.head_seq = 1;
         }
     }
 
@@ -146,27 +285,54 @@ impl ReplayShard {
             return false;
         }
         self.cleanup(now, window);
-        self.cache.get(key).is_some() || self.pending.contains_key(key)
+        self.contains_committed(key) || self.pending.contains_key(key)
+    }
+
+    fn check_and_add(&mut self, key: &[u8], now: Instant, window: Duration) -> ReplayAddResult {
+        if window.is_zero() {
+            self.clear_committed();
+            return ReplayAddResult::Added;
+        }
+        self.cleanup(now, window);
+        let hash = self.hash_key(key);
+        if self.contains_committed_with_hash(key, hash) || self.pending.contains_key(key) {
+            return ReplayAddResult::Duplicate;
+        }
+        while self.entries.len().saturating_add(self.pending.len()) >= self.capacity {
+            if self.entries.is_empty() {
+                return ReplayAddResult::Capacity;
+            }
+            self.evict_queue_front();
+        }
+
+        self.push_committed(CommittedEntry {
+            ts: now,
+            hash,
+            key: ReplayKey::from_slice(key),
+        });
+        ReplayAddResult::Added
     }
 
     fn add_owned(&mut self, key: ReplayKey, now: Instant, window: Duration) -> bool {
         if window.is_zero() {
+            self.clear_committed();
             return true;
         }
         self.cleanup(now, window);
-        if self.cache.peek(key.as_slice()).is_some() || self.pending.contains_key(key.as_slice()) {
+        let hash = self.hash_key(key.as_slice());
+        if self.contains_committed_with_hash(key.as_slice(), hash)
+            || self.pending.contains_key(key.as_slice())
+        {
             return true;
         }
-        while self.cache.len().saturating_add(self.pending.len()) >= self.capacity {
-            if self.queue.is_empty() {
+        while self.entries.len().saturating_add(self.pending.len()) >= self.capacity {
+            if self.entries.is_empty() {
                 return false;
             }
             self.evict_queue_front();
         }
 
-        let seq = self.next_seq();
-        self.cache.put(key.clone(), ReplayEntry { seq });
-        self.queue.push_back((now, key, seq));
+        self.push_committed(CommittedEntry { ts: now, hash, key });
         true
     }
 
@@ -181,11 +347,11 @@ impl ReplayShard {
             return ReplayClaimResult::Claimed;
         }
         self.cleanup(now, window);
-        if self.cache.peek(key.as_slice()).is_some() || self.pending.contains_key(key.as_slice()) {
+        if self.contains_committed(key.as_slice()) || self.pending.contains_key(key.as_slice()) {
             return ReplayClaimResult::Duplicate;
         }
-        while self.cache.len().saturating_add(self.pending.len()) >= self.capacity {
-            if self.queue.is_empty() {
+        while self.entries.len().saturating_add(self.pending.len()) >= self.capacity {
+            if self.entries.is_empty() {
                 return ReplayClaimResult::Capacity;
             }
             self.evict_queue_front();
@@ -203,7 +369,7 @@ impl ReplayShard {
     }
 
     fn len(&self) -> usize {
-        self.cache.len().saturating_add(self.pending.len())
+        self.entries.len().saturating_add(self.pending.len())
     }
 }
 
@@ -260,7 +426,7 @@ impl ReplayChecker {
         const MIN_TLS_REPLAY_WINDOW: Duration = Duration::from_secs(120);
         let num_shards = 64;
         let shard_capacity = (total_capacity / num_shards).max(1);
-        let cap = NonZeroUsize::new(shard_capacity).unwrap();
+        let cap = NonZeroUsize::new(shard_capacity).unwrap_or(NonZeroUsize::MIN);
 
         let mut handshake_shards = Vec::with_capacity(num_shards);
         let mut tls_shards = Vec::with_capacity(num_shards);
@@ -316,20 +482,20 @@ impl ReplayChecker {
     ) -> bool {
         self.checks.fetch_add(1, Ordering::Relaxed);
         let idx = self.get_shard_idx(data);
-        let owned_key = ReplayKey::from_slice(data);
         let mut shard = shards[idx].lock();
-        let now = Instant::now();
-        let found = shard.check(data, now, window);
-        if found {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
-        if shard.add_owned(owned_key, now, window) {
-            self.additions.fetch_add(1, Ordering::Relaxed);
-            false
-        } else {
-            self.capacity_rejections.fetch_add(1, Ordering::Relaxed);
-            true
+        match shard.check_and_add(data, Instant::now(), window) {
+            ReplayAddResult::Added => {
+                self.additions.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+            ReplayAddResult::Duplicate => {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            ReplayAddResult::Capacity => {
+                self.capacity_rejections.fetch_add(1, Ordering::Relaxed);
+                true
+            }
         }
     }
 
@@ -427,12 +593,12 @@ impl ReplayChecker {
         for shard in &self.handshake_shards {
             let s = shard.lock();
             total_entries += s.len();
-            total_queue_len += s.queue.len();
+            total_queue_len += s.entries.len();
         }
         for shard in &self.tls_shards {
             let s = shard.lock();
             total_entries += s.len();
-            total_queue_len += s.queue.len();
+            total_queue_len += s.entries.len();
         }
 
         ReplayStats {

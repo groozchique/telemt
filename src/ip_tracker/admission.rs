@@ -114,14 +114,17 @@ impl UserIpTracker {
         let now = Instant::now();
 
         let shard_idx = Self::shard_idx(username);
-        let mut shard = self.shards[shard_idx].write().await;
-        if let Some(current) = shard.incarnations.get(username).copied() {
-            if current > incarnation {
+        #[cfg(test)]
+        self.await_test_shard_gate(shard_idx).await;
+        let mut shard = self.shards[shard_idx].write();
+        if let Some(current) = shard.incarnations.get_mut(username) {
+            if *current > incarnation {
                 return Err(format!(
                     "IP tracker rejected stale user incarnation for '{username}'"
                 ));
             }
-            if current < incarnation {
+            if *current < incarnation {
+                *current = incarnation;
                 let removed_active = shard
                     .active_ips
                     .remove(username)
@@ -134,19 +137,26 @@ impl UserIpTracker {
                     .unwrap_or(0);
                 Self::decrement_counter(&self.active_entry_count, removed_active);
                 Self::decrement_counter(&self.recent_entry_count, removed_recent);
-                shard.incarnations.insert(username.to_string(), incarnation);
             }
         } else {
             shard.incarnations.insert(username.to_string(), incarnation);
         }
-        let user_active = shard.active_ips.entry(username.to_string()).or_default();
-        let active_contains_ip = user_active.contains_key(&ip);
-        let active_len = user_active.len();
-        let user_recent = shard.recent_ips.entry(username.to_string()).or_default();
-        let pruned_recent_entries = Self::prune_recent(user_recent, now, window);
-        Self::decrement_counter(&self.recent_entry_count, pruned_recent_entries);
-        let recent_contains_ip = user_recent.contains_key(&ip);
-        let recent_len = user_recent.len();
+
+        let shard = &mut *shard;
+        let user_active = shard.active_ips.get_mut(username);
+        let mut user_recent = shard.recent_ips.get_mut(username);
+        let (active_contains_ip, active_len) = match user_active.as_deref() {
+            Some(map) => (map.contains_key(&ip), map.len()),
+            None => (false, 0),
+        };
+        let (recent_contains_ip, recent_len) = match user_recent.as_deref_mut() {
+            Some(map) => {
+                let pruned_recent_entries = Self::prune_recent(map, now, window);
+                Self::decrement_counter(&self.recent_entry_count, pruned_recent_entries);
+                (map.contains_key(&ip), map.len())
+            }
+            None => (false, 0),
+        };
 
         if active_contains_ip {
             if !recent_contains_ip
@@ -159,18 +169,18 @@ impl UserIpTracker {
                     MAX_RECENT_IP_ENTRIES
                 ));
             }
-            let Some(count) = shard
-                .active_ips
-                .get_mut(username)
-                .and_then(|user_active| user_active.get_mut(&ip))
-            else {
+            let Some(count) = user_active.and_then(|map| map.get_mut(&ip)) else {
                 return Err(format!(
                     "IP tracker active entry unavailable for user '{username}'"
                 ));
             };
             *count = count.saturating_add(1);
-            if let Some(user_recent) = shard.recent_ips.get_mut(username) {
-                user_recent.insert(ip, now);
+            if let Some(map) = user_recent {
+                map.insert(ip, now);
+            } else {
+                let mut map = HashMap::new();
+                map.insert(ip, now);
+                shard.recent_ips.insert(username.to_string(), map);
             }
             return Ok(());
         }
@@ -216,28 +226,27 @@ impl UserIpTracker {
             reserved_recent = true;
         }
 
-        let Some(user_active) = shard.active_ips.get_mut(username) else {
-            Self::decrement_counter(&self.active_entry_count, 1);
-            if reserved_recent {
-                Self::decrement_counter(&self.recent_entry_count, 1);
-            }
-            return Err(format!(
-                "IP tracker active entry unavailable for user '{username}'"
-            ));
+        let inserted_active_prev = if let Some(map) = user_active {
+            map.insert(ip, 1)
+        } else {
+            let mut map = HashMap::new();
+            map.insert(ip, 1);
+            shard.active_ips.insert(username.to_string(), map);
+            None
         };
-        if user_active.insert(ip, 1).is_some() {
+        if inserted_active_prev.is_some() {
             Self::decrement_counter(&self.active_entry_count, 1);
         }
-        let Some(user_recent) = shard.recent_ips.get_mut(username) else {
-            Self::decrement_counter(&self.active_entry_count, 1);
-            if reserved_recent {
-                Self::decrement_counter(&self.recent_entry_count, 1);
-            }
-            return Err(format!(
-                "IP tracker recent entry unavailable for user '{username}'"
-            ));
+
+        let inserted_recent_prev = if let Some(map) = user_recent {
+            map.insert(ip, now)
+        } else {
+            let mut map = HashMap::new();
+            map.insert(ip, now);
+            shard.recent_ips.insert(username.to_string(), map);
+            None
         };
-        if user_recent.insert(ip, now).is_some() && reserved_recent {
+        if inserted_recent_prev.is_some() && reserved_recent {
             Self::decrement_counter(&self.recent_entry_count, 1);
         }
         Ok(())
@@ -255,7 +264,9 @@ impl UserIpTracker {
         ip: IpAddr,
     ) {
         let shard_idx = Self::shard_idx(username);
-        let mut shard = self.shards[shard_idx].write().await;
+        #[cfg(test)]
+        self.await_test_shard_gate(shard_idx).await;
+        let mut shard = self.shards[shard_idx].write();
         if shard.incarnations.get(username).copied() != Some(incarnation) {
             return;
         }

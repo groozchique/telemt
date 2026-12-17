@@ -45,3 +45,129 @@ fn pending_capacity_rejection_is_not_reported_as_a_replay_hit() {
     );
     drop(first);
 }
+
+fn assert_shard_index_invariants(shard: &ReplayShard) {
+    let mut non_empty = 0usize;
+    let mut seen_seqs = std::collections::HashSet::with_capacity(shard.entries.len());
+    for &seq in &shard.table {
+        if seq != EMPTY_SLOT {
+            non_empty += 1;
+            assert!(
+                seen_seqs.insert(seq),
+                "duplicate seq {seq} in replay index table"
+            );
+            let idx = (seq - shard.head_seq) as usize;
+            assert!(
+                idx < shard.entries.len(),
+                "out-of-range seq {seq} (head_seq={}, len={})",
+                shard.head_seq,
+                shard.entries.len()
+            );
+        }
+    }
+    assert_eq!(non_empty, shard.entries.len());
+    for entry in &shard.entries {
+        assert!(
+            shard.contains_committed_with_hash(entry.key.as_slice(), entry.hash),
+            "every committed entry must remain reachable in open-addressed table"
+        );
+    }
+}
+
+#[test]
+fn forced_hash_collision_wrap_and_backward_shift_eviction_preserve_exact_keys() {
+    let capacity = NonZeroUsize::new(5).unwrap();
+    let mut shard = ReplayShard::new(capacity);
+    let now = Instant::now();
+
+    // Force four distinct keys onto bucket 7 (wrapping 7 -> 0 -> 1 -> 2 in an 8-slot table)
+    // and one key onto bucket 0 (pushed to slot 3).
+    let entries: &[(&[u8], u64)] = &[
+        (b"wrap-key-a", 7),
+        (b"wrap-key-b", 7),
+        (b"wrap-key-c", 7),
+        (b"wrap-key-d", 7),
+        (b"bucket-zero-key", 0),
+    ];
+    for &(key, hash) in entries {
+        shard.push_committed(CommittedEntry {
+            ts: now,
+            hash,
+            key: ReplayKey::from_slice(key),
+        });
+    }
+    assert_eq!(shard.table.len(), 8);
+    assert_shard_index_invariants(&shard);
+    // Distinct key with the same colliding hash must never false-positive.
+    assert!(!shard.contains_committed_with_hash(b"unseen-colliding-key", 7));
+    assert!(!shard.contains_committed_with_hash(b"unseen-zero-key", 0));
+
+    for evicted in 0..entries.len() {
+        shard.evict_queue_front();
+        assert_shard_index_invariants(&shard);
+        for &(gone_key, gone_hash) in &entries[..=evicted] {
+            assert!(!shard.contains_committed_with_hash(gone_key, gone_hash));
+        }
+        for &(live_key, live_hash) in &entries[evicted + 1..] {
+            assert!(shard.contains_committed_with_hash(live_key, live_hash));
+        }
+    }
+    assert!(shard.entries.is_empty());
+    assert_eq!(shard.head_seq, 1);
+}
+
+#[test]
+fn compact_fifo_shard_matches_reference_model_under_eviction_and_expiry_stress() {
+    for cap_val in [1usize, 3, 5, 12] {
+        let cap = NonZeroUsize::new(cap_val).unwrap();
+        let mut shard = ReplayShard::new(cap);
+        let mut model: VecDeque<(Instant, Vec<u8>)> = VecDeque::new();
+        let base = Instant::now();
+        let window = Duration::from_secs(10);
+
+        let mut state = 0x5EED_CAFE_1234_5678u64 ^ (cap_val as u64);
+        for step in 0..600u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+
+            let now = base + Duration::from_millis(step * 40);
+            let cutoff = now.checked_sub(window).unwrap_or(now);
+            while model.front().is_some_and(|(ts, _)| *ts < cutoff) {
+                model.pop_front();
+            }
+
+            // Exercise inline (0, 8, 16, 48) and heap (64) key lengths.
+            let key_len = match state & 7 {
+                0 => 0,
+                1 => 8,
+                2 | 3 => 16,
+                4 | 5 => 48,
+                _ => 64,
+            };
+            let key_id = (state >> 8) % 24;
+            let mut key = vec![(key_id as u8).wrapping_mul(31); key_len];
+            if key_len >= 8 {
+                key[..8].copy_from_slice(&key_id.to_le_bytes());
+            }
+
+            let expected_present = model.iter().any(|(_, existing)| existing == &key);
+            if (state >> 16) & 3 == 0 {
+                assert_eq!(shard.check(&key, now, window), expected_present);
+            } else {
+                let res = shard.check_and_add(&key, now, window);
+                if expected_present {
+                    assert_eq!(res, ReplayAddResult::Duplicate);
+                } else {
+                    assert_eq!(res, ReplayAddResult::Added);
+                    while model.len() >= cap_val {
+                        model.pop_front();
+                    }
+                    model.push_back((now, key));
+                }
+            }
+            assert_eq!(shard.len(), model.len());
+            assert_shard_index_invariants(&shard);
+        }
+    }
+}

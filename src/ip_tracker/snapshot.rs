@@ -25,7 +25,7 @@ impl UserIpTracker {
         let window = Self::limit_window(&policy);
         let now = Instant::now();
         for shard_lock in self.shards.iter() {
-            let mut shard = shard_lock.write().await;
+            let mut shard = shard_lock.write();
             let mut pruned_recent_entries = 0usize;
             for user_recent in shard.recent_ips.values_mut() {
                 pruned_recent_entries = pruned_recent_entries.saturating_add(Self::prune_recent(
@@ -87,7 +87,7 @@ impl UserIpTracker {
         let mut active_entries = 0usize;
         let mut recent_entries = 0usize;
         for shard_lock in self.shards.iter() {
-            let shard = shard_lock.read().await;
+            let shard = shard_lock.read();
             active_users = active_users.saturating_add(shard.active_ips.len());
             recent_users = recent_users.saturating_add(shard.recent_ips.len());
             active_entries =
@@ -124,7 +124,7 @@ impl UserIpTracker {
         let mut counts = HashMap::with_capacity(users.len());
         for user in users {
             let shard_idx = Self::shard_idx(user);
-            let shard = self.shards[shard_idx].read().await;
+            let shard = self.shards[shard_idx].read();
             let count = if let Some(user_recent) = shard.recent_ips.get(user) {
                 user_recent
                     .values()
@@ -143,7 +143,7 @@ impl UserIpTracker {
         let mut out = HashMap::with_capacity(users.len());
         for user in users {
             let shard_idx = Self::shard_idx(user);
-            let shard = self.shards[shard_idx].read().await;
+            let shard = self.shards[shard_idx].read();
             let mut ips = shard
                 .active_ips
                 .get(user)
@@ -164,7 +164,7 @@ impl UserIpTracker {
         let mut out = HashMap::with_capacity(users.len());
         for user in users {
             let shard_idx = Self::shard_idx(user);
-            let shard = self.shards[shard_idx].read().await;
+            let shard = self.shards[shard_idx].read();
             let mut ips = if let Some(user_recent) = shard.recent_ips.get(user) {
                 user_recent
                     .iter()
@@ -183,7 +183,7 @@ impl UserIpTracker {
     pub async fn get_active_ip_count(&self, username: &str) -> usize {
         self.drain_cleanup_queue().await;
         let shard_idx = Self::shard_idx(username);
-        let shard = self.shards[shard_idx].read().await;
+        let shard = self.shards[shard_idx].read();
         shard
             .active_ips
             .get(username)
@@ -194,7 +194,7 @@ impl UserIpTracker {
     pub async fn get_active_ips(&self, username: &str) -> Vec<IpAddr> {
         self.drain_cleanup_queue().await;
         let shard_idx = Self::shard_idx(username);
-        let shard = self.shards[shard_idx].read().await;
+        let shard = self.shards[shard_idx].read();
         shard
             .active_ips
             .get(username)
@@ -211,7 +211,7 @@ impl UserIpTracker {
         let policy = self.limit_policy.load();
         let mut active_counts = Vec::new();
         for shard_lock in self.shards.iter() {
-            let shard = shard_lock.read().await;
+            let shard = shard_lock.read();
             active_counts.extend(
                 shard
                     .active_ips
@@ -241,15 +241,15 @@ impl UserIpTracker {
         incarnation: UserIncarnation,
     ) {
         let shard_idx = Self::shard_idx(username);
-        let mut shard = self.shards[shard_idx].write().await;
-        if shard
-            .incarnations
-            .get(username)
-            .is_some_and(|current| *current > incarnation)
-        {
-            return;
+        let mut shard = self.shards[shard_idx].write();
+        if let Some(current) = shard.incarnations.get_mut(username) {
+            if *current > incarnation {
+                return;
+            }
+            *current = incarnation;
+        } else {
+            shard.incarnations.insert(username.to_string(), incarnation);
         }
-        shard.incarnations.insert(username.to_string(), incarnation);
         let removed_active_entries = shard
             .active_ips
             .remove(username)
@@ -271,7 +271,7 @@ impl UserIpTracker {
             cleanup_drain_guards.push(drain_lock.lock().await);
         }
         for shard_lock in self.shards.iter() {
-            let mut shard = shard_lock.write().await;
+            let mut shard = shard_lock.write();
             shard.active_ips.clear();
             shard.recent_ips.clear();
             shard.incarnations.clear();
@@ -301,7 +301,7 @@ impl UserIpTracker {
     pub async fn is_ip_active(&self, username: &str, ip: IpAddr) -> bool {
         self.drain_cleanup_queue().await;
         let shard_idx = Self::shard_idx(username);
-        let shard = self.shards[shard_idx].read().await;
+        let shard = self.shards[shard_idx].read();
         shard
             .active_ips
             .get(username)

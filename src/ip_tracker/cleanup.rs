@@ -177,7 +177,9 @@ impl UserIpTracker {
         if to_remove.is_empty() {
             return;
         }
-        let mut shard = self.shards[shard_idx].write().await;
+        #[cfg(test)]
+        self.await_test_shard_gate(shard_idx).await;
+        let mut shard = self.shards[shard_idx].write();
         let mut removed_active_entries = 0usize;
         for ((queued_user, incarnation, ip), pending_count) in to_remove.entries() {
             if shard.incarnations.get(queued_user).copied() != Some(*incarnation) {
@@ -247,7 +249,9 @@ impl UserIpTracker {
             return;
         }
 
-        let mut shard = self.shards[shard_idx].write().await;
+        #[cfg(test)]
+        self.await_test_shard_gate(shard_idx).await;
+        let mut shard = self.shards[shard_idx].write();
         let mut removed_active_entries = 0usize;
         for ((user, incarnation, ip), pending_count) in to_remove.entries() {
             if shard.incarnations.get(user).copied() != Some(*incarnation) {
@@ -270,10 +274,12 @@ fn detach_user_cleanup<'a>(
     user: &str,
 ) -> DetachedCleanupBatch<'a> {
     let mut entries = CleanupBatch::new();
-    if let Some(incarnations) = queue.remove(user) {
+    if let Some((owned_user, incarnations)) = queue.remove_entry(user) {
+        let mut reusable_user = Some(owned_user);
         for (incarnation, ips) in incarnations {
             for (ip, count) in ips {
-                entries.insert((user.to_string(), incarnation, ip), count);
+                let key_user = reusable_user.take().unwrap_or_else(|| user.to_string());
+                entries.insert((key_user, incarnation, ip), count);
             }
         }
     }

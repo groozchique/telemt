@@ -12,7 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use tokio::sync::{Mutex as AsyncMutex, RwLock};
+use parking_lot::RwLock;
+use tokio::sync::Mutex as AsyncMutex;
+#[cfg(test)]
+use tokio::sync::RwLock as AsyncRwLock;
 
 use crate::config::UserMaxUniqueIpsMode;
 use crate::proxy::user_admission::UserIncarnation;
@@ -81,6 +84,8 @@ pub struct UserIpTracker {
     cleanup_shards: Arc<Box<[CleanupShard]>>,
     cleanup_drain_locks: Arc<Box<[AsyncMutex<()>]>>,
     #[cfg(test)]
+    shard_test_gates: Arc<Box<[AsyncRwLock<()>]>>,
+    #[cfg(test)]
     cleanup_queue_poison_probe: Arc<Mutex<HashMap<(String, IpAddr), usize>>>,
 }
 
@@ -119,6 +124,11 @@ impl UserIpTracker {
             .take(USER_IP_TRACKER_SHARDS)
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        #[cfg(test)]
+        let shard_test_gates = std::iter::repeat_with(|| AsyncRwLock::new(()))
+            .take(USER_IP_TRACKER_SHARDS)
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             shards: Arc::new(shards),
             active_entry_count: Arc::new(AtomicU64::new(0)),
@@ -132,6 +142,8 @@ impl UserIpTracker {
             cleanup_queue_len: Arc::new(AtomicU64::new(0)),
             cleanup_shards: Arc::new(cleanup_shards),
             cleanup_drain_locks: Arc::new(cleanup_drain_locks),
+            #[cfg(test)]
+            shard_test_gates: Arc::new(shard_test_gates),
             #[cfg(test)]
             cleanup_queue_poison_probe: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -239,6 +251,11 @@ impl UserIpTracker {
     pub(super) fn observe_cleanup_poison_for_tests(&self) {}
 
     #[cfg(test)]
+    pub(super) async fn await_test_shard_gate(&self, shard_idx: usize) {
+        let _gate = self.shard_test_gates[shard_idx].read().await;
+    }
+
+    #[cfg(test)]
     pub(crate) async fn hold_user_shard_for_tests(
         &self,
         user: &str,
@@ -246,7 +263,7 @@ impl UserIpTracker {
         release: tokio::sync::oneshot::Receiver<()>,
     ) {
         let shard_idx = Self::shard_idx(user);
-        let _guard = self.shards[shard_idx].write().await;
+        let _guard = self.shard_test_gates[shard_idx].write().await;
         let _ = entered.send(());
         let _ = release.await;
     }
