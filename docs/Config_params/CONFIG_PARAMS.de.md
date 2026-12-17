@@ -229,7 +229,7 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
 | [`me_d2c_flush_batch_max_frames`](#me_d2c_flush_batch_max_frames) | `usize` | `32` | `✔` |
 | [`me_d2c_flush_batch_max_bytes`](#me_d2c_flush_batch_max_bytes) | `usize` | `131072` | `✔` |
 | [`me_d2c_flush_batch_max_delay_us`](#me_d2c_flush_batch_max_delay_us) | `u64` | `500` | `✔` |
-| [`me_d2c_ack_flush_immediate`](#me_d2c_ack_flush_immediate) | `bool` | `true` | `✔` |
+| [`me_d2c_ack_flush_immediate`](#me_d2c_ack_flush_immediate) | `bool` | `false` | `✔` |
 | [`me_quota_soft_overshoot_bytes`](#me_quota_soft_overshoot_bytes) | `u64` | `65536` | `✔` |
 | [`me_d2c_frame_buf_shrink_threshold_bytes`](#me_d2c_frame_buf_shrink_threshold_bytes) | `usize` | `262144` | `✔` |
 | [`direct_relay_copy_buf_c2s_bytes`](#direct_relay_copy_buf_c2s_bytes) | `usize` | `65536` | `✔` |
@@ -281,7 +281,7 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
 | [`log_level`](#log_level) | `"debug"`, `"verbose"`, `"normal"` oder `"silent"` | `"normal"` | `✔` |
 | [`disable_colors`](#disable_colors) | `bool` | `false` | `✘` |
 | [`me_socks_kdf_policy`](#me_socks_kdf_policy) | `"strict"` oder `"compat"` | `"strict"` | `✔` |
-| [`me_route_backpressure_enabled`](#me_route_backpressure_enabled) | `bool` | `false` | `✔` |
+| [`me_route_backpressure_enabled`](#me_route_backpressure_enabled) | `bool` | `true` | `✔` |
 | [`me_route_fairshare_enabled`](#me_route_fairshare_enabled) | `bool` | `false` | `✔` |
 | [`me_route_backpressure_base_timeout_ms`](#me_route_backpressure_base_timeout_ms) | `u64` | `25` | `✔` |
 | [`me_route_backpressure_high_timeout_ms`](#me_route_backpressure_high_timeout_ms) | `u64` | `120` | `✔` |
@@ -684,7 +684,7 @@ WEB-Einstellungen haben unterschiedliche Lebensdauern: `carrier_method` und Retr
 
     ```toml
     [general]
-    me_d2c_ack_flush_immediate = true
+    me_d2c_ack_flush_immediate = false
     ```
 ## me_quota_soft_overshoot_bytes
   - **Einschränkungen / Validierung**: `0..=16777216` (Byte).
@@ -1156,7 +1156,7 @@ Gültige öffentliche SOCKS-Werte `BND.ADDR/BND.PORT` mit einem Port ungleich nu
 
     ```toml
     [general]
-    me_route_backpressure_enabled = false
+    me_route_backpressure_enabled = true
     ```
 ## me_route_fairshare_enabled
   - **Einschränkungen / Validierung**: `bool`.
