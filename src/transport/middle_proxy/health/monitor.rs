@@ -1,5 +1,6 @@
 use super::scheduler::{
-    HealthJob, HealthObservation, HealthScheduler, JobKind, JobOutcome, idle_refresh_ready, run_job,
+    HealthJob, HealthObservation, HealthScheduler, JobKind, JobOutcome, idle_refresh_ready,
+    run_job, shadow_rotate_ready,
 };
 use super::*;
 
@@ -196,8 +197,8 @@ pub async fn me_health_monitor(pool: Arc<MePool>, rng: Arc<SecureRandom>, _min_c
                 JobKind::Recover
             } else if entry.alive >= entry.target_required
                 && entry.endpoints.len() == 1
-                && pool.single_endpoint_shadow_rotate_interval().is_some()
-                && state.shadow_due.is_none_or(|due| due <= now)
+                && let Some(shadow_interval) = pool.single_endpoint_shadow_rotate_interval()
+                && shadow_rotate_ready(&mut state.shadow_due, now, shadow_interval)
             {
                 JobKind::Shadow
             } else {

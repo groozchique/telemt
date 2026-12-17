@@ -192,6 +192,16 @@ pub(super) fn idle_refresh_ready(
     })
 }
 
+/// Arms the first shadow-rotation deadline instead of rotating newly opened writers at startup.
+pub(super) fn shadow_rotate_ready(
+    shadow_due: &mut Option<Instant>,
+    now: Instant,
+    interval: Duration,
+) -> bool {
+    let due = *shadow_due.get_or_insert(now + interval);
+    due <= now
+}
+
 /// Executes at most one bounded writer operation, never a whole missing-writer batch.
 pub(super) async fn run_job(
     pool: Arc<MePool>,

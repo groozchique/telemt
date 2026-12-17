@@ -131,7 +131,7 @@ pub(super) async fn maybe_refresh_idle_writer_for_dc(
         key,
         now + Duration::from_secs(IDLE_REFRESH_SUCCESS_GUARD_SECS),
     );
-    info!(
+    debug!(
         dc = %dc,
         ?family,
         %endpoint,

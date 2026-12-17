@@ -65,3 +65,23 @@ async fn queue_survives_repeated_observations_without_starving_later_groups() {
     }
     assert_eq!(visited, expected);
 }
+
+#[test]
+fn shadow_rotate_arms_initial_deadline_instead_of_firing_immediately() {
+    let mut shadow_due = None;
+    let start = Instant::now();
+    let interval = Duration::from_secs(900);
+
+    assert!(!shadow_rotate_ready(&mut shadow_due, start, interval));
+    assert_eq!(shadow_due, Some(start + interval));
+    assert!(!shadow_rotate_ready(
+        &mut shadow_due,
+        start + Duration::from_secs(899),
+        interval
+    ));
+    assert!(shadow_rotate_ready(
+        &mut shadow_due,
+        start + interval,
+        interval
+    ));
+}
