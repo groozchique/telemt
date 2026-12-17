@@ -61,8 +61,8 @@ const MAX_TLS_PAYLOAD: usize = MAX_TLS_CIPHERTEXT_SIZE;
 /// Note: we never queue unlimited amount of data here; state holds at most one record.
 const MAX_PENDING_WRITE: usize = 64 * 1024;
 
-/// Maximum record buffer capacity retained between writes.
-const MAX_RETAINED_RECORD_CAPACITY: usize = 2 * (TLS_HEADER_SIZE + MAX_TLS_PAYLOAD);
+/// Maximum record buffer capacity retained between writes for non-vectored sinks.
+const MAX_RETAINED_RECORD_CAPACITY: usize = 4 * 1024;
 
 // Dynamic Record Sizing (DRS) parameters matching teleproxy slow-start -> accel -> max ramp.
 const DRS_PHASE1_END: u32 = 40;
@@ -816,14 +816,6 @@ impl<W> FakeTlsWriter<W> {
         self.record_buffer.extend_from_slice(data);
         debug_assert!(self.record_buffer.len() <= MAX_PENDING_WRITE);
     }
-
-    fn recycle_record_buffer(&mut self) {
-        if self.record_buffer.capacity() > MAX_RETAINED_RECORD_CAPACITY {
-            self.record_buffer = BytesMut::new();
-        } else {
-            self.record_buffer.clear();
-        }
-    }
 }
 
 enum FlushResult {
@@ -833,6 +825,16 @@ enum FlushResult {
 }
 
 impl<W: AsyncWrite + Unpin> FakeTlsWriter<W> {
+    fn recycle_record_buffer(&mut self) {
+        if self.upstream.is_write_vectored()
+            || self.record_buffer.capacity() > MAX_RETAINED_RECORD_CAPACITY
+        {
+            self.record_buffer = BytesMut::new();
+        } else {
+            self.record_buffer.clear();
+        }
+    }
+
     fn poll_flush_record_inner(
         upstream: &mut W,
         cx: &mut Context<'_>,
@@ -916,6 +918,64 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FakeTlsWriter<W> {
         let max_record_size = this.drs.next_max_record_size(Instant::now());
         let chunk_size = buf.len().min(max_record_size);
         let chunk = &buf[..chunk_size];
+
+        if this.upstream.is_write_vectored() {
+            let header_bytes = TlsRecordHeader {
+                record_type: TLS_RECORD_APPLICATION,
+                version: TLS_VERSION,
+                length: chunk_size as u16,
+            }
+            .to_bytes();
+            let total_len = TLS_HEADER_SIZE + chunk_size;
+            let slices = [io::IoSlice::new(&header_bytes), io::IoSlice::new(chunk)];
+
+            return match Pin::new(&mut this.upstream).poll_write_vectored(cx, &slices) {
+                Poll::Ready(Ok(0)) => {
+                    let err = Error::new(ErrorKind::WriteZero, "upstream returned 0 bytes written");
+                    this.poison(Error::new(err.kind(), err.to_string()));
+                    Poll::Ready(Err(err))
+                }
+
+                Poll::Ready(Ok(n)) if n >= total_len => Poll::Ready(Ok(chunk_size)),
+
+                Poll::Ready(Ok(n)) => {
+                    let remaining = total_len - n;
+                    this.record_buffer.clear();
+                    this.record_buffer.reserve(remaining);
+                    if n < TLS_HEADER_SIZE {
+                        this.record_buffer.extend_from_slice(&header_bytes[n..]);
+                        this.record_buffer.extend_from_slice(chunk);
+                    } else {
+                        this.record_buffer
+                            .extend_from_slice(&chunk[n - TLS_HEADER_SIZE..]);
+                    }
+                    debug_assert!(this.record_buffer.len() <= MAX_PENDING_WRITE);
+                    this.state = TlsWriterState::WritingRecord {
+                        position: 0,
+                        payload_size: chunk_size,
+                    };
+                    Poll::Ready(Ok(chunk_size))
+                }
+
+                Poll::Ready(Err(e)) => {
+                    this.poison(Error::new(e.kind(), e.to_string()));
+                    Poll::Ready(Err(e))
+                }
+
+                Poll::Pending => {
+                    this.record_buffer.clear();
+                    this.record_buffer.reserve(total_len);
+                    this.record_buffer.extend_from_slice(&header_bytes);
+                    this.record_buffer.extend_from_slice(chunk);
+                    debug_assert!(this.record_buffer.len() <= MAX_PENDING_WRITE);
+                    this.state = TlsWriterState::WritingRecord {
+                        position: 0,
+                        payload_size: chunk_size,
+                    };
+                    Poll::Ready(Ok(chunk_size))
+                }
+            };
+        }
 
         // Build the complete record (header + payload)
         this.build_record(chunk);
@@ -1566,6 +1626,174 @@ mod tests {
 
         // Subsequent writes fail because the stream is poisoned.
         assert!(writer.write(b"again").await.is_err());
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum VectoredStep {
+        Full,
+        Partial(usize),
+        Pending,
+    }
+
+    struct VectoredMockWriter {
+        written: Vec<u8>,
+        steps: VecDeque<VectoredStep>,
+        vectored_calls: usize,
+    }
+
+    impl VectoredMockWriter {
+        fn new(steps: impl IntoIterator<Item = VectoredStep>) -> Self {
+            Self {
+                written: Vec::new(),
+                steps: steps.into_iter().collect(),
+                vectored_calls: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for VectoredMockWriter {
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize>> {
+            match self.steps.pop_front().unwrap_or(VectoredStep::Full) {
+                VectoredStep::Pending => Poll::Pending,
+                VectoredStep::Full => {
+                    self.written.extend_from_slice(buf);
+                    Poll::Ready(Ok(buf.len()))
+                }
+                VectoredStep::Partial(limit) => {
+                    let n = buf.len().min(limit);
+                    self.written.extend_from_slice(&buf[..n]);
+                    Poll::Ready(Ok(n))
+                }
+            }
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[io::IoSlice<'_>],
+        ) -> Poll<Result<usize>> {
+            self.vectored_calls += 1;
+            let limit = match self.steps.pop_front().unwrap_or(VectoredStep::Full) {
+                VectoredStep::Pending => return Poll::Pending,
+                VectoredStep::Full => usize::MAX,
+                VectoredStep::Partial(limit) => limit,
+            };
+            let mut remaining = limit;
+            let mut total = 0usize;
+            for slice in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                let take = slice.len().min(remaining);
+                self.written.extend_from_slice(&slice[..take]);
+                total += take;
+                remaining -= take;
+            }
+            Poll::Ready(Ok(total))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn test_tls_writer_vectored_full_write_zero_buffer_alloc() {
+        use std::task::Waker;
+
+        let mut writer = FakeTlsWriter::new(VectoredMockWriter::new([VectoredStep::Full]));
+        let mut cx = Context::from_waker(Waker::noop());
+        let payload = b"zero-copy vectored tls payload";
+
+        let poll = Pin::new(&mut writer).poll_write(&mut cx, payload);
+        assert!(matches!(poll, Poll::Ready(Ok(n)) if n == payload.len()));
+        assert!(!writer.has_pending());
+        assert_eq!(writer.record_buffer.capacity(), 0);
+        assert_eq!(writer.get_ref().vectored_calls, 1);
+        assert_eq!(writer.get_ref().written, build_tls_record(payload));
+    }
+
+    #[test]
+    fn test_tls_writer_vectored_partial_in_header_and_payload() {
+        use std::task::Waker;
+
+        let mut writer = FakeTlsWriter::new(VectoredMockWriter::new([
+            VectoredStep::Partial(2), // split inside 5-byte TLS header
+            VectoredStep::Full,       // flush remaining header + payload
+            VectoredStep::Partial(8), // 5-byte header + 3 bytes of payload
+            VectoredStep::Full,       // flush remaining payload before next record
+            VectoredStep::Full,       // write third record directly
+        ]));
+        let mut cx = Context::from_waker(Waker::noop());
+        let p1 = b"header-split-record";
+        let p2 = b"payload-split-record";
+        let p3 = b"following-record";
+
+        let r1 = Pin::new(&mut writer).poll_write(&mut cx, p1);
+        assert!(matches!(r1, Poll::Ready(Ok(n)) if n == p1.len()));
+        assert!(writer.has_pending());
+        assert_eq!(writer.get_ref().written.len(), 2);
+
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!writer.has_pending());
+        assert_eq!(writer.record_buffer.capacity(), 0);
+
+        let r2 = Pin::new(&mut writer).poll_write(&mut cx, p2);
+        assert!(matches!(r2, Poll::Ready(Ok(n)) if n == p2.len()));
+        assert!(writer.has_pending());
+
+        // Next write flushes p2's tail, recycles record_buffer to 0, then writes p3 vectored.
+        let r3 = Pin::new(&mut writer).poll_write(&mut cx, p3);
+        assert!(matches!(r3, Poll::Ready(Ok(n)) if n == p3.len()));
+        assert!(!writer.has_pending());
+        assert_eq!(writer.record_buffer.capacity(), 0);
+        assert_eq!(writer.get_ref().vectored_calls, 3);
+
+        let mut expected = build_tls_record(p1);
+        expected.extend_from_slice(&build_tls_record(p2));
+        expected.extend_from_slice(&build_tls_record(p3));
+        assert_eq!(writer.get_ref().written, expected);
+    }
+
+    #[test]
+    fn test_tls_writer_vectored_initial_pending_then_flush() {
+        use std::task::Waker;
+
+        let mut writer = FakeTlsWriter::new(VectoredMockWriter::new([
+            VectoredStep::Pending,
+            VectoredStep::Full,
+        ]));
+        let mut cx = Context::from_waker(Waker::noop());
+        let payload = b"pending-vectored-record";
+
+        let r = Pin::new(&mut writer).poll_write(&mut cx, payload);
+        assert!(matches!(r, Poll::Ready(Ok(n)) if n == payload.len()));
+        assert!(writer.has_pending());
+        assert!(writer.get_ref().written.is_empty());
+
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!writer.has_pending());
+        assert_eq!(writer.record_buffer.capacity(), 0);
+        assert_eq!(writer.get_ref().vectored_calls, 1);
+        assert_eq!(writer.get_ref().written, build_tls_record(payload));
     }
 }
 

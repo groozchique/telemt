@@ -300,11 +300,21 @@ pub(crate) async fn reader_loop(
     reader_route_data_wait_ms: Arc<AtomicU64>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let mut raw = enc_leftover;
     let mut decryptor = AesCbcDecryptor::new(&dk, &div);
+    let mut dec_len = dec.len();
+    if !enc_leftover.is_empty() {
+        dec.extend_from_slice(&enc_leftover);
+        let blocks = ((dec.len() - dec_len) / 16) * 16;
+        if blocks > 0 {
+            decryptor
+                .decrypt_in_place(&mut dec[dec_len..dec_len + blocks])
+                .map_err(|e| ProxyError::Crypto(format!("{e}")))?;
+            dec_len += blocks;
+        }
+    }
+    let mut process_initial = dec_len >= 12;
     let mut expected_seq: i32 = 0;
     let mut data_route_queue_full_streak = HashMap::<u64, u8>::new();
-    let mut tmp = [0u8; 65_536];
     let mut fairness = WorkerFairnessState::new(
         WorkerFairnessConfig {
             worker_id: (writer_id as u16).saturating_add(1),
@@ -329,66 +339,75 @@ pub(crate) async fn reader_loop(
         let backlog_retry_enabled = fairness_has_backlog;
         let backlog_retry_delay =
             fairness_retry_delay(reader_route_data_wait_ms.load(Ordering::Relaxed));
-        let mut retry_only = false;
-        let n = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Ok(()),
-            res = rd.read(&mut tmp) => res.map_err(ProxyError::Io)?,
-            _ = tokio::time::sleep(backlog_retry_delay), if backlog_retry_enabled => {
-                retry_only = true;
-                0usize
-            },
-        };
-        if retry_only {
-            if fairness.has_pending() {
-                drain_fairness_scheduler(
-                    &mut fairness,
-                    reg.as_ref(),
-                    &tx,
-                    &mut data_route_queue_full_streak,
-                    backpressure_enabled,
-                    stats.as_ref(),
-                )
-                .await;
-            } else if fairness.pressure_state() != PressureState::Normal {
-                let _ = fairness.next_decision(Instant::now());
+        if std::mem::take(&mut process_initial) {
+            if cancel.is_cancelled() {
+                return Ok(());
             }
-            fairness_metrics.sync(fairness.snapshot());
-            continue;
-        }
-        if n == 0 {
-            stats.increment_me_reader_eof_total();
-            return Err(ProxyError::Io(std::io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "ME socket closed by peer",
-            )));
-        }
-        raw.extend_from_slice(&tmp[..n]);
+        } else {
+            let mut retry_only = false;
+            if dec.capacity().saturating_sub(dec.len()) < 16 * 1024 {
+                dec.reserve(32 * 1024);
+            }
+            let n = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                res = rd.read_buf(&mut dec) => res.map_err(ProxyError::Io)?,
+                _ = tokio::time::sleep(backlog_retry_delay), if backlog_retry_enabled => {
+                    retry_only = true;
+                    0usize
+                },
+            };
+            if retry_only {
+                if fairness.has_pending() {
+                    drain_fairness_scheduler(
+                        &mut fairness,
+                        reg.as_ref(),
+                        &tx,
+                        &mut data_route_queue_full_streak,
+                        backpressure_enabled,
+                        stats.as_ref(),
+                    )
+                    .await;
+                } else if fairness.pressure_state() != PressureState::Normal {
+                    let _ = fairness.next_decision(Instant::now());
+                }
+                fairness_metrics.sync(fairness.snapshot());
+                continue;
+            }
+            if n == 0 {
+                stats.increment_me_reader_eof_total();
+                return Err(ProxyError::Io(std::io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "ME socket closed by peer",
+                )));
+            }
 
-        let blocks = raw.len() / 16 * 16;
-        if blocks > 0 {
-            let mut chunk = raw.split_to(blocks);
-            decryptor
-                .decrypt_in_place(&mut chunk[..])
-                .map_err(|e| ProxyError::Crypto(format!("{e}")))?;
-            dec.extend_from_slice(&chunk);
+            let blocks = ((dec.len() - dec_len) / 16) * 16;
+            if blocks > 0 {
+                decryptor
+                    .decrypt_in_place(&mut dec[dec_len..dec_len + blocks])
+                    .map_err(|e| ProxyError::Crypto(format!("{e}")))?;
+                dec_len += blocks;
+            }
         }
 
-        while dec.len() >= 12 {
+        while dec_len >= 12 {
             let fl = u32::from_le_bytes(dec[0..4].try_into().unwrap()) as usize;
             if fl == 4 {
                 let _ = dec.split_to(4);
+                dec_len -= 4;
                 continue;
             }
             if !(12..=(1 << 24)).contains(&fl) {
                 warn!(frame_len = fl, "Invalid RPC frame len");
                 return Err(ProxyError::Proxy(format!("Invalid RPC frame len: {fl}")));
             }
-            if dec.len() < fl {
+            if dec_len < fl {
                 break;
             }
 
             let frame = dec.split_to(fl).freeze();
+            dec_len -= fl;
             let pe = fl - 4;
             let ec = u32::from_le_bytes(frame[pe..pe + 4].try_into().unwrap());
             let actual_crc = rpc_crc(crc_mode, &frame[..pe]);
@@ -574,6 +593,10 @@ pub(crate) async fn reader_loop(
                     "Unknown RPC"
                 );
             }
+        }
+
+        if dec.is_empty() && dec.capacity() > 64 * 1024 {
+            dec = BytesMut::new();
         }
 
         if fairness.has_pending() {
@@ -945,6 +968,139 @@ mod tests {
             ),
             other => panic!("expected ProxyError::Proxy, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn reader_loop_single_buffer_decrypts_fragmented_reads_padding_and_leftover() {
+        use crate::crypto::AesCbcEncryptor;
+        use crate::protocol::constants::RPC_PROXY_ANS_U32;
+        use crate::transport::middle_proxy::codec::build_rpc_frame;
+
+        fn build_proxy_ans_payload(flags: u32, conn_id: u64, data: &[u8]) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(16 + data.len());
+            payload.extend_from_slice(&RPC_PROXY_ANS_U32.to_le_bytes());
+            payload.extend_from_slice(&flags.to_le_bytes());
+            payload.extend_from_slice(&conn_id.to_le_bytes());
+            payload.extend_from_slice(data);
+            payload
+        }
+
+        let dk = [0x23u8; 32];
+        let div = [0x45u8; 16];
+        let reg = Arc::new(ConnRegistry::with_route_channel_capacity(8));
+        let (conn_id, mut conn_rx) = reg.register().await;
+
+        let d0 = b"frame-zero-leftover!";
+        let d1 = b"frame-one-split-across-chunk";
+        let d2 = b"frame-two-multi-frame-ok";
+
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&build_rpc_frame(
+            0,
+            &build_proxy_ans_payload(7, conn_id, d0),
+            RpcChecksumMode::Crc32,
+        ));
+        plain.extend_from_slice(&4u32.to_le_bytes());
+        plain.extend_from_slice(&build_rpc_frame(
+            1,
+            &build_proxy_ans_payload(9, conn_id, d1),
+            RpcChecksumMode::Crc32,
+        ));
+        plain.extend_from_slice(&4u32.to_le_bytes());
+        plain.extend_from_slice(&build_rpc_frame(
+            2,
+            &build_proxy_ans_payload(11, conn_id, d2),
+            RpcChecksumMode::Crc32,
+        ));
+        while plain.len() % 16 != 0 {
+            plain.extend_from_slice(&4u32.to_le_bytes());
+        }
+
+        let mut encrypted = plain;
+        AesCbcEncryptor::new(&dk, &div)
+            .encrypt_in_place(&mut encrypted)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stage_tx, mut stage_rx) = mpsc::channel::<()>(1);
+        let wire = encrypted.clone();
+        let peer_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.set_nodelay(true).unwrap();
+            // First 21 bytes were passed via enc_leftover (16-byte block + 5-byte encrypted tail).
+            // Send 5 + 11 + 7 + 11 bytes to finish frame 0 (48 B) while leaving 7 encrypted tail bytes.
+            for range in [21..26, 26..37, 37..44, 44..55] {
+                sock.write_all(&wire[range]).await.unwrap();
+                sock.flush().await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            // Wait until reader_loop delivers frame 0 before sending the remaining multi-frame tail.
+            stage_rx.recv().await;
+            sock.write_all(&wire[55..]).await.unwrap();
+            sock.flush().await.unwrap();
+            sock
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (rd, _wr) = tokio::io::split(stream);
+        let cancel = CancellationToken::new();
+        let (tx, _rx) = mpsc::channel(8);
+
+        let reader_handle = tokio::spawn(reader_loop(
+            rd,
+            dk,
+            div,
+            RpcChecksumMode::Crc32,
+            reg,
+            BytesMut::from(&encrypted[..21]),
+            BytesMut::new(),
+            tx,
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Stats::new()),
+            1,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(5)),
+            cancel.clone(),
+        ));
+
+        match conn_rx.recv().await {
+            Some(MeResponse::Data { flags, data, .. }) => {
+                assert_eq!(flags, 7);
+                assert_eq!(&data[..], d0);
+            }
+            other => panic!("expected frame 0 data, got {other:?}"),
+        }
+
+        // Release remaining ciphertext after frame 0 was split out of the single buffer.
+        stage_tx.send(()).await.unwrap();
+
+        match conn_rx.recv().await {
+            Some(MeResponse::Data { flags, data, .. }) => {
+                assert_eq!(flags, 9);
+                assert_eq!(&data[..], d1);
+            }
+            other => panic!("expected frame 1 data, got {other:?}"),
+        }
+        match conn_rx.recv().await {
+            Some(MeResponse::Data { flags, data, .. }) => {
+                assert_eq!(flags, 11);
+                assert_eq!(&data[..], d2);
+            }
+            other => panic!("expected frame 2 data, got {other:?}"),
+        }
+
+        cancel.cancel();
+        let res = reader_handle.await.unwrap();
+        assert!(
+            res.is_ok(),
+            "reader_loop should exit cleanly on cancel: {res:?}"
+        );
+        let _peer = peer_task.await.unwrap();
     }
 }
 

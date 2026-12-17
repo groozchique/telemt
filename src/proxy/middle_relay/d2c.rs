@@ -60,6 +60,11 @@ impl<'a> SessionOctetsBatch<'a> {
         }
     }
 
+    #[inline]
+    pub(super) fn flush(&mut self) {
+        self.flush_at(Instant::now());
+    }
+
     fn flush_at(&mut self, now: Instant) {
         if self.pending_bytes == 0 {
             return;

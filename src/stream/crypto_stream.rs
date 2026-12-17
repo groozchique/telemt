@@ -69,7 +69,7 @@ use crate::crypto::AesCtr;
 const DEFAULT_MAX_PENDING_WRITE: usize = 64 * 1024;
 
 /// Maximum scratch capacity retained after a completed write.
-const MAX_RETAINED_SCRATCH_CAPACITY: usize = 32 * 1024;
+const MAX_RETAINED_SCRATCH_CAPACITY: usize = 18 * 1024;
 
 // ============= CryptoReader State =============
 
@@ -490,6 +490,16 @@ impl<W> CryptoWriter<W> {
         match &self.state {
             CryptoWriterState::Flushing { pending } => pending.pending_len(),
             _ => 0,
+        }
+    }
+
+    pub fn has_retained_buffers(&self) -> bool {
+        self.scratch.capacity() > 0
+    }
+
+    pub fn reclaim_idle_buffers(&mut self) {
+        if matches!(self.state, CryptoWriterState::Idle) && self.scratch.capacity() > 0 {
+            self.scratch = BytesMut::new();
         }
     }
 
@@ -1072,5 +1082,64 @@ mod tests {
         let err = writer.write(&vec![0x55; 4096]).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::WriteZero);
         assert!(writer.is_poisoned());
+    }
+
+    #[test]
+    fn crypto_writer_reclaim_idle_buffers_frees_idle_scratch_and_preserves_flushing_pending() {
+        use std::task::Waker;
+
+        let sink = BudgetSink {
+            bytes: Vec::new(),
+            allowance: usize::MAX,
+            max_write: usize::MAX,
+        };
+        let mut writer = CryptoWriter::new(sink, test_ctr(), 64 * 1024);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let first = vec![0x3Au8; 1024];
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, &first),
+            Poll::Ready(Ok(1024))
+        ));
+        assert!(!writer.has_pending());
+        assert!(writer.has_retained_buffers());
+
+        // In Idle state, reclaim_idle_buffers releases scratch capacity down to 0.
+        writer.reclaim_idle_buffers();
+        assert!(!writer.has_retained_buffers());
+        assert_eq!(writer.scratch.capacity(), 0);
+
+        // Next write partially stalls -> enters Flushing state.
+        writer.get_mut().allowance = 100;
+        writer.get_mut().max_write = 100;
+        let second = vec![0x7Cu8; 1024];
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, &second),
+            Poll::Ready(Ok(1024))
+        ));
+        assert!(writer.has_pending());
+        assert_eq!(writer.pending_len(), 924);
+
+        // Calling reclaim_idle_buffers while Flushing must not drop or corrupt pending ciphertext.
+        writer.reclaim_idle_buffers();
+        assert!(writer.has_pending());
+        assert_eq!(writer.pending_len(), 924);
+
+        writer.get_mut().allowance = usize::MAX;
+        writer.get_mut().max_write = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut writer).poll_flush(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!writer.has_pending());
+
+        let mut decrypted = writer.get_ref().bytes.clone();
+        let mut decryptor = test_ctr();
+        decryptor.apply(&mut decrypted);
+
+        let mut expected = Vec::with_capacity(first.len() + second.len());
+        expected.extend_from_slice(&first);
+        expected.extend_from_slice(&second);
+        assert_eq!(decrypted, expected);
     }
 }

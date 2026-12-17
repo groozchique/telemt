@@ -1,5 +1,7 @@
 use super::*;
 
+const ME_WRITER_IDLE_BUFFER_RECLAIM_DELAY: Duration = Duration::from_secs(1);
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_c2me_sender(
     mut c2me_rx: mpsc::Receiver<C2MeCommand>,
@@ -69,8 +71,9 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut writer = crypto_writer;
-    let mut frame_buf = Vec::with_capacity(16 * 1024);
+    let mut frame_buf = Vec::new();
     let shrink_threshold = d2c_flush_policy.frame_buf_shrink_threshold_bytes;
+    let mut idle_reclaim_armed = false;
     let mut d2c_octets_batch = SessionOctetsBatch::new(
         stats_clone.as_ref(),
         user_stats_me_writer.as_ref(),
@@ -88,6 +91,12 @@ where
 
     loop {
         tokio::select! {
+            biased;
+            _ = &mut stop_rx => {
+                debug!(conn_id, "ME writer stop signal");
+                shrink_session_vec(&mut frame_buf, shrink_threshold);
+                return Ok(());
+            }
             msg = me_rx_task.recv() => {
                 let Some(first) = msg else {
                     debug!(conn_id, "ME channel closed");
@@ -426,11 +435,13 @@ where
                     let bytes_freed = cap_before.saturating_sub(cap_after) as u64;
                     stats_clone.observe_me_d2c_frame_buf_shrink(bytes_freed);
                 }
+                idle_reclaim_armed = frame_buf.capacity() > 0 || writer.has_retained_buffers();
             }
-            _ = &mut stop_rx => {
-                debug!(conn_id, "ME writer stop signal");
-                shrink_session_vec(&mut frame_buf, shrink_threshold);
-                return Ok(());
+            _ = tokio::time::sleep(ME_WRITER_IDLE_BUFFER_RECLAIM_DELAY), if idle_reclaim_armed => {
+                frame_buf = Vec::new();
+                writer.reclaim_idle_buffers();
+                d2c_octets_batch.flush();
+                idle_reclaim_armed = false;
             }
         }
     }
