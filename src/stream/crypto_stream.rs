@@ -990,7 +990,7 @@ mod tests {
             ciphertext.extend_from_slice(&body);
         }
 
-        // 8192 / 1550 > 5 -> must produce at least 6 Phase-1 DRS records.
+        // 8192 / 1400 > 5 -> must produce at least 6 Phase-1 DRS records.
         assert!(
             record_lengths.len() >= 6,
             "expected multiple Phase-1 DRS records, got {:?}",
@@ -998,13 +998,13 @@ mod tests {
         );
         for &len in &record_lengths[..record_lengths.len() - 1] {
             assert!(
-                (1350..=1550).contains(&len),
+                (1200..=1400).contains(&len),
                 "non-final Phase-1 DRS record out of range: {len}"
             );
         }
         let last = *record_lengths.last().unwrap();
         assert!(
-            (1..=1550).contains(&last),
+            (1..=1400).contains(&last),
             "final record out of range: {last}"
         );
 
@@ -1102,7 +1102,7 @@ mod tests {
             assert_eq!(&wire[offset + 1..offset + 3], &TLS_VERSION);
             let len = u16::from_be_bytes([wire[offset + 3], wire[offset + 4]]) as usize;
             assert!(
-                (1..=1550).contains(&len),
+                (1..=1400).contains(&len),
                 "unexpected Phase-1 record len: {len}"
             );
             assert!(wire.len() - offset - 5 >= len, "truncated TLS body");

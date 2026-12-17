@@ -34,13 +34,14 @@
 //! and uploads from iOS will break (media/file sending), while small traffic
 //! may still work.
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rand::RngExt;
 use std::io::{self, Error, ErrorKind, Result};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_util::io::poll_read_buf;
 
 use super::state::{HeaderBuffer, StreamState, YieldBuffer};
 use crate::protocol::constants::{
@@ -64,10 +65,16 @@ const MAX_PENDING_WRITE: usize = 64 * 1024;
 /// Maximum record buffer capacity retained between writes for non-vectored sinks.
 const MAX_RETAINED_RECORD_CAPACITY: usize = 4 * 1024;
 
+/// Maximum TLS records batched into a single `poll_write_vectored` call.
+const MAX_VECTORED_RECORDS: usize = 16;
+
+/// Read-ahead chunk size for `FakeTlsReader` to coalesce small TLS headers and frames.
+const TLS_READ_AHEAD_BYTES: usize = 16 * 1024;
+
 // Dynamic Record Sizing (DRS) parameters matching teleproxy slow-start -> accel -> max ramp.
 const DRS_PHASE1_END: u32 = 40;
 const DRS_PHASE2_END: u32 = 60;
-const DRS_SIZE_START: usize = 1450;
+const DRS_SIZE_START: usize = 1300;
 const DRS_SIZE_ACCEL: usize = 4096;
 const DRS_SIZE_MAX: usize = 16144;
 const DRS_NOISE_OFFSET: usize = 100;
@@ -346,6 +353,7 @@ impl StreamState for TlsReaderState {
 pub struct FakeTlsReader<R> {
     upstream: R,
     state: TlsReaderState,
+    raw_buf: BytesMut,
 }
 
 impl<R> FakeTlsReader<R> {
@@ -353,6 +361,7 @@ impl<R> FakeTlsReader<R> {
         Self {
             upstream,
             state: TlsReaderState::Idle,
+            raw_buf: BytesMut::new(),
         }
     }
 
@@ -374,6 +383,16 @@ impl<R> FakeTlsReader<R> {
         (self.upstream, pending)
     }
 
+    pub fn has_retained_buffers(&self) -> bool {
+        self.raw_buf.capacity() > 0
+    }
+
+    pub fn reclaim_idle_buffers(&mut self) {
+        if self.raw_buf.is_empty() {
+            self.raw_buf = BytesMut::new();
+        }
+    }
+
     pub fn is_poisoned(&self) -> bool {
         self.state.is_poisoned()
     }
@@ -382,6 +401,7 @@ impl<R> FakeTlsReader<R> {
     }
 
     fn poison(&mut self, error: io::Error) {
+        self.raw_buf = BytesMut::new();
         self.state = TlsReaderState::Poisoned { error: Some(error) };
     }
 
@@ -408,7 +428,18 @@ impl<R: AsyncRead + Unpin> AsyncRead for FakeTlsReader<R> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<Result<()>> {
-        let this = self.get_mut();
+        self.get_mut().poll_read_inner(cx, buf, true)
+    }
+}
+
+impl<R: AsyncRead + Unpin> FakeTlsReader<R> {
+    fn poll_read_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+        read_ahead: bool,
+    ) -> Poll<Result<()>> {
+        let this = self;
 
         loop {
             // Take ownership of state to avoid borrow conflicts
@@ -459,7 +490,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for FakeTlsReader<R> {
 
                 // Read TLS header (5 bytes)
                 TlsReaderState::ReadingHeader { mut header } => {
-                    let result = poll_read_header(&mut this.upstream, cx, &mut header);
+                    let result = poll_read_header(
+                        &mut this.upstream,
+                        &mut this.raw_buf,
+                        cx,
+                        &mut header,
+                        read_ahead,
+                    );
 
                     match result {
                         HeaderPollResult::Pending => {
@@ -518,7 +555,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for FakeTlsReader<R> {
                     }
                 }
 
-                // Stream Application Data directly into caller's ReadBuf
+                // Stream Application Data into caller's ReadBuf (from read-ahead buffer or directly)
                 TlsReaderState::StreamingAppData { mut remaining } => {
                     if remaining == 0 {
                         this.state = TlsReaderState::Idle;
@@ -530,11 +567,64 @@ impl<R: AsyncRead + Unpin> AsyncRead for FakeTlsReader<R> {
                         return Poll::Ready(Ok(()));
                     }
 
-                    let to_read = remaining.min(buf.remaining());
-                    let unfilled = buf.initialize_unfilled_to(to_read);
-                    let mut sub = ReadBuf::new(unfilled);
+                    if !this.raw_buf.is_empty() {
+                        let to_copy = remaining.min(buf.remaining()).min(this.raw_buf.len());
+                        buf.put_slice(&this.raw_buf[..to_copy]);
+                        this.raw_buf.advance(to_copy);
+                        remaining -= to_copy;
+                        this.state = if remaining == 0 {
+                            TlsReaderState::Idle
+                        } else {
+                            TlsReaderState::StreamingAppData { remaining }
+                        };
+                        return Poll::Ready(Ok(()));
+                    }
 
-                    match Pin::new(&mut this.upstream).poll_read(cx, &mut sub) {
+                    // Keep large reads zero-copy (and handshake reads exact-boundary) when raw_buf is empty.
+                    if !read_ahead
+                        || (remaining >= TLS_READ_AHEAD_BYTES
+                            && buf.remaining() >= TLS_READ_AHEAD_BYTES)
+                    {
+                        let to_read = remaining.min(buf.remaining());
+                        let unfilled = buf.initialize_unfilled_to(to_read);
+                        let mut sub = ReadBuf::new(unfilled);
+
+                        match Pin::new(&mut this.upstream).poll_read(cx, &mut sub) {
+                            Poll::Pending => {
+                                this.state = TlsReaderState::StreamingAppData { remaining };
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                this.poison(Error::new(e.kind(), e.to_string()));
+                                return Poll::Ready(Err(e));
+                            }
+                            Poll::Ready(Ok(())) => {
+                                let n = sub.filled().len();
+                                if n == 0 {
+                                    let err = Error::new(
+                                        ErrorKind::UnexpectedEof,
+                                        format!(
+                                            "unexpected EOF in TLS body ({} bytes remaining)",
+                                            remaining
+                                        ),
+                                    );
+                                    this.poison(Error::new(err.kind(), err.to_string()));
+                                    return Poll::Ready(Err(err));
+                                }
+
+                                buf.advance(n);
+                                remaining -= n;
+                                this.state = if remaining == 0 {
+                                    TlsReaderState::Idle
+                                } else {
+                                    TlsReaderState::StreamingAppData { remaining }
+                                };
+                                return Poll::Ready(Ok(()));
+                            }
+                        }
+                    }
+
+                    match poll_fill_raw_buf(&mut this.upstream, &mut this.raw_buf, cx) {
                         Poll::Pending => {
                             this.state = TlsReaderState::StreamingAppData { remaining };
                             return Poll::Pending;
@@ -543,39 +633,74 @@ impl<R: AsyncRead + Unpin> AsyncRead for FakeTlsReader<R> {
                             this.poison(Error::new(e.kind(), e.to_string()));
                             return Poll::Ready(Err(e));
                         }
-                        Poll::Ready(Ok(())) => {
-                            let n = sub.filled().len();
-                            if n == 0 {
-                                let err = Error::new(
-                                    ErrorKind::UnexpectedEof,
-                                    format!(
-                                        "unexpected EOF in TLS body ({} bytes remaining)",
-                                        remaining
-                                    ),
-                                );
-                                this.poison(Error::new(err.kind(), err.to_string()));
-                                return Poll::Ready(Err(err));
-                            }
-
-                            buf.advance(n);
-                            remaining -= n;
-                            if remaining == 0 {
-                                this.state = TlsReaderState::Idle;
+                        Poll::Ready(Ok(0)) => {
+                            let err = Error::new(
+                                ErrorKind::UnexpectedEof,
+                                format!(
+                                    "unexpected EOF in TLS body ({} bytes remaining)",
+                                    remaining
+                                ),
+                            );
+                            this.poison(Error::new(err.kind(), err.to_string()));
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Ready(Ok(_)) => {
+                            let to_copy = remaining.min(buf.remaining()).min(this.raw_buf.len());
+                            buf.put_slice(&this.raw_buf[..to_copy]);
+                            this.raw_buf.advance(to_copy);
+                            remaining -= to_copy;
+                            this.state = if remaining == 0 {
+                                TlsReaderState::Idle
                             } else {
-                                this.state = TlsReaderState::StreamingAppData { remaining };
-                            }
+                                TlsReaderState::StreamingAppData { remaining }
+                            };
                             return Poll::Ready(Ok(()));
                         }
                     }
                 }
 
-                // Drain control record body (CCS / Alert) into a tiny stack buffer
+                // Drain control record body (CCS / Alert)
                 TlsReaderState::SkippingControl {
                     record_type,
                     mut remaining,
                 } => {
                     let mut discard = [0u8; 4];
                     while remaining > 0 {
+                        if !this.raw_buf.is_empty() {
+                            let take = remaining.min(this.raw_buf.len());
+                            this.raw_buf.advance(take);
+                            remaining -= take;
+                            continue;
+                        }
+
+                        if read_ahead {
+                            match poll_fill_raw_buf(&mut this.upstream, &mut this.raw_buf, cx) {
+                                Poll::Pending => {
+                                    this.state = TlsReaderState::SkippingControl {
+                                        record_type,
+                                        remaining,
+                                    };
+                                    return Poll::Pending;
+                                }
+                                Poll::Ready(Err(e)) => {
+                                    this.poison(Error::new(e.kind(), e.to_string()));
+                                    return Poll::Ready(Err(e));
+                                }
+                                Poll::Ready(Ok(0)) => {
+                                    let err = Error::new(
+                                        ErrorKind::UnexpectedEof,
+                                        format!(
+                                            "unexpected EOF in TLS body ({} bytes remaining)",
+                                            remaining
+                                        ),
+                                    );
+                                    this.poison(Error::new(err.kind(), err.to_string()));
+                                    return Poll::Ready(Err(err));
+                                }
+                                Poll::Ready(Ok(_)) => continue,
+                            }
+                        }
+
                         let to_read = remaining.min(discard.len());
                         let mut sub = ReadBuf::new(&mut discard[..to_read]);
 
@@ -635,13 +760,79 @@ impl<R: AsyncRead + Unpin> AsyncRead for FakeTlsReader<R> {
     }
 }
 
+/// Fill an empty read-ahead buffer with up to `TLS_READ_AHEAD_BYTES` from upstream.
+/// Releases the backing buffer on Pending/EOF/Error so idle connections retain 0 bytes.
+fn poll_fill_raw_buf<R: AsyncRead + Unpin>(
+    upstream: &mut R,
+    raw_buf: &mut BytesMut,
+    cx: &mut Context<'_>,
+) -> Poll<Result<usize>> {
+    debug_assert!(raw_buf.is_empty());
+    raw_buf.clear();
+    if raw_buf.capacity() < TLS_READ_AHEAD_BYTES {
+        raw_buf.reserve(TLS_READ_AHEAD_BYTES);
+    }
+
+    let poll = {
+        let mut limited = (&mut *raw_buf).limit(TLS_READ_AHEAD_BYTES);
+        poll_read_buf(Pin::new(upstream), cx, &mut limited)
+    };
+    match poll {
+        Poll::Pending => {
+            *raw_buf = BytesMut::new();
+            Poll::Pending
+        }
+        Poll::Ready(Ok(0)) => {
+            *raw_buf = BytesMut::new();
+            Poll::Ready(Ok(0))
+        }
+        Poll::Ready(Err(e)) => {
+            *raw_buf = BytesMut::new();
+            Poll::Ready(Err(e))
+        }
+        Poll::Ready(Ok(n)) => Poll::Ready(Ok(n)),
+    }
+}
+
 /// Poll to read and fill header buffer (standalone function to avoid borrow issues)
 fn poll_read_header<R: AsyncRead + Unpin>(
     upstream: &mut R,
+    raw_buf: &mut BytesMut,
     cx: &mut Context<'_>,
     header: &mut HeaderBuffer<TLS_HEADER_SIZE>,
+    read_ahead: bool,
 ) -> HeaderPollResult {
     while !header.is_complete() {
+        if !raw_buf.is_empty() {
+            let unfilled = header.unfilled_mut();
+            let to_copy = unfilled.len().min(raw_buf.len());
+            unfilled[..to_copy].copy_from_slice(&raw_buf[..to_copy]);
+            raw_buf.advance(to_copy);
+            header.advance(to_copy);
+            continue;
+        }
+
+        if read_ahead {
+            match poll_fill_raw_buf(upstream, raw_buf, cx) {
+                Poll::Pending => return HeaderPollResult::Pending,
+                Poll::Ready(Err(e)) => return HeaderPollResult::Error(e),
+                Poll::Ready(Ok(0)) => {
+                    if header.as_slice().is_empty() {
+                        return HeaderPollResult::Eof;
+                    } else {
+                        return HeaderPollResult::Error(Error::new(
+                            ErrorKind::UnexpectedEof,
+                            format!(
+                                "unexpected EOF in TLS header (got {} of 5 bytes)",
+                                header.as_slice().len()
+                            ),
+                        ));
+                    }
+                }
+                Poll::Ready(Ok(_)) => continue,
+            }
+        }
+
         let unfilled = header.unfilled_mut();
         let mut read_buf = ReadBuf::new(unfilled);
 
@@ -680,6 +871,18 @@ fn poll_read_header<R: AsyncRead + Unpin>(
 }
 
 impl<R: AsyncRead + Unpin> FakeTlsReader<R> {
+    async fn read_no_read_ahead(&mut self, dst: &mut [u8]) -> Result<usize> {
+        std::future::poll_fn(|cx| {
+            let mut read_buf = ReadBuf::new(&mut *dst);
+            match self.poll_read_inner(cx, &mut read_buf, false) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+            }
+        })
+        .await
+    }
+
     /// Read exactly n bytes through TLS layer.
     ///
     /// This accumulates data across multiple TLS ApplicationData records.
@@ -687,6 +890,8 @@ impl<R: AsyncRead + Unpin> FakeTlsReader<R> {
     /// remaining bytes of that record are drained into `Yielding` so that
     /// `into_inner_with_pending_plaintext` can reframe a coalesced tail
     /// without leaving an unframed partial record on the raw transport.
+    /// Read-ahead is disabled during this call so trailing raw TLS records
+    /// stay untouched on `upstream` for masking fallback via `into_inner_with_pending_plaintext`.
     pub async fn read_exact(&mut self, n: usize) -> Result<Bytes> {
         if self.is_poisoned() {
             return Err(self.take_poison_error());
@@ -696,7 +901,7 @@ impl<R: AsyncRead + Unpin> FakeTlsReader<R> {
         let mut filled = 0;
 
         while filled < n {
-            let read = AsyncReadExt::read(self, &mut result[filled..]).await?;
+            let read = self.read_no_read_ahead(&mut result[filled..]).await?;
 
             if read == 0 {
                 return Err(Error::new(
@@ -713,7 +918,7 @@ impl<R: AsyncRead + Unpin> FakeTlsReader<R> {
                 let mut tail = vec![0u8; remaining];
                 let mut tail_filled = 0;
                 while tail_filled < remaining {
-                    let read = AsyncReadExt::read(self, &mut tail[tail_filled..]).await?;
+                    let read = self.read_no_read_ahead(&mut tail[tail_filled..]).await?;
                     if read == 0 {
                         let err = Error::new(
                             ErrorKind::UnexpectedEof,
@@ -949,73 +1154,134 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FakeTlsWriter<W> {
         }
 
         // Dynamic Record Sizing: ramp record payload limits across slow-start, accel, and bulk.
-        let max_record_size = this.drs.next_max_record_size(Instant::now());
-        let chunk_size = buf.len().min(max_record_size);
-        let chunk = &buf[..chunk_size];
+        let drs_before = this.drs;
+        let now = Instant::now();
 
         if this.upstream.is_write_vectored() {
-            let header_bytes = TlsRecordHeader {
-                record_type: TLS_RECORD_APPLICATION,
-                version: TLS_VERSION,
-                length: chunk_size as u16,
-            }
-            .to_bytes();
-            let total_len = TLS_HEADER_SIZE + chunk_size;
-            let slices = [io::IoSlice::new(&header_bytes), io::IoSlice::new(chunk)];
+            let mut headers = [[0u8; TLS_HEADER_SIZE]; MAX_VECTORED_RECORDS];
+            let mut record_offsets = [0usize; MAX_VECTORED_RECORDS];
+            let mut record_lens = [0usize; MAX_VECTORED_RECORDS];
+            let mut record_drs_after = [drs_before; MAX_VECTORED_RECORDS];
+            let mut record_count = 0usize;
+            let mut payload_offset = 0usize;
+            let mut total_wire_len = 0usize;
 
-            return match Pin::new(&mut this.upstream).poll_write_vectored(cx, &slices) {
+            while payload_offset < buf.len() && record_count < MAX_VECTORED_RECORDS {
+                let max_record_size = this.drs.next_max_record_size(now);
+                let chunk_len = (buf.len() - payload_offset).min(max_record_size);
+                headers[record_count] = TlsRecordHeader {
+                    record_type: TLS_RECORD_APPLICATION,
+                    version: TLS_VERSION,
+                    length: chunk_len as u16,
+                }
+                .to_bytes();
+                record_offsets[record_count] = payload_offset;
+                record_lens[record_count] = chunk_len;
+                record_drs_after[record_count] = this.drs;
+                payload_offset += chunk_len;
+                total_wire_len += TLS_HEADER_SIZE + chunk_len;
+                record_count += 1;
+            }
+
+            let mut slices = [io::IoSlice::new(&[]); MAX_VECTORED_RECORDS * 2];
+            for i in 0..record_count {
+                let start = record_offsets[i];
+                let end = start + record_lens[i];
+                slices[i * 2] = io::IoSlice::new(&headers[i]);
+                slices[i * 2 + 1] = io::IoSlice::new(&buf[start..end]);
+            }
+            let slice_count = record_count * 2;
+
+            return match Pin::new(&mut this.upstream)
+                .poll_write_vectored(cx, &slices[..slice_count])
+            {
                 Poll::Ready(Ok(0)) => {
+                    this.drs = drs_before;
                     let err = Error::new(ErrorKind::WriteZero, "upstream returned 0 bytes written");
                     this.poison(Error::new(err.kind(), err.to_string()));
                     Poll::Ready(Err(err))
                 }
 
-                Poll::Ready(Ok(n)) if n >= total_len => Poll::Ready(Ok(chunk_size)),
+                Poll::Ready(Ok(n)) if n >= total_wire_len => Poll::Ready(Ok(payload_offset)),
 
                 Poll::Ready(Ok(n)) => {
-                    let remaining = total_len - n;
-                    this.record_buffer.clear();
-                    this.record_buffer.reserve(remaining);
-                    if n < TLS_HEADER_SIZE {
-                        this.record_buffer.extend_from_slice(&header_bytes[n..]);
-                        this.record_buffer.extend_from_slice(chunk);
-                    } else {
-                        this.record_buffer
-                            .extend_from_slice(&chunk[n - TLS_HEADER_SIZE..]);
+                    let mut wire_offset = 0usize;
+                    let mut committed_payload = 0usize;
+                    for i in 0..record_count {
+                        let chunk_len = record_lens[i];
+                        let rec_wire_len = TLS_HEADER_SIZE + chunk_len;
+                        if n >= wire_offset + rec_wire_len {
+                            wire_offset += rec_wire_len;
+                            committed_payload += chunk_len;
+                            continue;
+                        }
+
+                        let wrote_in_rec = n - wire_offset;
+                        if wrote_in_rec == 0 {
+                            // Partial write landed cleanly on a record boundary; record `i` is untouched.
+                            this.drs = record_drs_after[i - 1];
+                            return Poll::Ready(Ok(committed_payload));
+                        }
+
+                        let remaining = rec_wire_len - wrote_in_rec;
+                        let start = record_offsets[i];
+                        let chunk = &buf[start..start + chunk_len];
+                        this.record_buffer.clear();
+                        this.record_buffer.reserve(remaining);
+                        if wrote_in_rec < TLS_HEADER_SIZE {
+                            this.record_buffer
+                                .extend_from_slice(&headers[i][wrote_in_rec..]);
+                            this.record_buffer.extend_from_slice(chunk);
+                        } else {
+                            this.record_buffer
+                                .extend_from_slice(&chunk[wrote_in_rec - TLS_HEADER_SIZE..]);
+                        }
+                        debug_assert!(this.record_buffer.len() <= MAX_PENDING_WRITE);
+                        this.drs = record_drs_after[i];
+                        this.state = TlsWriterState::WritingRecord {
+                            position: 0,
+                            payload_size: chunk_len,
+                        };
+                        return Poll::Ready(Ok(committed_payload + chunk_len));
                     }
-                    debug_assert!(this.record_buffer.len() <= MAX_PENDING_WRITE);
-                    this.state = TlsWriterState::WritingRecord {
-                        position: 0,
-                        payload_size: chunk_size,
-                    };
-                    Poll::Ready(Ok(chunk_size))
+                    unreachable!("partial vectored write must land within batched records")
                 }
 
                 Poll::Ready(Err(e)) => {
+                    this.drs = drs_before;
                     this.poison(Error::new(e.kind(), e.to_string()));
                     Poll::Ready(Err(e))
                 }
 
                 Poll::Pending => {
+                    // Buffer only the first record and roll DRS back to match so Phase 1 is not skipped.
+                    let first_len = record_lens[0];
+                    let first_wire_len = TLS_HEADER_SIZE + first_len;
                     this.record_buffer.clear();
-                    this.record_buffer.reserve(total_len);
-                    this.record_buffer.extend_from_slice(&header_bytes);
-                    this.record_buffer.extend_from_slice(chunk);
+                    this.record_buffer.reserve(first_wire_len);
+                    this.record_buffer.extend_from_slice(&headers[0]);
+                    this.record_buffer.extend_from_slice(&buf[..first_len]);
                     debug_assert!(this.record_buffer.len() <= MAX_PENDING_WRITE);
+                    this.drs = record_drs_after[0];
                     this.state = TlsWriterState::WritingRecord {
                         position: 0,
-                        payload_size: chunk_size,
+                        payload_size: first_len,
                     };
-                    Poll::Ready(Ok(chunk_size))
+                    Poll::Ready(Ok(first_len))
                 }
             };
         }
+
+        let max_record_size = this.drs.next_max_record_size(now);
+        let chunk_size = buf.len().min(max_record_size);
+        let chunk = &buf[..chunk_size];
 
         // Build the complete record (header + payload)
         this.build_record(chunk);
 
         match Pin::new(&mut this.upstream).poll_write(cx, &this.record_buffer) {
             Poll::Ready(Ok(0)) => {
+                this.drs = drs_before;
                 let err = Error::new(ErrorKind::WriteZero, "upstream returned 0 bytes written");
                 this.poison(Error::new(err.kind(), err.to_string()));
                 Poll::Ready(Err(err))
@@ -1037,6 +1303,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FakeTlsWriter<W> {
             }
 
             Poll::Ready(Err(e)) => {
+                this.drs = drs_before;
                 this.poison(Error::new(e.kind(), e.to_string()));
                 Poll::Ready(Err(e))
             }
@@ -1602,10 +1869,10 @@ mod tests {
         let mut tls_reader = FakeTlsReader::new(reader);
 
         let mut buf = [0u8; 6];
-        assert_eq!(tls_reader.read(&mut buf).await.unwrap(), 4);
+        assert_eq!(tls_reader.read(&mut buf).await.unwrap(), 3);
         assert_eq!(tls_reader.state_name(), "StreamingAppData");
         assert_eq!(tls_reader.read(&mut buf).await.unwrap(), 4);
-        assert_eq!(tls_reader.read(&mut buf).await.unwrap(), 2);
+        assert_eq!(tls_reader.read(&mut buf).await.unwrap(), 3);
 
         let err = tls_reader.read(&mut buf).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
@@ -1692,7 +1959,7 @@ mod tests {
         for _ in 0..DRS_PHASE1_END {
             let size = drs.next_max_record_size(now);
             assert!(
-                (1350..=1550).contains(&size),
+                (1200..=1400).contains(&size) && size + TLS_HEADER_SIZE <= 1448,
                 "phase 1 size out of range: {size}"
             );
         }
@@ -1736,7 +2003,7 @@ mod tests {
         let t_reset = t_boundary + DRS_RESET_AFTER + Duration::from_millis(1);
         let reset_size = drs.next_max_record_size(t_reset);
         assert!(
-            (1350..=1550).contains(&reset_size),
+            (1200..=1400).contains(&reset_size),
             "expected Phase 1 after >1s idle gap, got {reset_size}"
         );
         assert_eq!(drs.record_index, 1);
@@ -1751,7 +2018,7 @@ mod tests {
         let mut unique = std::collections::HashSet::new();
         for _ in 0..DRS_PHASE1_END {
             let size = drs.next_max_record_size(now);
-            assert!((1350..=1550).contains(&size));
+            assert!((1200..=1400).contains(&size));
             unique.insert(size);
         }
 
@@ -1961,6 +2228,251 @@ mod tests {
         assert_eq!(writer.record_buffer.capacity(), 0);
         assert_eq!(writer.get_ref().vectored_calls, 1);
         assert_eq!(writer.get_ref().written, build_tls_record(payload));
+    }
+
+    fn parse_tls_application_records(wire: &[u8]) -> (Vec<usize>, Vec<u8>) {
+        let mut offset = 0usize;
+        let mut lengths = Vec::new();
+        let mut payload = Vec::new();
+        while offset < wire.len() {
+            assert!(
+                wire.len() - offset >= TLS_HEADER_SIZE,
+                "truncated TLS header"
+            );
+            assert_eq!(wire[offset], TLS_RECORD_APPLICATION);
+            assert_eq!(&wire[offset + 1..offset + 3], &TLS_VERSION);
+            let len = u16::from_be_bytes([wire[offset + 3], wire[offset + 4]]) as usize;
+            assert!(
+                wire.len() - offset - TLS_HEADER_SIZE >= len,
+                "truncated TLS body"
+            );
+            lengths.push(len);
+            payload
+                .extend_from_slice(&wire[offset + TLS_HEADER_SIZE..offset + TLS_HEADER_SIZE + len]);
+            offset += TLS_HEADER_SIZE + len;
+        }
+        (lengths, payload)
+    }
+
+    #[test]
+    fn test_tls_writer_vectored_multi_record_batch_single_syscall() {
+        use std::task::Waker;
+
+        let mut writer = FakeTlsWriter::new(VectoredMockWriter::new([VectoredStep::Full]));
+        let mut cx = Context::from_waker(Waker::noop());
+        let payload: Vec<u8> = (0usize..10_000)
+            .map(|i| (i.wrapping_mul(37) % 256) as u8)
+            .collect();
+
+        let poll = Pin::new(&mut writer).poll_write(&mut cx, &payload);
+        assert!(matches!(poll, Poll::Ready(Ok(n)) if n == payload.len()));
+        assert!(!writer.has_pending());
+        assert_eq!(writer.record_buffer.capacity(), 0);
+        assert_eq!(writer.get_ref().vectored_calls, 1);
+
+        let (lengths, decoded) = parse_tls_application_records(&writer.get_ref().written);
+        assert!(
+            lengths.len() >= 7 && lengths.len() <= MAX_VECTORED_RECORDS,
+            "expected batched Phase 1 records, got {:?}",
+            lengths
+        );
+        for &len in &lengths[..lengths.len() - 1] {
+            assert!((1200..=1400).contains(&len));
+        }
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn test_tls_writer_vectored_multi_record_partial_write_and_pending_recovery() {
+        use std::task::Waker;
+
+        let payload: Vec<u8> = (0usize..10_000)
+            .map(|i| (i.wrapping_mul(53).wrapping_add(7) % 256) as u8)
+            .collect();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Predict first two Phase-1 record sizes for a fixed seed.
+        let seed = 0xCAFE_BABE_1234_5678;
+        let mut drs_peek = DrsState::with_seed(seed);
+        let now = Instant::now();
+        let rec0_len = drs_peek.next_max_record_size(now);
+        let rec1_len = drs_peek.next_max_record_size(now);
+        let rec0_wire = TLS_HEADER_SIZE + rec0_len;
+
+        // 1. Clean record boundary (after record 0, before record 1 header).
+        let mut boundary_writer = FakeTlsWriter::new(VectoredMockWriter::new([
+            VectoredStep::Partial(rec0_wire),
+            VectoredStep::Full,
+        ]));
+        boundary_writer.drs = DrsState::with_seed(seed);
+        let n1 = match Pin::new(&mut boundary_writer).poll_write(&mut cx, &payload) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("unexpected poll_write result: {other:?}"),
+        };
+        assert_eq!(n1, rec0_len);
+        assert!(!boundary_writer.has_pending());
+        assert_eq!(boundary_writer.record_buffer.capacity(), 0);
+        assert_eq!(boundary_writer.drs.record_index, 1);
+        let n2 = match Pin::new(&mut boundary_writer).poll_write(&mut cx, &payload[n1..]) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("unexpected poll_write result: {other:?}"),
+        };
+        assert_eq!(n1 + n2, payload.len());
+        let (_, decoded) = parse_tls_application_records(&boundary_writer.get_ref().written);
+        assert_eq!(decoded, payload);
+
+        // 2. Partial write mid-header of record 1 and mid-payload of record 1.
+        for partial_limit in [rec0_wire + 2, rec0_wire + TLS_HEADER_SIZE + 17] {
+            let mut writer = FakeTlsWriter::new(VectoredMockWriter::new([
+                VectoredStep::Partial(partial_limit),
+                VectoredStep::Full, // flush record 1 tail
+                VectoredStep::Full, // send remaining records
+            ]));
+            writer.drs = DrsState::with_seed(seed);
+
+            let first = match Pin::new(&mut writer).poll_write(&mut cx, &payload) {
+                Poll::Ready(Ok(n)) => n,
+                other => panic!("unexpected poll_write result: {other:?}"),
+            };
+            assert_eq!(first, rec0_len + rec1_len);
+            assert!(writer.has_pending());
+            assert_eq!(writer.drs.record_index, 2);
+
+            let rest = match Pin::new(&mut writer).poll_write(&mut cx, &payload[first..]) {
+                Poll::Ready(Ok(n)) => n,
+                other => panic!("unexpected poll_write result: {other:?}"),
+            };
+            assert_eq!(first + rest, payload.len());
+            assert!(!writer.has_pending());
+
+            let (_, decoded) = parse_tls_application_records(&writer.get_ref().written);
+            assert_eq!(decoded, payload);
+        }
+
+        // 3. Pending on multi-record batch only buffers record 0 and advances DRS by 1.
+        let mut pending_writer = FakeTlsWriter::new(VectoredMockWriter::new([
+            VectoredStep::Pending,
+            VectoredStep::Full, // flush record 0
+            VectoredStep::Full, // write remaining records
+        ]));
+        pending_writer.drs = DrsState::with_seed(seed);
+        let accepted = match Pin::new(&mut pending_writer).poll_write(&mut cx, &payload) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("unexpected poll_write result: {other:?}"),
+        };
+        assert_eq!(accepted, rec0_len);
+        assert!(pending_writer.has_pending());
+        assert_eq!(pending_writer.drs.record_index, 1);
+
+        let rest = match Pin::new(&mut pending_writer).poll_write(&mut cx, &payload[accepted..]) {
+            Poll::Ready(Ok(n)) => n,
+            other => panic!("unexpected poll_write result: {other:?}"),
+        };
+        assert_eq!(accepted + rest, payload.len());
+        assert!(!pending_writer.has_pending());
+        let (_, decoded) = parse_tls_application_records(&pending_writer.get_ref().written);
+        assert_eq!(decoded, payload);
+    }
+
+    struct CountingReader {
+        data: VecDeque<u8>,
+        read_calls: usize,
+    }
+
+    impl CountingReader {
+        fn new(data: &[u8]) -> Self {
+            Self {
+                data: data.iter().copied().collect(),
+                read_calls: 0,
+            }
+        }
+    }
+
+    impl AsyncRead for CountingReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<Result<()>> {
+            self.read_calls += 1;
+            if self.data.is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            let take = self.data.len().min(buf.remaining());
+            for _ in 0..take {
+                if let Some(byte) = self.data.pop_front() {
+                    buf.put_slice(&[byte]);
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_tls_reader_read_ahead_coalesces_small_reads_into_single_upstream_read() {
+        let body1 = b"frame-one-payload";
+        let body2 = b"frame-two-payload-extra";
+        let mut frame1 = (body1.len() as u32).to_le_bytes().to_vec();
+        frame1.extend_from_slice(body1);
+        let mut frame2 = (body2.len() as u32).to_le_bytes().to_vec();
+        frame2.extend_from_slice(body2);
+
+        let mut wire = build_tls_record(&frame1);
+        wire.extend_from_slice(&build_tls_record(&frame2));
+
+        let mut tls_reader = FakeTlsReader::new(CountingReader::new(&wire));
+        assert!(!tls_reader.has_retained_buffers());
+
+        let mut len1 = [0u8; 4];
+        let mut got1 = vec![0u8; body1.len()];
+        AsyncReadExt::read_exact(&mut tls_reader, &mut len1)
+            .await
+            .unwrap();
+        AsyncReadExt::read_exact(&mut tls_reader, &mut got1)
+            .await
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(len1) as usize, body1.len());
+        assert_eq!(&got1, body1);
+        assert_eq!(tls_reader.get_ref().read_calls, 1);
+
+        // Reclaiming while unread bytes remain in raw_buf must not drop record 2.
+        tls_reader.reclaim_idle_buffers();
+
+        let mut len2 = [0u8; 4];
+        let mut got2 = vec![0u8; body2.len()];
+        AsyncReadExt::read_exact(&mut tls_reader, &mut len2)
+            .await
+            .unwrap();
+        AsyncReadExt::read_exact(&mut tls_reader, &mut got2)
+            .await
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(len2) as usize, body2.len());
+        assert_eq!(&got2, body2);
+        assert_eq!(tls_reader.get_ref().read_calls, 1);
+
+        // Once drained, reclaim_idle_buffers releases capacity back to 0.
+        tls_reader.reclaim_idle_buffers();
+        assert!(!tls_reader.has_retained_buffers());
+    }
+
+    #[tokio::test]
+    async fn test_tls_reader_read_exact_preserves_trailing_record_on_into_inner() {
+        let handshake = b"0123456789abcdef";
+        let trailing = build_tls_record(b"trailing-record-for-fallback");
+        let mut wire = build_tls_record(handshake);
+        wire.extend_from_slice(&trailing);
+
+        let mut tls_reader = FakeTlsReader::new(CountingReader::new(&wire));
+        let got = tls_reader.read_exact(handshake.len()).await.unwrap();
+        assert_eq!(&got[..], handshake);
+        assert!(!tls_reader.has_retained_buffers());
+
+        let (mut inner, pending) = tls_reader.into_inner_with_pending_plaintext();
+        assert!(pending.is_empty());
+
+        let mut remaining = Vec::new();
+        inner.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, trailing);
     }
 }
 
