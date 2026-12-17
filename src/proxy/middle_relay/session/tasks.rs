@@ -52,7 +52,7 @@ pub(super) async fn run_me_writer<W>(
     stats_clone: Arc<Stats>,
     rng_clone: Arc<SecureRandom>,
     user_clone: String,
-    quota_user_stats_me_writer: Option<Arc<UserStats>>,
+    user_stats_me_writer: Arc<UserStats>,
     quota_handle_me_writer: Option<UserQuotaHandle>,
     quota_limit: Option<u64>,
     traffic_lease_me_writer: Option<Arc<TrafficLease>>,
@@ -71,6 +71,11 @@ where
     let mut writer = crypto_writer;
     let mut frame_buf = Vec::with_capacity(16 * 1024);
     let shrink_threshold = d2c_flush_policy.frame_buf_shrink_threshold_bytes;
+    let mut d2c_octets_batch = SessionOctetsBatch::new(
+        stats_clone.as_ref(),
+        user_stats_me_writer.as_ref(),
+        UserOctetsDirection::ToClient,
+    );
 
     fn shrink_session_vec(buf: &mut Vec<u8>, threshold: usize) {
         if buf.capacity() > threshold {
@@ -97,7 +102,7 @@ where
 
                 let first_is_downstream_activity =
                     matches!(&first, MeResponse::Data { .. } | MeResponse::Ack(_));
-                match process_me_writer_response_with_traffic_lease(
+                match process_me_writer_response_with_batch(
                     first,
                     &mut writer,
                     proto_tag,
@@ -105,7 +110,8 @@ where
                     &mut frame_buf,
                     stats_clone.as_ref(),
                     &user_clone,
-                    quota_user_stats_me_writer.as_deref(),
+                    Some(user_stats_me_writer.as_ref()),
+                    Some(&mut d2c_octets_batch),
                     quota_handle_me_writer.as_ref(),
                     quota_limit,
                     d2c_flush_policy.quota_soft_overshoot_bytes,
@@ -160,7 +166,7 @@ where
 
                     let next_is_downstream_activity =
                         matches!(&next, MeResponse::Data { .. } | MeResponse::Ack(_));
-                    match process_me_writer_response_with_traffic_lease(
+                    match process_me_writer_response_with_batch(
                         next,
                         &mut writer,
                         proto_tag,
@@ -168,7 +174,8 @@ where
                         &mut frame_buf,
                         stats_clone.as_ref(),
                         &user_clone,
-                        quota_user_stats_me_writer.as_deref(),
+                        Some(user_stats_me_writer.as_ref()),
+                        Some(&mut d2c_octets_batch),
                         quota_handle_me_writer.as_ref(),
                         quota_limit,
                         d2c_flush_policy.quota_soft_overshoot_bytes,
@@ -227,7 +234,7 @@ where
                         Ok(Some(next)) => {
                             let next_is_downstream_activity =
                                 matches!(&next, MeResponse::Data { .. } | MeResponse::Ack(_));
-                            match process_me_writer_response_with_traffic_lease(
+                            match process_me_writer_response_with_batch(
                                 next,
                                 &mut writer,
                                 proto_tag,
@@ -235,7 +242,8 @@ where
                                 &mut frame_buf,
                                 stats_clone.as_ref(),
                                 &user_clone,
-                                quota_user_stats_me_writer.as_deref(),
+                                Some(user_stats_me_writer.as_ref()),
+                                Some(&mut d2c_octets_batch),
                                 quota_handle_me_writer.as_ref(),
                                 quota_limit,
                                 d2c_flush_policy.quota_soft_overshoot_bytes,
@@ -299,7 +307,7 @@ where
 
                                 let extra_is_downstream_activity =
                                     matches!(&extra, MeResponse::Data { .. } | MeResponse::Ack(_));
-                                match process_me_writer_response_with_traffic_lease(
+                                match process_me_writer_response_with_batch(
                                     extra,
                                     &mut writer,
                                     proto_tag,
@@ -307,7 +315,8 @@ where
                                     &mut frame_buf,
                                     stats_clone.as_ref(),
                                     &user_clone,
-                                    quota_user_stats_me_writer.as_deref(),
+                                    Some(user_stats_me_writer.as_ref()),
+                                    Some(&mut d2c_octets_batch),
                                     quota_handle_me_writer.as_ref(),
                                     quota_limit,
                                     d2c_flush_policy.quota_soft_overshoot_bytes,

@@ -1,5 +1,23 @@
 use super::*;
 
+impl TrafficLeaseBinding {
+    pub(super) fn empty() -> Self {
+        Self {
+            limiter: None,
+            revision: 0,
+            user_bucket: None,
+            cidr_bucket: None,
+            cidr_user_key: None,
+            cidr_user_share: None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_buckets(&self) -> bool {
+        self.user_bucket.is_some() || self.cidr_bucket.is_some()
+    }
+}
+
 impl TrafficLease {
     fn current_binding(&self) -> Arc<TrafficLeaseBinding> {
         let policy = self.limiter.policy.load();
@@ -18,17 +36,19 @@ impl TrafficLease {
         let next = self
             .limiter
             .build_binding(&self.user, self.client_ip, &policy);
+        let has_buckets = next.has_buckets();
         self.binding.store(Arc::clone(&next));
+        self.has_bound_buckets.store(has_buckets, Ordering::Release);
         next
     }
 
     /// Reserves shaping budget until the associated I/O result is settled.
+    #[inline]
     pub(crate) fn try_reserve(
         &self,
         direction: RateDirection,
         requested: u64,
     ) -> TrafficReservation {
-        let binding = self.current_binding();
         if requested == 0 {
             return TrafficReservation {
                 result: TrafficConsumeResult {
@@ -36,20 +56,37 @@ impl TrafficLease {
                     blocked_user: false,
                     blocked_cidr: false,
                 },
-                _binding: binding,
+                _binding: None,
                 user: None,
                 cidr: None,
                 cidr_user: None,
             };
         }
-        if binding.user_bucket.is_none() && binding.cidr_bucket.is_none() {
+        if !self.limiter.has_any_rules.load(Ordering::Acquire)
+            && !self.has_bound_buckets.load(Ordering::Acquire)
+        {
             return TrafficReservation {
                 result: TrafficConsumeResult {
                     granted: requested,
                     blocked_user: false,
                     blocked_cidr: false,
                 },
-                _binding: binding,
+                _binding: None,
+                user: None,
+                cidr: None,
+                cidr_user: None,
+            };
+        }
+
+        let binding = self.current_binding();
+        if !binding.has_buckets() {
+            return TrafficReservation {
+                result: TrafficConsumeResult {
+                    granted: requested,
+                    blocked_user: false,
+                    blocked_cidr: false,
+                },
+                _binding: None,
                 user: None,
                 cidr: None,
                 cidr_user: None,
@@ -76,7 +113,7 @@ impl TrafficLease {
                                 blocked_user: false,
                                 blocked_cidr: false,
                             },
-                            _binding: binding,
+                            _binding: Some(binding),
                             user: None,
                             cidr: None,
                             cidr_user: None,
@@ -92,7 +129,7 @@ impl TrafficLease {
                         blocked_user: true,
                         blocked_cidr: false,
                     },
-                    _binding: binding,
+                    _binding: Some(binding),
                     user: user_debit,
                     cidr: None,
                     cidr_user: None,
@@ -127,7 +164,7 @@ impl TrafficLease {
                             blocked_user: false,
                             blocked_cidr: false,
                         },
-                        _binding: binding,
+                        _binding: Some(binding),
                         user: user_debit,
                         cidr: None,
                         cidr_user: None,
@@ -149,7 +186,7 @@ impl TrafficLease {
                         blocked_user: false,
                         blocked_cidr: true,
                     },
-                    _binding: binding,
+                    _binding: Some(binding),
                     user: user_debit,
                     cidr: cidr_debit,
                     cidr_user: cidr_user_debit,
@@ -164,7 +201,7 @@ impl TrafficLease {
                 blocked_user: false,
                 blocked_cidr: false,
             },
-            _binding: binding,
+            _binding: Some(binding),
             user: user_debit,
             cidr: cidr_debit,
             cidr_user: cidr_user_debit,
@@ -172,6 +209,7 @@ impl TrafficLease {
     }
 
     /// Immediately consumes the budget granted by all applicable limits.
+    #[inline]
     pub fn try_consume(&self, direction: RateDirection, requested: u64) -> TrafficConsumeResult {
         let reservation = self.try_reserve(direction, requested);
         let result = reservation.result();
@@ -220,7 +258,9 @@ impl Drop for TrafficLeaseBinding {
     fn drop(&mut self) {
         if let Some(bucket) = self.user_bucket.as_ref() {
             decrement_atomic_saturating(&bucket.active_leases, 1);
-            decrement_atomic_saturating(&self.limiter.user_scope.active_leases, 1);
+            if let Some(limiter) = self.limiter.as_ref() {
+                decrement_atomic_saturating(&limiter.user_scope.active_leases, 1);
+            }
         }
 
         if let Some(bucket) = self.cidr_bucket.as_ref() {
@@ -230,7 +270,9 @@ impl Drop for TrafficLeaseBinding {
                 bucket.release_user_share(user_key, share);
             }
             decrement_atomic_saturating(&bucket.active_leases, 1);
-            decrement_atomic_saturating(&self.limiter.cidr_scope.active_leases, 1);
+            if let Some(limiter) = self.limiter.as_ref() {
+                decrement_atomic_saturating(&limiter.cidr_scope.active_leases, 1);
+            }
         }
     }
 }

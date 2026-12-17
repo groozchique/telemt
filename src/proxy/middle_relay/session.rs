@@ -77,7 +77,7 @@ where
     }
 
     let quota_limit = config.access.user_data_quota.get(&user).copied();
-    let quota_user_stats = quota_limit.map(|_| stats.get_or_create_user_stats_handle(&user));
+    let user_stats = stats.get_or_create_user_stats_handle(&user);
     let quota_handle = quota_limit.map(|_| quota_handle);
     let peer = success.peer;
     let traffic_lease = shared.traffic_limiter.acquire_lease(&user, peer.ip());
@@ -205,7 +205,7 @@ where
     let stats_clone = stats.clone();
     let rng_clone = rng.clone();
     let user_clone = user.clone();
-    let quota_user_stats_me_writer = quota_user_stats.clone();
+    let user_stats_me_writer = Arc::clone(&user_stats);
     let quota_handle_me_writer = quota_handle.clone();
     let traffic_lease_me_writer = traffic_lease.clone();
     let flow_cancel_me_writer = flow_cancel.clone();
@@ -218,7 +218,7 @@ where
         stats_clone,
         rng_clone,
         user_clone,
-        quota_user_stats_me_writer,
+        user_stats_me_writer,
         quota_handle_me_writer,
         quota_limit,
         traffic_lease_me_writer,
@@ -237,6 +237,12 @@ where
         flow_cancel: flow_cancel.clone(),
         stop_tx: Some(stop_tx),
     };
+
+    let mut c2me_octets_batch = SessionOctetsBatch::new(
+        stats.as_ref(),
+        user_stats.as_ref(),
+        UserOctetsDirection::FromClient,
+    );
 
     let mut main_result: Result<()> = Ok(());
     let mut c2me_completed = None;
@@ -404,14 +410,8 @@ where
                                     break;
                                 }
                             }
-                            if let Some(user_stats) = quota_user_stats.as_deref() {
-                                stats.add_user_octets_from_handle(user_stats, payload.len() as u64);
-                            } else {
-                                stats.add_user_octets_from(&user, payload.len() as u64);
-                            }
-                        } else {
-                            stats.add_user_octets_from(&user, payload.len() as u64);
                         }
+                        c2me_octets_batch.record(payload.len() as u64);
                         let mut flags = proto_flags;
                         if quickack {
                             flags |= RPC_FLAG_QUICKACK;
@@ -474,6 +474,7 @@ where
         }
     }
 
+    drop(c2me_octets_batch);
     drop(c2me_tx);
     let (c2me_result, mut writer_result) = child_tasks
         .finish(c2me_completed, writer_completed, stats.as_ref())

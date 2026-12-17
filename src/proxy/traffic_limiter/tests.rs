@@ -478,6 +478,8 @@ fn reservation_refund_stays_with_retired_binding() {
     let old_bucket = Arc::clone(
         reservation
             ._binding
+            .as_ref()
+            .expect("the original policy must retain a binding")
             .user_bucket
             .as_ref()
             .expect("the original policy must bind a user bucket"),
@@ -490,4 +492,102 @@ fn reservation_refund_stays_with_retired_binding() {
     drop(reservation);
 
     assert_eq!(old_bucket.down.used_at(epoch), Some(0));
+}
+
+#[test]
+fn unlimited_fast_path_hot_reload_transitions_empty_rules_empty() {
+    let limiter = TrafficLimiter::new();
+    assert!(!limiter.has_any_rules.load(Ordering::Acquire));
+
+    let lease = limiter
+        .acquire_lease("alice", "203.0.113.7".parse().unwrap())
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &lease.binding.load_full(),
+        &limiter.empty_binding
+    ));
+
+    // Empty policy: unlimited fast-path grants immediately without retaining a binding.
+    let fast_res = lease.try_reserve(RateDirection::Up, 16_384);
+    assert_eq!(fast_res.result().granted, 16_384);
+    assert!(!fast_res.result().blocked_user);
+    assert!(!fast_res.result().blocked_cidr);
+    assert!(fast_res._binding.is_none());
+    fast_res.settle_written(16_384);
+
+    // Hot-reload empty -> user rule: the same lease enforces immediately.
+    let mut user_limits = HashMap::new();
+    user_limits.insert("alice".to_string(), rate(1, 0));
+    limiter.apply_policy(user_limits, HashMap::new());
+    assert!(limiter.has_any_rules.load(Ordering::Acquire));
+
+    let user_res = lease.try_reserve(RateDirection::Up, 100);
+    assert_eq!(user_res.result().granted, 1);
+    assert!(user_res._binding.is_some());
+    assert_eq!(limiter.metrics_snapshot().user_active_leases, 1);
+    user_res.settle_written(1);
+
+    // Hot-reload user rule -> empty: old binding retires, active_leases drops, fast-path resumes.
+    limiter.apply_policy(HashMap::new(), HashMap::new());
+    assert!(!limiter.has_any_rules.load(Ordering::Acquire));
+
+    let clear_res = lease.try_reserve(RateDirection::Up, 16_384);
+    assert_eq!(clear_res.result().granted, 16_384);
+    assert!(clear_res._binding.is_none());
+    assert!(lease.binding.load().user_bucket.is_none());
+    assert_eq!(limiter.metrics_snapshot().user_active_leases, 0);
+    assert!(!lease.has_bound_buckets.load(Ordering::Acquire));
+    clear_res.settle_written(16_384);
+
+    // Hot-reload empty -> CIDR rule -> empty on the same lease.
+    let mut cidr_limits = HashMap::new();
+    cidr_limits.insert(
+        CidrRateLimitKey::Network("203.0.113.0/24".parse().unwrap()),
+        rate(0, 1),
+    );
+    limiter.apply_policy(HashMap::new(), cidr_limits);
+    assert!(limiter.has_any_rules.load(Ordering::Acquire));
+
+    let cidr_res = lease.try_reserve(RateDirection::Down, 100);
+    assert_eq!(cidr_res.result().granted, 1);
+    assert!(cidr_res._binding.is_some());
+    assert_eq!(limiter.metrics_snapshot().cidr_active_leases, 1);
+    cidr_res.settle_written(1);
+
+    limiter.apply_policy(HashMap::new(), HashMap::new());
+    assert!(!limiter.has_any_rules.load(Ordering::Acquire));
+
+    let post_cidr_clear = lease.try_reserve(RateDirection::Down, 16_384);
+    assert_eq!(post_cidr_clear.result().granted, 16_384);
+    assert!(post_cidr_clear._binding.is_none());
+    assert!(lease.binding.load().cidr_bucket.is_none());
+    assert_eq!(limiter.metrics_snapshot().cidr_active_leases, 0);
+    post_cidr_clear.settle_written(16_384);
+
+    // Verify fast-path stays active on subsequent requests after retirement.
+    let steady_fast = lease.try_reserve(RateDirection::Down, 32_768);
+    assert_eq!(steady_fast.result().granted, 32_768);
+    assert!(steady_fast._binding.is_none());
+    steady_fast.settle_written(32_768);
+}
+
+#[test]
+fn empty_limiter_and_lease_drop_without_arc_cycle() {
+    let limiter = TrafficLimiter::new();
+    let weak = Arc::downgrade(&limiter);
+    let lease = limiter
+        .acquire_lease("alice", "203.0.113.7".parse().unwrap())
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &lease.binding.load_full(),
+        &limiter.empty_binding
+    ));
+
+    drop(lease);
+    drop(limiter);
+
+    assert!(
+        weak.upgrade().is_none(),
+        "empty_binding must not form a reference cycle with TrafficLimiter"
+    );
 }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -246,7 +246,7 @@ struct ShardedRegistry<T> {
 }
 
 struct TrafficLeaseBinding {
-    limiter: Arc<TrafficLimiter>,
+    limiter: Option<Arc<TrafficLimiter>>,
     revision: u64,
     user_bucket: Option<Arc<UserBucket>>,
     cidr_bucket: Option<Arc<CidrBucket>>,
@@ -260,12 +260,15 @@ pub struct TrafficLease {
     user: String,
     client_ip: IpAddr,
     binding: ArcSwap<TrafficLeaseBinding>,
+    has_bound_buckets: AtomicBool,
     refresh: ParkingMutex<()>,
 }
 
 /// Owns rate-limit policy, shared buckets, and limiter telemetry.
 pub struct TrafficLimiter {
     policy: ArcSwap<PolicySnapshot>,
+    has_any_rules: AtomicBool,
+    empty_binding: Arc<TrafficLeaseBinding>,
     policy_update: ParkingMutex<()>,
     user_buckets: ShardedRegistry<UserBucket>,
     cidr_buckets: ShardedRegistry<CidrBucket>,
@@ -284,7 +287,7 @@ struct DirectionDebit {
 #[must_use = "traffic reservations must be settled after the I/O attempt"]
 pub(crate) struct TrafficReservation {
     result: TrafficConsumeResult,
-    _binding: Arc<TrafficLeaseBinding>,
+    _binding: Option<Arc<TrafficLeaseBinding>>,
     user: Option<DirectionDebit>,
     cidr: Option<DirectionDebit>,
     cidr_user: Option<DirectionDebit>,

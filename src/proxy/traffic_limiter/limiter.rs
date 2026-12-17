@@ -49,6 +49,8 @@ impl TrafficLimiter {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             policy: ArcSwap::from_pointee(PolicySnapshot::default()),
+            has_any_rules: AtomicBool::new(false),
+            empty_binding: Arc::new(TrafficLeaseBinding::empty()),
             policy_update: ParkingMutex::new(()),
             user_buckets: ShardedRegistry::new(REGISTRY_SHARDS),
             cidr_buckets: ShardedRegistry::new(REGISTRY_SHARDS),
@@ -147,6 +149,8 @@ impl TrafficLimiter {
         };
         let source_generation = source_generation.unwrap_or(current.source_generation);
 
+        let has_rules = !filtered_users.is_empty() || cidr_policy_entries > 0;
+
         self.user_scope
             .policy_entries
             .store(filtered_users.len() as u64, Ordering::Relaxed);
@@ -164,6 +168,8 @@ impl TrafficLimiter {
             cidr_auto_rules_v6,
             cidr_rule_keys,
         }));
+        // Publish policy before flipping the fast-path gate so Acquire readers observe the new snapshot.
+        self.has_any_rules.store(has_rules, Ordering::Release);
 
         drop(policy_update);
         self.maybe_cleanup();
@@ -176,13 +182,20 @@ impl TrafficLimiter {
         user: &str,
         client_ip: IpAddr,
     ) -> Option<Arc<TrafficLease>> {
-        let policy = self.policy.load_full();
-        let binding = self.build_binding(user, client_ip, &policy);
+        let (binding, has_bound_buckets) = if !self.has_any_rules.load(Ordering::Acquire) {
+            (Arc::clone(&self.empty_binding), false)
+        } else {
+            let policy = self.policy.load_full();
+            let binding = self.build_binding(user, client_ip, &policy);
+            let has_buckets = binding.has_buckets();
+            (binding, has_buckets)
+        };
         Some(Arc::new(TrafficLease {
             limiter: Arc::clone(self),
             user: user.to_string(),
             client_ip,
             binding: ArcSwap::from(binding),
+            has_bound_buckets: AtomicBool::new(has_bound_buckets),
             refresh: ParkingMutex::new(()),
         }))
     }
@@ -248,8 +261,9 @@ impl TrafficLimiter {
             cidr_bucket = Some(bucket);
         }
 
+        let limiter = (user_bucket.is_some() || cidr_bucket.is_some()).then(|| Arc::clone(self));
         Arc::new(TrafficLeaseBinding {
-            limiter: Arc::clone(self),
+            limiter,
             revision: policy.revision,
             user_bucket,
             cidr_bucket,

@@ -1,5 +1,100 @@
 use super::*;
 
+pub(super) const USER_OCTETS_BATCH_FLUSH_BYTES: u64 = 64 * 1024;
+pub(super) const USER_OCTETS_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+pub(super) enum UserOctetsDirection {
+    FromClient,
+    ToClient,
+}
+
+/// Batches per-session user octet updates and flushes them on threshold, interval, or drop.
+pub(super) struct SessionOctetsBatch<'a> {
+    stats: &'a Stats,
+    user_stats: &'a UserStats,
+    direction: UserOctetsDirection,
+    pending_bytes: u64,
+    last_flush: Instant,
+}
+
+impl<'a> SessionOctetsBatch<'a> {
+    pub(super) fn new(
+        stats: &'a Stats,
+        user_stats: &'a UserStats,
+        direction: UserOctetsDirection,
+    ) -> Self {
+        Self::new_at(stats, user_stats, direction, Instant::now())
+    }
+
+    fn new_at(
+        stats: &'a Stats,
+        user_stats: &'a UserStats,
+        direction: UserOctetsDirection,
+        now: Instant,
+    ) -> Self {
+        Self {
+            stats,
+            user_stats,
+            direction,
+            pending_bytes: 0,
+            last_flush: now,
+        }
+    }
+
+    #[inline]
+    pub(super) fn record(&mut self, bytes: u64) {
+        self.record_at(bytes, Instant::now());
+    }
+
+    #[inline]
+    fn record_at(&mut self, bytes: u64, now: Instant) {
+        if bytes == 0 {
+            return;
+        }
+        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
+        if self.pending_bytes >= USER_OCTETS_BATCH_FLUSH_BYTES
+            || now.saturating_duration_since(self.last_flush) >= USER_OCTETS_BATCH_FLUSH_INTERVAL
+        {
+            self.flush_at(now);
+        }
+    }
+
+    fn flush_at(&mut self, now: Instant) {
+        if self.pending_bytes == 0 {
+            return;
+        }
+        let bytes = self.pending_bytes;
+        self.pending_bytes = 0;
+        self.last_flush = now;
+        self.commit_bytes(bytes);
+    }
+
+    #[inline]
+    fn commit_bytes(&self, bytes: u64) {
+        match self.direction {
+            UserOctetsDirection::FromClient => {
+                self.stats
+                    .add_user_octets_from_handle(self.user_stats, bytes);
+            }
+            UserOctetsDirection::ToClient => {
+                self.stats.add_user_octets_to_handle(self.user_stats, bytes);
+            }
+        }
+    }
+}
+
+impl Drop for SessionOctetsBatch<'_> {
+    fn drop(&mut self) {
+        if self.pending_bytes == 0 {
+            return;
+        }
+        let bytes = self.pending_bytes;
+        self.pending_bytes = 0;
+        self.commit_bytes(bytes);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct MeD2cFlushPolicy {
     pub(super) max_frames: usize,
@@ -84,6 +179,94 @@ mod tests {
             MeD2cFlushReason::Close
         ));
     }
+
+    #[test]
+    fn session_octets_batch_flushes_at_byte_threshold_and_on_drop() {
+        let stats = Stats::new();
+        let user = "batch-threshold-user";
+        let user_stats = stats.get_or_create_user_stats_handle(user);
+        let t0 = Instant::now();
+
+        {
+            let mut from_batch = SessionOctetsBatch::new_at(
+                &stats,
+                user_stats.as_ref(),
+                UserOctetsDirection::FromClient,
+                t0,
+            );
+            from_batch.record_at(10_000, t0);
+            from_batch.record_at(USER_OCTETS_BATCH_FLUSH_BYTES - 10_001, t0);
+            assert_eq!(
+                user_stats.octets_from_client.load(Ordering::Relaxed),
+                0,
+                "bytes below 64 KiB within the flush interval must stay buffered"
+            );
+
+            // Crossing the 64 KiB threshold flushes the accumulated sum immediately.
+            from_batch.record_at(1, t0);
+            assert_eq!(
+                user_stats.octets_from_client.load(Ordering::Relaxed),
+                USER_OCTETS_BATCH_FLUSH_BYTES
+            );
+
+            // Remaining tail bytes flush on drop.
+            from_batch.record_at(1234, t0);
+            assert_eq!(
+                user_stats.octets_from_client.load(Ordering::Relaxed),
+                USER_OCTETS_BATCH_FLUSH_BYTES
+            );
+        }
+        assert_eq!(
+            user_stats.octets_from_client.load(Ordering::Relaxed),
+            USER_OCTETS_BATCH_FLUSH_BYTES + 1234
+        );
+
+        {
+            let mut to_batch = SessionOctetsBatch::new_at(
+                &stats,
+                user_stats.as_ref(),
+                UserOctetsDirection::ToClient,
+                t0,
+            );
+            to_batch.record_at(0, t0);
+            to_batch.record_at(4096, t0);
+            assert_eq!(user_stats.octets_to_client.load(Ordering::Relaxed), 0);
+        }
+        assert_eq!(user_stats.octets_to_client.load(Ordering::Relaxed), 4096);
+        assert_eq!(
+            stats.get_user_total_octets(user),
+            USER_OCTETS_BATCH_FLUSH_BYTES + 1234 + 4096
+        );
+    }
+
+    #[test]
+    fn session_octets_batch_flushes_after_interval() {
+        let stats = Stats::new();
+        let user = "batch-interval-user";
+        let user_stats = stats.get_or_create_user_stats_handle(user);
+        let t0 = Instant::now();
+
+        let mut batch = SessionOctetsBatch::new_at(
+            &stats,
+            user_stats.as_ref(),
+            UserOctetsDirection::ToClient,
+            t0,
+        );
+        batch.record_at(512, t0 + Duration::from_millis(999));
+        assert_eq!(user_stats.octets_to_client.load(Ordering::Relaxed), 0);
+
+        batch.record_at(256, t0 + USER_OCTETS_BATCH_FLUSH_INTERVAL);
+        assert_eq!(user_stats.octets_to_client.load(Ordering::Relaxed), 768);
+
+        // Next small write within the new 1s window buffers until drop.
+        batch.record_at(
+            128,
+            t0 + USER_OCTETS_BATCH_FLUSH_INTERVAL + Duration::from_millis(500),
+        );
+        assert_eq!(user_stats.octets_to_client.load(Ordering::Relaxed), 768);
+        drop(batch);
+        assert_eq!(user_stats.octets_to_client.load(Ordering::Relaxed), 896);
+    }
 }
 
 pub(super) fn observe_me_d2c_flush_event(
@@ -158,6 +341,8 @@ where
     .await
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn process_me_writer_response_with_traffic_lease<W>(
     response: MeResponse,
     client_writer: &mut CryptoWriter<W>,
@@ -167,6 +352,53 @@ pub(crate) async fn process_me_writer_response_with_traffic_lease<W>(
     stats: &Stats,
     user: &str,
     quota_user_stats: Option<&UserStats>,
+    quota_handle: Option<&UserQuotaHandle>,
+    quota_limit: Option<u64>,
+    quota_soft_overshoot_bytes: u64,
+    traffic_lease: Option<&Arc<TrafficLease>>,
+    cancel: &CancellationToken,
+    bytes_me2c: &AtomicU64,
+    conn_id: u64,
+    ack_flush_immediate: bool,
+    batched: bool,
+) -> Result<MeWriterResponseOutcome>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    process_me_writer_response_with_batch(
+        response,
+        client_writer,
+        proto_tag,
+        rng,
+        frame_buf,
+        stats,
+        user,
+        quota_user_stats,
+        None,
+        quota_handle,
+        quota_limit,
+        quota_soft_overshoot_bytes,
+        traffic_lease,
+        cancel,
+        bytes_me2c,
+        conn_id,
+        ack_flush_immediate,
+        batched,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn process_me_writer_response_with_batch<W>(
+    response: MeResponse,
+    client_writer: &mut CryptoWriter<W>,
+    proto_tag: ProtoTag,
+    rng: &SecureRandom,
+    frame_buf: &mut Vec<u8>,
+    stats: &Stats,
+    user: &str,
+    user_stats: Option<&UserStats>,
+    octets_batch: Option<&mut SessionOctetsBatch<'_>>,
     quota_handle: Option<&UserQuotaHandle>,
     quota_limit: Option<u64>,
     quota_soft_overshoot_bytes: u64,
@@ -256,7 +488,9 @@ where
             };
 
             bytes_me2c.fetch_add(data_len, Ordering::Relaxed);
-            if let Some(user_stats) = quota_user_stats {
+            if let Some(octets_batch) = octets_batch {
+                octets_batch.record(data_len);
+            } else if let Some(user_stats) = user_stats {
                 stats.add_user_octets_to_handle(user_stats, data_len);
             } else {
                 stats.add_user_octets_to(user, data_len);

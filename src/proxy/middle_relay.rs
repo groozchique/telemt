@@ -54,9 +54,10 @@ use self::c2me::{
     should_yield_c2me_sender,
 };
 use self::d2c::{
-    MeD2cFlushPolicy, MeWriterResponseOutcome, classify_me_d2c_flush_reason,
-    flush_client_or_cancel, me_d2c_flush_reason_requires_client_flush, observe_me_d2c_flush_event,
-    process_me_writer_response_with_traffic_lease,
+    MeD2cFlushPolicy, MeWriterResponseOutcome, SessionOctetsBatch, UserOctetsDirection,
+    classify_me_d2c_flush_reason, flush_client_or_cancel,
+    me_d2c_flush_reason_requires_client_flush, observe_me_d2c_flush_event,
+    process_me_writer_response_with_batch,
 };
 use self::desync::{RelayForensicsState, hash_ip_in, report_desync_frame_too_large_in};
 use self::idle::{
@@ -73,7 +74,8 @@ use self::quota::{
 use self::c2me::enqueue_c2me_command;
 #[cfg(test)]
 use self::d2c::{
-    compute_intermediate_secure_wire_len, process_me_writer_response, write_client_payload,
+    compute_intermediate_secure_wire_len, process_me_writer_response,
+    process_me_writer_response_with_traffic_lease, write_client_payload,
 };
 #[cfg(test)]
 pub(crate) use self::desync::{
