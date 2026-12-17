@@ -64,7 +64,7 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
         return;
     }
 
-    let Some(_masking_permit) = shared.try_acquire_masking_fallback_permit() else {
+    let Some(masking_permit) = shared.try_acquire_masking_fallback_permit() else {
         let outcome_started = Instant::now();
         debug!(
             client_type = client_type,
@@ -132,6 +132,7 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
                 {
                     debug!("Mask relay timed out (unix socket)");
                 }
+                drop(masking_permit);
                 wait_mask_outcome_budget(outcome_started, config).await;
             }
             Ok(Err(e)) => {
@@ -244,6 +245,7 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
             {
                 debug!("Mask relay timed out");
             }
+            drop(masking_permit);
             wait_mask_outcome_budget(outcome_started, config).await;
         }
         Ok(Err(e)) => {
