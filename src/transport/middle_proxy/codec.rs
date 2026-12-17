@@ -380,12 +380,18 @@ impl RpcWriter {
             return Ok(());
         }
 
-        // Every ME RPC frame is 4-byte aligned, so trailing 0x04000000 skip-padding
-        // words align the full batch to the 16-byte AES-CBC block boundary.
+        // Every ME RPC frame must be 4-byte aligned so trailing 0x04000000
+        // skip-padding words align the batch to the 16-byte AES-CBC boundary.
+        if self.frame_buf.len() % 4 != 0 {
+            let len = self.frame_buf.len();
+            self.clear_batch();
+            return Err(ProxyError::Proxy(format!(
+                "ME RPC batch length not 4-byte aligned: {len}"
+            )));
+        }
         let pad = (16 - (self.frame_buf.len() % 16)) % 16;
-        let pad_pattern: [u8; 4] = [0x04, 0x00, 0x00, 0x00];
-        for i in 0..pad {
-            self.frame_buf.push(pad_pattern[i % 4]);
+        for _ in 0..(pad / 4) {
+            self.frame_buf.extend_from_slice(&[0x04, 0x00, 0x00, 0x00]);
         }
 
         if let Err(e) = self.cipher.encrypt_in_place(&mut self.frame_buf) {
