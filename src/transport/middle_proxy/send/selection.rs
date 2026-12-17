@@ -11,6 +11,8 @@ use super::{
 };
 use crate::config::MeWriterPickMode;
 
+const PICK_PENALTY_BOUND_CLIENTS_MAX: u64 = 180;
+
 struct WriterSelectionKey {
     index: usize,
     contour_rank: usize,
@@ -18,6 +20,7 @@ struct WriterSelectionKey {
     degraded: usize,
     idle_rank: usize,
     queue_remaining: usize,
+    bound_clients: usize,
     addr: SocketAddr,
     id: u64,
     pick_score: u64,
@@ -145,13 +148,17 @@ impl MePool {
         let rtt_penalty =
             ((writer.rtt_ema_ms_x10.load(Ordering::Relaxed) as u64).saturating_add(5) / 10)
                 .min(400);
+        let bound_clients = self.registry.bound_clients_for_writer(writer.id);
+        let bound_clients_penalty =
+            ((bound_clients as u64) / 2).min(PICK_PENALTY_BOUND_CLIENTS_MAX);
 
         let pick_score = contour_penalty
             .saturating_add(stale_penalty)
             .saturating_add(degraded_penalty)
             .saturating_add(idle_penalty)
             .saturating_add(queue_penalty)
-            .saturating_add(rtt_penalty);
+            .saturating_add(rtt_penalty)
+            .saturating_add(bound_clients_penalty);
         WriterSelectionKey {
             index,
             contour_rank,
@@ -159,6 +166,7 @@ impl MePool {
             degraded,
             idle_rank,
             queue_remaining,
+            bound_clients,
             addr: writer.addr,
             id: writer.id,
             pick_score,
@@ -194,7 +202,14 @@ impl MePool {
                 )
             })
             .collect::<Vec<_>>();
-        sampled.sort_by_key(|candidate| (candidate.pick_score, candidate.addr, candidate.id));
+        sampled.sort_by_key(|candidate| {
+            (
+                candidate.pick_score,
+                candidate.bound_clients,
+                candidate.addr,
+                candidate.id,
+            )
+        });
         for (target, candidate) in candidate_indices[..sample_size].iter_mut().zip(sampled) {
             *target = candidate.index;
         }
@@ -294,5 +309,89 @@ impl MePool {
             candidate_indices.rotate_left(start % len);
         }
         candidate_indices
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64};
+    use std::time::Instant;
+
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::transport::middle_proxy::codec::WriterCommand;
+    use crate::transport::middle_proxy::pool::{MePool, MeWriter, WriterContour};
+    use crate::transport::middle_proxy::pool_writer_security_tests::make_pool;
+    use crate::transport::middle_proxy::send::ConnMeta;
+
+    fn test_writer(
+        pool: &Arc<MePool>,
+        id: u64,
+        degraded: bool,
+    ) -> (MeWriter, mpsc::Receiver<WriterCommand>) {
+        let (tx, rx) = mpsc::channel::<WriterCommand>(8);
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4000 + id as u16);
+        let writer = MeWriter {
+            id,
+            addr,
+            source_ip: addr.ip(),
+            writer_dc: 2,
+            generation: pool.current_generation(),
+            contour: Arc::new(AtomicU8::new(WriterContour::Active.as_u8())),
+            created_at: Instant::now(),
+            tx,
+            byte_budget: pool.new_writer_byte_budget(),
+            cancel: CancellationToken::new(),
+            degraded: Arc::new(AtomicBool::new(degraded)),
+            rtt_ema_ms_x10: Arc::new(AtomicU32::new(100)),
+            draining: Arc::new(AtomicBool::new(false)),
+            draining_started_at_epoch_secs: Arc::new(AtomicU64::new(0)),
+            drain_deadline_epoch_secs: Arc::new(AtomicU64::new(0)),
+            allow_drain_fallback: Arc::new(AtomicBool::new(false)),
+        };
+        (writer, rx)
+    }
+
+    #[tokio::test]
+    async fn p2c_prefers_writer_with_fewer_bound_clients_without_overriding_degraded() {
+        let pool = make_pool().await;
+        let (w1, _rx1) = test_writer(&pool, 1, false);
+        let (w2, _rx2) = test_writer(&pool, 2, false);
+        let (w3, _rx3) = test_writer(&pool, 3, true);
+        for w in [&w1, &w2, &w3] {
+            pool.registry
+                .register_writer(w.id, w.tx.clone(), Arc::clone(&w.byte_budget))
+                .await;
+        }
+        let writers = vec![w1, w2, w3];
+        let meta = ConnMeta {
+            target_dc: 2,
+            client_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345),
+            our_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+            proto_flags: 0,
+        };
+
+        // Even 1 vs 0 bound clients breaks ties toward the emptier writer.
+        let (conn_a, _rx_a) = pool.registry.register().await;
+        assert!(pool.registry.bind_writer(conn_a, 1, meta.clone()).await);
+        let ordered =
+            pool.p2c_ordered_candidate_indices(vec![0, 1], &writers, &HashMap::new(), 1000, 0, 2);
+        assert_eq!(ordered[0], 1);
+
+        // Heavily loaded healthy active writer (capped at 180) still beats degraded writer (250).
+        let mut _keep_rxs = Vec::with_capacity(450);
+        for _ in 0..450 {
+            let (conn_id, rx) = pool.registry.register().await;
+            assert!(pool.registry.bind_writer(conn_id, 1, meta.clone()).await);
+            _keep_rxs.push(rx);
+        }
+        assert!(pool.registry.bound_clients_for_writer(1) >= 450);
+        let ordered =
+            pool.p2c_ordered_candidate_indices(vec![0, 2], &writers, &HashMap::new(), 1000, 0, 2);
+        assert_eq!(ordered[0], 0);
     }
 }

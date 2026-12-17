@@ -387,6 +387,17 @@ impl ConnRegistry {
             .collect()
     }
 
+    pub(in crate::transport::middle_proxy) fn bound_clients_for_writer(
+        &self,
+        writer_id: u64,
+    ) -> usize {
+        self.binding
+            .bound_clients_by_writer
+            .get(&writer_id)
+            .map(|entry| *entry.value())
+            .unwrap_or(0)
+    }
+
     pub async fn writer_idle_since_for_writer_ids(&self, writer_ids: &[u64]) -> HashMap<u64, u64> {
         let mut out = HashMap::<u64, u64>::with_capacity(writer_ids.len());
         for writer_id in writer_ids {
