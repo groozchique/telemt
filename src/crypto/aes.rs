@@ -14,17 +14,23 @@
 #![allow(dead_code)]
 
 use crate::error::{ProxyError, Result};
-use aes::Aes256;
+use aes::{Aes256Dec, Aes256Enc};
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, consts::U16, inout::InOutBuf};
 use ctr::{
     Ctr128BE,
     cipher::{KeyIvInit, StreamCipher},
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-type Aes256Ctr = Ctr128BE<Aes256>;
+type Aes256Ctr = Ctr128BE<Aes256Enc>;
+type Aes256CbcEnc = cbc::Encryptor<Aes256Enc>;
+type Aes256CbcDec = cbc::Decryptor<Aes256Dec>;
 
-static_assertions::assert_impl_all!(Aes256: ZeroizeOnDrop);
+static_assertions::assert_impl_all!(Aes256Enc: ZeroizeOnDrop);
+static_assertions::assert_impl_all!(Aes256Dec: ZeroizeOnDrop);
 static_assertions::assert_impl_all!(Aes256Ctr: ZeroizeOnDrop);
+static_assertions::assert_impl_all!(Aes256CbcEnc: ZeroizeOnDrop);
+static_assertions::assert_impl_all!(Aes256CbcDec: ZeroizeOnDrop);
 
 // ============= AES-256-CTR =============
 
@@ -88,6 +94,74 @@ impl AesCtr {
     }
 }
 
+// ============= Streaming AES-256-CBC =============
+
+/// Streaming AES-256-CBC encryptor that retains its expanded key schedule and IV chain.
+pub struct AesCbcEncryptor {
+    cipher: Aes256CbcEnc,
+}
+
+impl ZeroizeOnDrop for AesCbcEncryptor {}
+
+impl AesCbcEncryptor {
+    const BLOCK_SIZE: usize = 16;
+
+    pub fn new(key: &[u8; 32], iv: &[u8; 16]) -> Self {
+        Self {
+            cipher: Aes256CbcEnc::new(key.into(), iv.into()),
+        }
+    }
+
+    pub fn encrypt_in_place(&mut self, data: &mut [u8]) -> Result<()> {
+        if !data.len().is_multiple_of(Self::BLOCK_SIZE) {
+            return Err(ProxyError::Crypto(format!(
+                "CBC data must be aligned to 16 bytes, got {}",
+                data.len()
+            )));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (blocks, tail) = InOutBuf::from(data).into_chunks::<U16>();
+        debug_assert!(tail.is_empty());
+        self.cipher.encrypt_blocks_inout_mut(blocks);
+        Ok(())
+    }
+}
+
+/// Streaming AES-256-CBC decryptor that retains its expanded key schedule and IV chain.
+pub struct AesCbcDecryptor {
+    cipher: Aes256CbcDec,
+}
+
+impl ZeroizeOnDrop for AesCbcDecryptor {}
+
+impl AesCbcDecryptor {
+    const BLOCK_SIZE: usize = 16;
+
+    pub fn new(key: &[u8; 32], iv: &[u8; 16]) -> Self {
+        Self {
+            cipher: Aes256CbcDec::new(key.into(), iv.into()),
+        }
+    }
+
+    pub fn decrypt_in_place(&mut self, data: &mut [u8]) -> Result<()> {
+        if !data.len().is_multiple_of(Self::BLOCK_SIZE) {
+            return Err(ProxyError::Crypto(format!(
+                "CBC data must be aligned to 16 bytes, got {}",
+                data.len()
+            )));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (blocks, tail) = InOutBuf::from(data).into_chunks::<U16>();
+        debug_assert!(tail.is_empty());
+        self.cipher.decrypt_blocks_inout_mut(blocks);
+        Ok(())
+    }
+}
+
 // ============= AES-256-CBC =============
 
 /// AES-256-CBC cipher with proper chaining
@@ -141,31 +215,6 @@ impl AesCbc {
         })
     }
 
-    /// Encrypt a single block using raw AES (no chaining)
-    fn encrypt_block(&self, block: &[u8; 16], key_schedule: &aes::Aes256) -> [u8; 16] {
-        use aes::cipher::BlockEncrypt;
-        let mut output = *block;
-        key_schedule.encrypt_block((&mut output).into());
-        output
-    }
-
-    /// Decrypt a single block using raw AES (no chaining)
-    fn decrypt_block(&self, block: &[u8; 16], key_schedule: &aes::Aes256) -> [u8; 16] {
-        use aes::cipher::BlockDecrypt;
-        let mut output = *block;
-        key_schedule.decrypt_block((&mut output).into());
-        output
-    }
-
-    /// XOR two 16-byte blocks
-    fn xor_blocks(a: &[u8; 16], b: &[u8; 16]) -> [u8; 16] {
-        let mut result = [0u8; 16];
-        for i in 0..16 {
-            result[i] = a[i] ^ b[i];
-        }
-        result
-    }
-
     /// Encrypt data using CBC mode with proper chaining
     ///
     /// CBC Encryption: C[i] = AES_Encrypt(P[i] XOR C[i-1]), where C[-1] = IV
@@ -181,20 +230,8 @@ impl AesCbc {
             return Ok(Vec::new());
         }
 
-        use aes::cipher::KeyInit;
-        let key_schedule = aes::Aes256::new((&self.key).into());
-
-        let mut result = Vec::with_capacity(data.len());
-        let mut prev_ciphertext = self.iv;
-
-        for chunk in data.chunks(Self::BLOCK_SIZE) {
-            let plaintext: [u8; 16] = chunk.try_into().unwrap();
-            let xored = Self::xor_blocks(&plaintext, &prev_ciphertext);
-            let ciphertext = self.encrypt_block(&xored, &key_schedule);
-            prev_ciphertext = ciphertext;
-            result.extend_from_slice(&ciphertext);
-        }
-
+        let mut result = data.to_vec();
+        self.encrypt_in_place(&mut result)?;
         Ok(result)
     }
 
@@ -213,91 +250,19 @@ impl AesCbc {
             return Ok(Vec::new());
         }
 
-        use aes::cipher::KeyInit;
-        let key_schedule = aes::Aes256::new((&self.key).into());
-
-        let mut result = Vec::with_capacity(data.len());
-        let mut prev_ciphertext = self.iv;
-
-        for chunk in data.chunks(Self::BLOCK_SIZE) {
-            let ciphertext: [u8; 16] = chunk.try_into().unwrap();
-            let decrypted = self.decrypt_block(&ciphertext, &key_schedule);
-            let plaintext = Self::xor_blocks(&decrypted, &prev_ciphertext);
-            prev_ciphertext = ciphertext;
-            result.extend_from_slice(&plaintext);
-        }
-
+        let mut result = data.to_vec();
+        self.decrypt_in_place(&mut result)?;
         Ok(result)
     }
 
     /// Encrypt data in-place
     pub fn encrypt_in_place(&self, data: &mut [u8]) -> Result<()> {
-        if !data.len().is_multiple_of(Self::BLOCK_SIZE) {
-            return Err(ProxyError::Crypto(format!(
-                "CBC data must be aligned to 16 bytes, got {}",
-                data.len()
-            )));
-        }
-
-        if data.is_empty() {
-            return Ok(());
-        }
-
-        use aes::cipher::KeyInit;
-        let key_schedule = aes::Aes256::new((&self.key).into());
-
-        let mut prev_ciphertext = self.iv;
-
-        for i in (0..data.len()).step_by(Self::BLOCK_SIZE) {
-            let block = &mut data[i..i + Self::BLOCK_SIZE];
-
-            for j in 0..Self::BLOCK_SIZE {
-                block[j] ^= prev_ciphertext[j];
-            }
-
-            let block_array: &mut [u8; 16] = block.try_into().unwrap();
-            *block_array = self.encrypt_block(block_array, &key_schedule);
-
-            prev_ciphertext = *block_array;
-        }
-
-        Ok(())
+        AesCbcEncryptor::new(&self.key, &self.iv).encrypt_in_place(data)
     }
 
     /// Decrypt data in-place
     pub fn decrypt_in_place(&self, data: &mut [u8]) -> Result<()> {
-        if !data.len().is_multiple_of(Self::BLOCK_SIZE) {
-            return Err(ProxyError::Crypto(format!(
-                "CBC data must be aligned to 16 bytes, got {}",
-                data.len()
-            )));
-        }
-
-        if data.is_empty() {
-            return Ok(());
-        }
-
-        use aes::cipher::KeyInit;
-        let key_schedule = aes::Aes256::new((&self.key).into());
-
-        let mut prev_ciphertext = self.iv;
-
-        for i in (0..data.len()).step_by(Self::BLOCK_SIZE) {
-            let block = &mut data[i..i + Self::BLOCK_SIZE];
-
-            let current_ciphertext: [u8; 16] = block.try_into().unwrap();
-
-            let block_array: &mut [u8; 16] = block.try_into().unwrap();
-            *block_array = self.decrypt_block(block_array, &key_schedule);
-
-            for j in 0..Self::BLOCK_SIZE {
-                block[j] ^= prev_ciphertext[j];
-            }
-
-            prev_ciphertext = current_ciphertext;
-        }
-
-        Ok(())
+        AesCbcDecryptor::new(&self.key, &self.iv).decrypt_in_place(data)
     }
 }
 
@@ -556,6 +521,31 @@ mod tests {
 
         let result = AesCbc::from_slices(&[0u8; 16], &[0u8; 16]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_aes_cbc_streaming_matches_single_shot_multi_block() {
+        let key = [0x3Cu8; 32];
+        let iv = [0x5Au8; 16];
+        // 20 blocks (320 bytes) exercises 8-block parallel AES-NI CBC decrypt + remainder.
+        let plaintext: Vec<u8> = (0..320u16)
+            .map(|i| (i.wrapping_mul(37) & 0xff) as u8)
+            .collect();
+
+        let single = AesCbc::new(key, iv).encrypt(&plaintext).unwrap();
+
+        let mut streamed = plaintext.clone();
+        let mut enc = AesCbcEncryptor::new(&key, &iv);
+        enc.encrypt_in_place(&mut streamed[..16]).unwrap();
+        enc.encrypt_in_place(&mut streamed[16..160]).unwrap();
+        enc.encrypt_in_place(&mut streamed[160..]).unwrap();
+        assert_eq!(streamed, single);
+
+        let mut dec = AesCbcDecryptor::new(&key, &iv);
+        dec.decrypt_in_place(&mut streamed[..144]).unwrap();
+        dec.decrypt_in_place(&mut streamed[144..176]).unwrap();
+        dec.decrypt_in_place(&mut streamed[176..]).unwrap();
+        assert_eq!(streamed, plaintext);
     }
 
     #[test]

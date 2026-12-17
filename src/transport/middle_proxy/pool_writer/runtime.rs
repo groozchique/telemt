@@ -130,8 +130,7 @@ impl MePool {
             mpsc::channel::<WriterCommand>(self.writer_lifecycle.writer_cmd_channel_capacity);
         let rpc_writer = RpcWriter {
             writer: hs.wr,
-            key: hs.write_key,
-            iv: hs.write_iv,
+            cipher: crate::crypto::AesCbcEncryptor::new(&hs.write_key, &hs.write_iv),
             seq_no: 0,
             crc_mode: hs.crc_mode,
             frame_buf: Vec::new(),

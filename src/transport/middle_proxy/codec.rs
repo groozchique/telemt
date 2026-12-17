@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::crypto::{AesCbc, crc32, crc32c};
+use crate::crypto::{AesCbc, AesCbcEncryptor, crc32, crc32c};
 use crate::error::{ProxyError, Result};
 use crate::protocol::constants::*;
 use crate::stats::Stats;
@@ -314,8 +314,7 @@ pub(crate) fn cbc_decrypt_inplace(
 
 pub(crate) struct RpcWriter {
     pub(crate) writer: tokio::io::WriteHalf<tokio::net::TcpStream>,
-    pub(crate) key: [u8; 32],
-    pub(crate) iv: [u8; 16],
+    pub(crate) cipher: AesCbcEncryptor,
     pub(crate) seq_no: i32,
     pub(crate) crc_mode: RpcChecksumMode,
     pub(crate) frame_buf: Vec<u8>,
@@ -362,15 +361,10 @@ impl RpcWriter {
             self.frame_buf.push(pad_pattern[i % 4]);
         }
 
-        let cipher = AesCbc::new(self.key, self.iv);
-        cipher
+        self.cipher
             .encrypt_in_place(&mut self.frame_buf)
             .map_err(|e| ProxyError::Crypto(format!("{e}")))?;
 
-        if self.frame_buf.len() >= 16 {
-            self.iv
-                .copy_from_slice(&self.frame_buf[self.frame_buf.len() - 16..]);
-        }
         let write_result = self.writer.write_all(&self.frame_buf).await;
         if self.frame_buf.capacity() > RPC_WRITER_FRAME_BUF_SHRINK_THRESHOLD {
             self.frame_buf.clear();

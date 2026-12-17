@@ -14,7 +14,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
-use crate::crypto::AesCbc;
+use crate::crypto::AesCbcDecryptor;
 use crate::error::{ProxyError, Result};
 use crate::protocol::constants::*;
 use crate::stats::Stats;
@@ -283,7 +283,7 @@ async fn drain_fairness_scheduler(
 pub(crate) async fn reader_loop(
     mut rd: tokio::io::ReadHalf<TcpStream>,
     dk: [u8; 32],
-    mut div: [u8; 16],
+    div: [u8; 16],
     crc_mode: RpcChecksumMode,
     reg: Arc<ConnRegistry>,
     enc_leftover: BytesMut,
@@ -301,6 +301,7 @@ pub(crate) async fn reader_loop(
     cancel: CancellationToken,
 ) -> Result<()> {
     let mut raw = enc_leftover;
+    let mut decryptor = AesCbcDecryptor::new(&dk, &div);
     let mut expected_seq: i32 = 0;
     let mut data_route_queue_full_streak = HashMap::<u64, u8>::new();
     let mut tmp = [0u8; 65_536];
@@ -367,12 +368,9 @@ pub(crate) async fn reader_loop(
         let blocks = raw.len() / 16 * 16;
         if blocks > 0 {
             let mut chunk = raw.split_to(blocks);
-            let mut new_iv = [0u8; 16];
-            new_iv.copy_from_slice(&chunk[blocks - 16..blocks]);
-            AesCbc::new(dk, div)
+            decryptor
                 .decrypt_in_place(&mut chunk[..])
                 .map_err(|e| ProxyError::Crypto(format!("{e}")))?;
-            div = new_iv;
             dec.extend_from_slice(&chunk);
         }
 
