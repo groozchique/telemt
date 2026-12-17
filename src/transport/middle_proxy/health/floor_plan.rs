@@ -1,5 +1,7 @@
 use super::*;
 
+const ME_CLIENTS_PER_WRITER_TARGET: usize = 400;
+
 pub(super) fn adaptive_floor_class_min(
     pool: &Arc<MePool>,
     endpoint_count: usize,
@@ -83,11 +85,19 @@ pub(super) async fn build_family_floor_plan(
         if max_required < min_required {
             max_required = min_required;
         }
-        // We initialize target_required at base_required to prevent 0-writer blackouts
-        // caused by proactively dropping an idle DC to a single fragile connection.
+        let writer_ids = list_writer_ids_for_endpoints(*dc, endpoints, live_writer_ids_by_addr);
+        let has_bound_clients = has_bound_clients_on_endpoint(&writer_ids, bound_clients_by_writer);
+        let dc_bound_clients = writer_ids
+            .iter()
+            .map(|writer_id| bound_clients_by_writer.get(writer_id).copied().unwrap_or(0))
+            .fold(0usize, usize::saturating_add);
+        let demand_required = dc_bound_clients.div_ceil(ME_CLIENTS_PER_WRITER_TARGET);
+        // We initialize target_required at base_required (or higher when bound-client
+        // demand exceeds base_required) to prevent 0-writer blackouts caused by
+        // proactively dropping an idle DC to a single fragile connection.
         // The Adaptive Floor constraint loop below will gracefully compress idle DCs
         // (prioritized via has_bound_clients = false) to min_required only when global capacity is reached.
-        let desired_raw = base_required;
+        let desired_raw = base_required.max(demand_required);
         let target_required = desired_raw.clamp(min_required, max_required);
         let alive = endpoints
             .iter()
@@ -99,8 +109,6 @@ pub(super) async fn build_family_floor_plan(
             })
             .sum::<usize>();
         family_active_total = family_active_total.saturating_add(alive);
-        let writer_ids = list_writer_ids_for_endpoints(*dc, endpoints, live_writer_ids_by_addr);
-        let has_bound_clients = has_bound_clients_on_endpoint(&writer_ids, bound_clients_by_writer);
 
         entries.push(DcFloorPlanEntry {
             dc: *dc,
@@ -205,5 +213,124 @@ pub(super) async fn build_family_floor_plan(
         warm_cap_effective_total: warm_cap_configured_total,
         active_writers_current,
         warm_writers_current,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::transport::middle_proxy::pool_writer_security_tests::make_pool;
+
+    #[tokio::test]
+    async fn adaptive_floor_scales_target_with_bound_clients_and_clamps_to_max() {
+        let pool = make_pool().await;
+        pool.single_endpoint_runtime
+            .me_single_endpoint_shadow_writers
+            .store(2, Ordering::Relaxed);
+        pool.floor_runtime
+            .me_floor_mode
+            .store(MeFloorMode::Adaptive.as_u8(), Ordering::Relaxed);
+        pool.floor_runtime
+            .me_adaptive_floor_min_writers_single_endpoint
+            .store(1, Ordering::Relaxed);
+        pool.floor_runtime
+            .me_adaptive_floor_cpu_cores_override
+            .store(2, Ordering::Relaxed);
+        pool.floor_runtime
+            .me_adaptive_floor_max_extra_writers_single_per_core
+            .store(2, Ordering::Relaxed);
+        pool.floor_runtime
+            .me_adaptive_floor_max_active_writers_per_core
+            .store(32, Ordering::Relaxed);
+        pool.floor_runtime
+            .me_adaptive_floor_max_active_writers_global
+            .store(64, Ordering::Relaxed);
+
+        let base_required = pool.required_writers_for_dc(1).max(1);
+        let expected_max = base_required + 4;
+        let endpoint = SocketAddr::from(([203, 0, 113, 10], 443));
+        let dc_endpoints = HashMap::from([(2, vec![endpoint])]);
+        let live_addr_counts = HashMap::from([((2, endpoint), 2)]);
+        let live_writer_ids_by_addr = HashMap::from([((2, endpoint), vec![10, 11])]);
+
+        // Idle DC keeps base_required.
+        let idle_plan = build_family_floor_plan(
+            &pool,
+            IpFamily::V4,
+            &dc_endpoints,
+            &live_addr_counts,
+            &live_writer_ids_by_addr,
+            &HashMap::new(),
+        )
+        .await;
+        let idle_entry = &idle_plan.by_dc[&2];
+        assert_eq!(idle_entry.target_required, base_required);
+        assert_eq!(idle_entry.max_required, expected_max);
+        assert!(!idle_entry.has_bound_clients);
+
+        // Low bound client count stays at base_required.
+        let low_bound = HashMap::from([(10, 100), (11, 200)]);
+        let low_plan = build_family_floor_plan(
+            &pool,
+            IpFamily::V4,
+            &dc_endpoints,
+            &live_addr_counts,
+            &live_writer_ids_by_addr,
+            &low_bound,
+        )
+        .await;
+        let low_entry = &low_plan.by_dc[&2];
+        assert_eq!(low_entry.target_required, base_required);
+        assert!(low_entry.has_bound_clients);
+
+        // High bound client count scales target_required up toward max_required.
+        let scaling_bound = HashMap::from([
+            (10, (base_required + 1) * ME_CLIENTS_PER_WRITER_TARGET),
+            (11, 1),
+        ]);
+        let scaling_plan = build_family_floor_plan(
+            &pool,
+            IpFamily::V4,
+            &dc_endpoints,
+            &live_addr_counts,
+            &live_writer_ids_by_addr,
+            &scaling_bound,
+        )
+        .await;
+        assert_eq!(scaling_plan.by_dc[&2].target_required, base_required + 2);
+
+        // Excess bound clients clamp at max_required.
+        let saturated_bound = HashMap::from([
+            (10, (expected_max + 5) * ME_CLIENTS_PER_WRITER_TARGET),
+            (11, 500),
+        ]);
+        let saturated_plan = build_family_floor_plan(
+            &pool,
+            IpFamily::V4,
+            &dc_endpoints,
+            &live_addr_counts,
+            &live_writer_ids_by_addr,
+            &saturated_bound,
+        )
+        .await;
+        assert_eq!(saturated_plan.by_dc[&2].target_required, expected_max);
+
+        // Static floor mode keeps base_required regardless of bound clients.
+        pool.floor_runtime
+            .me_floor_mode
+            .store(MeFloorMode::Static.as_u8(), Ordering::Relaxed);
+        let static_plan = build_family_floor_plan(
+            &pool,
+            IpFamily::V4,
+            &dc_endpoints,
+            &live_addr_counts,
+            &live_writer_ids_by_addr,
+            &saturated_bound,
+        )
+        .await;
+        assert_eq!(static_plan.by_dc[&2].target_required, base_required);
+        assert_eq!(static_plan.by_dc[&2].max_required, base_required);
     }
 }
