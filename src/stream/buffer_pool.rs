@@ -19,6 +19,12 @@ pub const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
 /// Default maximum number of pooled buffers
 pub const DEFAULT_MAX_BUFFERS: usize = 1024;
 
+/// Maximum payload length served from unpooled compact buffers in `acquire_sized`.
+pub const SMALL_UNPOOLED_MAX_LEN: usize = 4096;
+
+/// Minimum allocation capacity for unpooled compact buffers.
+const SMALL_UNPOOLED_MIN_CAP: usize = 64;
+
 // ============= Buffer Pool =============
 
 /// Thread-safe pool of reusable buffers
@@ -69,7 +75,7 @@ impl BufferPool {
                 buffer.clear();
                 PooledBuffer {
                     buffer: Some(buffer),
-                    pool: Arc::clone(self),
+                    pool: Some(Arc::clone(self)),
                 }
             }
             None => {
@@ -77,10 +83,35 @@ impl BufferPool {
                 self.allocated.fetch_add(1, Ordering::Relaxed);
                 PooledBuffer {
                     buffer: Some(BytesMut::with_capacity(self.buffer_size)),
-                    pool: Arc::clone(self),
+                    pool: Some(Arc::clone(self)),
                 }
             }
         }
+    }
+
+    /// Acquire a buffer sized for `len` bytes.
+    ///
+    /// Small frames (`len <= SMALL_UNPOOLED_MAX_LEN`) and oversized frames
+    /// (`len > self.buffer_size`) are allocated unpooled to avoid 64 KiB
+    /// over-allocation/budget overcharge and `replaced_nonstandard` churn.
+    pub fn acquire_sized(self: &Arc<Self>, len: usize) -> PooledBuffer {
+        if len <= SMALL_UNPOOLED_MAX_LEN {
+            let cap = len
+                .checked_next_power_of_two()
+                .unwrap_or(len)
+                .max(SMALL_UNPOOLED_MIN_CAP);
+            return PooledBuffer {
+                buffer: Some(BytesMut::with_capacity(cap)),
+                pool: None,
+            };
+        }
+        if len > self.buffer_size {
+            return PooledBuffer {
+                buffer: Some(BytesMut::with_capacity(len)),
+                pool: None,
+            };
+        }
+        self.get()
     }
 
     /// Try to get a buffer, returns None if pool is empty
@@ -90,7 +121,7 @@ impl BufferPool {
             buffer.clear();
             PooledBuffer {
                 buffer: Some(buffer),
-                pool: Arc::clone(self),
+                pool: Some(Arc::clone(self)),
             }
         })
     }
@@ -242,17 +273,24 @@ impl PoolStats {
 
 // ============= Pooled Buffer =============
 
-/// A buffer that automatically returns to the pool when dropped
+/// A buffer that automatically returns to the pool when dropped (if pool-backed)
 pub struct PooledBuffer {
     buffer: Option<BytesMut>,
-    pool: Arc<BufferPool>,
+    pool: Option<Arc<BufferPool>>,
 }
 
 impl PooledBuffer {
     /// Take the inner buffer, preventing return to pool
     pub fn take(mut self) -> BytesMut {
-        self.pool.decrement_allocated();
+        if let Some(pool) = self.pool.take() {
+            pool.decrement_allocated();
+        }
         self.buffer.take().unwrap()
+    }
+
+    /// Returns whether this buffer is backed by a `BufferPool`.
+    pub fn is_pooled(&self) -> bool {
+        self.pool.is_some()
     }
 
     /// Get the capacity of the buffer
@@ -294,8 +332,8 @@ impl DerefMut for PooledBuffer {
 
 impl Drop for PooledBuffer {
     fn drop(&mut self) {
-        if let Some(buffer) = self.buffer.take() {
-            self.pool.return_buffer(buffer);
+        if let (Some(buffer), Some(pool)) = (self.buffer.take(), self.pool.take()) {
+            pool.return_buffer(buffer);
         }
     }
 }
@@ -543,5 +581,58 @@ mod tests {
         let stats = pool.stats();
         // All buffers should be returned
         assert!(stats.pooled > 0);
+    }
+
+    #[test]
+    fn test_acquire_sized_small_is_unpooled_and_compact() {
+        let pool = Arc::new(BufferPool::with_config(64 * 1024, 16));
+
+        for (len, expected_cap) in [(0, 64), (1, 64), (64, 64), (65, 128), (4096, 4096)] {
+            let mut buf = pool.acquire_sized(len);
+            assert!(!buf.is_pooled());
+            assert!(buf.is_empty());
+            assert!(buf.capacity() >= expected_cap);
+            assert!(buf.capacity() <= SMALL_UNPOOLED_MAX_LEN);
+            buf.extend_from_slice(&vec![0x55; len]);
+            let taken = buf.take();
+            assert_eq!(taken.len(), len);
+        }
+
+        let stats = pool.stats();
+        assert_eq!(stats.pooled, 0);
+        assert_eq!(stats.allocated, 0);
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 0);
+        assert_eq!(stats.replaced_nonstandard, 0);
+    }
+
+    #[test]
+    fn test_acquire_sized_medium_uses_pool_and_oversized_bypasses_pool() {
+        let pool = Arc::new(BufferPool::with_config(64 * 1024, 16));
+
+        {
+            let medium = pool.acquire_sized(SMALL_UNPOOLED_MAX_LEN + 1);
+            assert!(medium.is_pooled());
+            assert!(medium.capacity() >= 64 * 1024);
+        }
+        assert_eq!(pool.stats().pooled, 1);
+        assert_eq!(pool.stats().misses, 1);
+
+        {
+            let reused = pool.acquire_sized(64 * 1024);
+            assert!(reused.is_pooled());
+        }
+        assert_eq!(pool.stats().hits, 1);
+        assert_eq!(pool.stats().pooled, 1);
+
+        {
+            let oversized = pool.acquire_sized(64 * 1024 + 1);
+            assert!(!oversized.is_pooled());
+            assert!(oversized.capacity() >= 64 * 1024 + 1);
+        }
+        let stats = pool.stats();
+        assert_eq!(stats.pooled, 1);
+        assert_eq!(stats.allocated, 1);
+        assert_eq!(stats.replaced_nonstandard, 0);
     }
 }

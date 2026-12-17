@@ -146,7 +146,6 @@ const DESYNC_FULL_CACHE_EMIT_MIN_INTERVAL: Duration = Duration::from_millis(1000
 const DESYNC_ERROR_CLASS: &str = "frame_too_large_crypto_desync";
 #[cfg(test)]
 const C2ME_SOFT_PRESSURE_MIN_FREE_SLOTS: usize = 64;
-const RELAY_IDLE_IO_POLL_MAX: Duration = Duration::from_secs(1);
 const TINY_FRAME_DEBT_PER_TINY: u32 = 8;
 const TINY_FRAME_DEBT_LIMIT: u32 = 512;
 #[cfg(test)]

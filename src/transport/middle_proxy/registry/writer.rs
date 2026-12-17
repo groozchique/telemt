@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{TryAcquireError, mpsc};
 
 use super::super::codec::WriterCommand;
 use super::super::{MeResponse, RouteBytePermit};
@@ -118,23 +118,26 @@ impl ConnRegistry {
         }
 
         let permits = Self::route_data_permits(data.len());
-        let permit = match timeout_ms {
-            Some(0) => Arc::clone(semaphore)
-                .try_acquire_many_owned(permits)
-                .map_err(|_| RouteResult::QueueFullHigh)?,
-            Some(timeout_ms) => {
-                let acquire = Arc::clone(semaphore).acquire_many_owned(permits);
-                match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), acquire).await
-                {
-                    Ok(Ok(permit)) => permit,
-                    Ok(Err(_)) => return Err(RouteResult::ChannelClosed),
-                    Err(_) => return Err(RouteResult::QueueFullHigh),
+        let permit = match Arc::clone(semaphore).try_acquire_many_owned(permits) {
+            Ok(permit) => permit,
+            Err(TryAcquireError::Closed) => return Err(RouteResult::ChannelClosed),
+            Err(TryAcquireError::NoPermits) => match timeout_ms {
+                Some(0) => return Err(RouteResult::QueueFullHigh),
+                Some(timeout_ms) => {
+                    let acquire = Arc::clone(semaphore).acquire_many_owned(permits);
+                    match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), acquire)
+                        .await
+                    {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) => return Err(RouteResult::ChannelClosed),
+                        Err(_) => return Err(RouteResult::QueueFullHigh),
+                    }
                 }
-            }
-            None => Arc::clone(semaphore)
-                .acquire_many_owned(permits)
-                .await
-                .map_err(|_| RouteResult::ChannelClosed)?,
+                None => Arc::clone(semaphore)
+                    .acquire_many_owned(permits)
+                    .await
+                    .map_err(|_| RouteResult::ChannelClosed)?,
+            },
         };
 
         Ok(MeResponse::Data {
@@ -571,5 +574,87 @@ impl ConnRegistry {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use tokio::sync::Semaphore;
+
+    use super::{ConnRegistry, MeResponse, RouteResult};
+
+    fn sample_data(len: usize) -> MeResponse {
+        MeResponse::Data {
+            flags: 0,
+            data: Bytes::from(vec![0xAB; len]),
+            route_permit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_route_byte_permit_fast_path_acquires_without_waiting() {
+        let sem = Arc::new(Semaphore::new(4));
+        let resp = ConnRegistry::attach_route_byte_permit(&sem, sample_data(64), Some(50))
+            .await
+            .expect("fast path must acquire immediately");
+        assert!(matches!(
+            resp,
+            MeResponse::Data {
+                route_permit: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(sem.available_permits(), 3);
+        drop(resp);
+        assert_eq!(sem.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn attach_route_byte_permit_closed_semaphore_returns_channel_closed() {
+        let sem = Arc::new(Semaphore::new(4));
+        sem.close();
+        for timeout_ms in [Some(0), Some(20), None] {
+            let err = ConnRegistry::attach_route_byte_permit(&sem, sample_data(64), timeout_ms)
+                .await
+                .expect_err("closed semaphore must fail closed");
+            assert!(matches!(err, RouteResult::ChannelClosed));
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_route_byte_permit_no_permits_falls_through_to_timeout_or_wait() {
+        let sem = Arc::new(Semaphore::new(1));
+        let held = Arc::clone(&sem).try_acquire_owned().unwrap();
+
+        let err_nowait = ConnRegistry::attach_route_byte_permit(&sem, sample_data(64), Some(0))
+            .await
+            .expect_err("zero timeout must return QueueFullHigh");
+        assert!(matches!(err_nowait, RouteResult::QueueFullHigh));
+
+        let err_timeout = ConnRegistry::attach_route_byte_permit(&sem, sample_data(64), Some(5))
+            .await
+            .expect_err("elapsed timeout must return QueueFullHigh");
+        assert!(matches!(err_timeout, RouteResult::QueueFullHigh));
+
+        let sem_for_wait = Arc::clone(&sem);
+        let waiter = tokio::spawn(async move {
+            ConnRegistry::attach_route_byte_permit(&sem_for_wait, sample_data(64), None).await
+        });
+        tokio::task::yield_now().await;
+        drop(held);
+        let resp = waiter
+            .await
+            .unwrap()
+            .expect("unbounded wait must succeed once permit is released");
+        assert!(matches!(
+            resp,
+            MeResponse::Data {
+                route_permit: Some(_),
+                ..
+            }
+        ));
     }
 }

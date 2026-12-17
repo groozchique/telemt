@@ -7,6 +7,46 @@ use crate::proxy::shared_state::ProxySharedState;
 use crate::stats::Stats;
 use crate::stream::BufferPool;
 
+const IDLE_POOL_TRIM_INTERVAL_TICKS: u8 = 10;
+const IDLE_POOL_TRIM_STEP_DIVISOR: usize = 4;
+const IDLE_POOL_TRIM_MIN_STEP: usize = 16;
+
+fn maybe_trim_buffer_pool(
+    buffer_pool: &BufferPool,
+    pressure: bool,
+    pool_trim_armed: &mut bool,
+    idle_trim_ticks: &mut u8,
+    pool_trim_low: usize,
+    pool_trim_high: usize,
+) {
+    if pressure {
+        *idle_trim_ticks = 0;
+        if *pool_trim_armed && buffer_pool.pooled() > pool_trim_high {
+            buffer_pool.trim_to(pool_trim_low);
+            *pool_trim_armed = false;
+        }
+        return;
+    }
+
+    *pool_trim_armed = true;
+    let pooled = buffer_pool.pooled();
+    if pooled <= pool_trim_low {
+        *idle_trim_ticks = 0;
+        return;
+    }
+
+    *idle_trim_ticks = idle_trim_ticks.saturating_add(1);
+    if *idle_trim_ticks < IDLE_POOL_TRIM_INTERVAL_TICKS {
+        return;
+    }
+    *idle_trim_ticks = 0;
+
+    let excess = pooled.saturating_sub(pool_trim_low);
+    let step = (excess / IDLE_POOL_TRIM_STEP_DIVISOR).max(IDLE_POOL_TRIM_MIN_STEP);
+    let target = pooled.saturating_sub(step).max(pool_trim_low);
+    buffer_pool.trim_to(target);
+}
+
 /// Resolves the startup hard ceiling from config, cgroup, and host memory.
 pub(crate) async fn resolve_direct_buffer_hard_limit(configured: usize) -> usize {
     if configured != 0 {
@@ -45,6 +85,7 @@ pub(crate) async fn run_direct_buffer_budget_controller(
         .max_buffers()
         .min(BUFFER_POOL_TRIM_HIGH_WATERMARK);
     let mut pool_trim_armed = true;
+    let mut idle_trim_ticks = 0u8;
 
     loop {
         interval.tick().await;
@@ -82,12 +123,14 @@ pub(crate) async fn run_direct_buffer_budget_controller(
             || fallback_delta > 0
             || rejected_delta > 0;
 
-        if !pressure {
-            pool_trim_armed = true;
-        } else if pool_trim_armed && buffer_pool.pooled() > pool_trim_high {
-            buffer_pool.trim_to(pool_trim_low);
-            pool_trim_armed = false;
-        }
+        maybe_trim_buffer_pool(
+            buffer_pool.as_ref(),
+            pressure,
+            &mut pool_trim_armed,
+            &mut idle_trim_ticks,
+            pool_trim_low,
+            pool_trim_high,
+        );
 
         let pool_snapshot = buffer_pool.stats();
         stats.set_buffer_pool_gauges(
@@ -232,4 +275,60 @@ fn parse_kib_field(raw: &str, key: &str) -> u64 {
         })
         .unwrap_or(0)
         .saturating_mul(1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_trim_gently_drains_excess_to_warm_floor_without_pressure() {
+        let pool = BufferPool::with_config(1024, 512);
+        pool.preallocate(200);
+        let low = BUFFER_POOL_TRIM_LOW_WATERMARK;
+        let high = BUFFER_POOL_TRIM_HIGH_WATERMARK;
+        let mut armed = true;
+        let mut idle_ticks = 0u8;
+
+        for _ in 0..(IDLE_POOL_TRIM_INTERVAL_TICKS - 1) {
+            maybe_trim_buffer_pool(&pool, false, &mut armed, &mut idle_ticks, low, high);
+        }
+        assert_eq!(pool.pooled(), 200);
+
+        // First periodic idle trim step reduces excess gradually rather than snapping to floor.
+        maybe_trim_buffer_pool(&pool, false, &mut armed, &mut idle_ticks, low, high);
+        assert!(pool.pooled() < 200);
+        assert!(pool.pooled() > low);
+
+        // Subsequent periodic ticks converge to warm floor and never drop below it.
+        for _ in 0..200 {
+            maybe_trim_buffer_pool(&pool, false, &mut armed, &mut idle_ticks, low, high);
+        }
+        assert_eq!(pool.pooled(), low);
+    }
+
+    #[test]
+    fn pressure_trim_still_snaps_to_low_watermark_and_rearms_on_recovery() {
+        let pool = BufferPool::with_config(1024, 512);
+        pool.preallocate(200);
+        let low = BUFFER_POOL_TRIM_LOW_WATERMARK;
+        let high = BUFFER_POOL_TRIM_HIGH_WATERMARK;
+        let mut armed = true;
+        let mut idle_ticks = 5u8;
+
+        maybe_trim_buffer_pool(&pool, true, &mut armed, &mut idle_ticks, low, high);
+        assert_eq!(pool.pooled(), low);
+        assert!(!armed);
+        assert_eq!(idle_ticks, 0);
+
+        // Additional buffers while still under pressure wait for recovery before re-arming.
+        pool.preallocate(100);
+        assert_eq!(pool.pooled(), low + 100);
+        maybe_trim_buffer_pool(&pool, true, &mut armed, &mut idle_ticks, low, high);
+        assert_eq!(pool.pooled(), low + 100);
+
+        // Non-pressure tick re-arms pressure trimming.
+        maybe_trim_buffer_pool(&pool, false, &mut armed, &mut idle_ticks, low, high);
+        assert!(armed);
+    }
 }

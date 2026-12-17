@@ -76,17 +76,30 @@ async fn route_data_with_retry(
     data: Bytes,
     timeout_ms: u64,
 ) -> RouteResult {
+    if timeout_ms > 0 {
+        return reg
+            .route_with_timeout(
+                conn_id,
+                MeResponse::Data {
+                    flags,
+                    data,
+                    route_permit: None,
+                },
+                timeout_ms,
+            )
+            .await;
+    }
+
     let mut attempt = 0usize;
     loop {
         let routed = reg
-            .route_with_timeout(
+            .route_nowait(
                 conn_id,
                 MeResponse::Data {
                     flags,
                     data: data.clone(),
                     route_permit: None,
                 },
-                timeout_ms,
             )
             .await;
         match routed {
@@ -759,6 +772,29 @@ mod tests {
             routed,
             RouteResult::QueueFullBase | RouteResult::QueueFullHigh
         ));
+    }
+
+    #[tokio::test]
+    async fn route_data_with_retry_with_timeout_waits_at_most_once() {
+        let reg = ConnRegistry::with_route_channel_capacity(1);
+        let (conn_id, _rx) = reg.register().await;
+
+        assert!(matches!(
+            reg.route_nowait(conn_id, MeResponse::Ack(1)).await,
+            RouteResult::Routed
+        ));
+
+        let start = Instant::now();
+        let routed = route_data_with_retry(&reg, conn_id, 0, Bytes::from_static(b"a"), 40).await;
+        let elapsed = start.elapsed();
+        assert!(matches!(
+            routed,
+            RouteResult::QueueFullBase | RouteResult::QueueFullHigh
+        ));
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "single timed attempt must not multiply wait by DATA_ROUTE_MAX_ATTEMPTS (elapsed={elapsed:?})"
+        );
     }
 
     #[test]
