@@ -300,9 +300,6 @@ where
                 ));
             }
 
-            let tls_fingerprint =
-                observe_tls_client_fingerprint(stats.as_ref(), &config, real_peer.ip(), &handshake);
-
             let (read_half, write_half) = tokio::io::split(stream);
 
             let (mut tls_reader, tls_writer, tls_user) = match handle_tls_handshake_with_shared(
@@ -313,16 +310,16 @@ where
                 HandshakeResult::Success(result) => result,
                 HandshakeResult::BadClient { reader, writer } => {
                     stats.increment_connects_bad_with_class("tls_handshake_bad_client");
-                    record_tls_fingerprint_bad_or_probe(
+                    observe_and_record_tls_fingerprint_bad_or_probe(
                         stats.as_ref(),
                         &config,
                         real_peer.ip(),
-                        tls_fingerprint.as_ref(),
+                        &handshake,
                     );
                     return Ok(masking_outcome(
                         reader,
                         writer,
-                        handshake.clone(),
+                        handshake,
                         real_peer,
                         local_addr,
                         config.clone(),
@@ -332,21 +329,21 @@ where
                     ));
                 }
                 HandshakeResult::Error(e) => {
-                    record_tls_fingerprint_bad_or_probe(
+                    observe_and_record_tls_fingerprint_bad_or_probe(
                         stats.as_ref(),
                         &config,
                         real_peer.ip(),
-                        tls_fingerprint.as_ref(),
+                        &handshake,
                     );
                     increment_bad_on_unknown_tls_sni(stats.as_ref(), &e);
                     return Err(e);
                 }
             };
-            record_tls_fingerprint_auth_success(
+            observe_and_record_tls_fingerprint_auth_success(
                 stats.as_ref(),
                 &config,
                 real_peer.ip(),
-                tls_fingerprint.as_ref(),
+                &handshake,
                 tls_user.as_str(),
             );
 

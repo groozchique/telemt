@@ -240,8 +240,9 @@ pub(super) fn record_beobachten_class(
     beobachten.record(class, peer_ip, beobachten_ttl(config));
 }
 
-pub(super) fn tls_fingerprint_collection_enabled(config: &ProxyConfig) -> bool {
-    config.general.beobachten || config.server.api.runtime_edge_enabled
+pub(super) fn tls_fingerprint_collection_enabled(stats: &Stats, config: &ProxyConfig) -> bool {
+    (config.general.beobachten || config.server.api.runtime_edge_enabled)
+        && stats.telemetry_policy().core_enabled
 }
 
 pub(super) fn observe_tls_client_fingerprint(
@@ -250,7 +251,7 @@ pub(super) fn observe_tls_client_fingerprint(
     peer_ip: IpAddr,
     handshake: &[u8],
 ) -> Option<TlsClientFingerprint> {
-    if !tls_fingerprint_collection_enabled(config) {
+    if !tls_fingerprint_collection_enabled(stats, config) {
         return None;
     }
 
@@ -266,32 +267,31 @@ pub(super) fn observe_tls_client_fingerprint(
     }
 }
 
-pub(super) fn record_tls_fingerprint_auth_success(
+pub(super) fn observe_and_record_tls_fingerprint_auth_success(
     stats: &Stats,
     config: &ProxyConfig,
     peer_ip: IpAddr,
-    fingerprint: Option<&TlsClientFingerprint>,
+    handshake: &[u8],
     user: &str,
 ) {
-    if let Some(fingerprint) = fingerprint {
-        stats.record_tls_fingerprint_auth_success(
-            fingerprint,
-            peer_ip,
-            user,
-            beobachten_ttl(config),
-        );
-    }
+    let Some(fingerprint) = observe_tls_client_fingerprint(stats, config, peer_ip, handshake)
+    else {
+        return;
+    };
+    stats.record_tls_fingerprint_auth_success(&fingerprint, peer_ip, user, beobachten_ttl(config));
 }
 
-pub(super) fn record_tls_fingerprint_bad_or_probe(
+pub(super) fn observe_and_record_tls_fingerprint_bad_or_probe(
     stats: &Stats,
     config: &ProxyConfig,
     peer_ip: IpAddr,
-    fingerprint: Option<&TlsClientFingerprint>,
+    handshake: &[u8],
 ) {
-    if let Some(fingerprint) = fingerprint {
-        stats.record_tls_fingerprint_bad_or_probe(fingerprint, peer_ip, beobachten_ttl(config));
-    }
+    let Some(fingerprint) = observe_tls_client_fingerprint(stats, config, peer_ip, handshake)
+    else {
+        return;
+    };
+    stats.record_tls_fingerprint_bad_or_probe(&fingerprint, peer_ip, beobachten_ttl(config));
 }
 
 pub(super) fn classify_expected_64_got_0(kind: std::io::ErrorKind) -> Option<&'static str> {
@@ -354,4 +354,98 @@ pub(super) fn is_trusted_proxy_source(peer_ip: IpAddr, trusted: &[IpNetwork]) ->
 
 pub(super) fn synthetic_local_addr(port: u16) -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_tls_client_hello() -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x11; 32]);
+        body.push(0);
+        body.extend_from_slice(&4u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01, 0x13, 0x02]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut record = Vec::new();
+        record.push(0x16);
+        record.extend_from_slice(&[0x03, 0x01]);
+        record.extend_from_slice(&((body.len() + 4) as u16).to_be_bytes());
+        record.push(0x01);
+        record.extend_from_slice(&[
+            ((body.len() >> 16) & 0xff) as u8,
+            ((body.len() >> 8) & 0xff) as u8,
+            (body.len() & 0xff) as u8,
+        ]);
+        record.extend_from_slice(&body);
+        record
+    }
+
+    #[test]
+    fn tls_fingerprint_skipped_when_disabled_or_telemetry_core_off() {
+        let stats = Stats::new();
+        let peer_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let malformed = [0x16u8, 0x03, 0x01, 0x00, 0x02, 0x01, 0x00];
+
+        let mut disabled_cfg = ProxyConfig::default();
+        disabled_cfg.general.beobachten = false;
+        disabled_cfg.server.api.runtime_edge_enabled = false;
+        observe_and_record_tls_fingerprint_bad_or_probe(&stats, &disabled_cfg, peer_ip, &malformed);
+        observe_and_record_tls_fingerprint_auth_success(
+            &stats,
+            &disabled_cfg,
+            peer_ip,
+            &sample_tls_client_hello(),
+            "alice",
+        );
+
+        let snap = stats.tls_fingerprint_snapshot(Duration::from_secs(60), 10);
+        assert_eq!(snap.parse_error_total, 0);
+        assert!(snap.by_fingerprint.is_empty());
+
+        let mut enabled_cfg = ProxyConfig::default();
+        enabled_cfg.general.beobachten = true;
+        let mut policy = stats.telemetry_policy();
+        policy.core_enabled = false;
+        stats.apply_telemetry_policy(policy);
+        observe_and_record_tls_fingerprint_bad_or_probe(&stats, &enabled_cfg, peer_ip, &malformed);
+        observe_and_record_tls_fingerprint_auth_success(
+            &stats,
+            &enabled_cfg,
+            peer_ip,
+            &sample_tls_client_hello(),
+            "alice",
+        );
+
+        let snap = stats.tls_fingerprint_snapshot(Duration::from_secs(60), 10);
+        assert_eq!(snap.parse_error_total, 0);
+        assert!(snap.by_fingerprint.is_empty());
+    }
+
+    #[test]
+    fn tls_fingerprint_records_auth_success_and_bad_or_probe_when_enabled() {
+        let stats = Stats::new();
+        let peer_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let hello = sample_tls_client_hello();
+
+        let mut cfg = ProxyConfig::default();
+        cfg.general.beobachten = true;
+
+        observe_and_record_tls_fingerprint_auth_success(&stats, &cfg, peer_ip, &hello, "alice");
+        observe_and_record_tls_fingerprint_bad_or_probe(&stats, &cfg, peer_ip, &hello);
+
+        let snap = stats.tls_fingerprint_snapshot(Duration::from_secs(60), 10);
+        assert_eq!(snap.parse_error_total, 0);
+        assert_eq!(snap.by_fingerprint.len(), 1);
+        assert_eq!(snap.by_fingerprint[0].total, 2);
+        assert_eq!(snap.by_fingerprint[0].auth_success, 1);
+        assert_eq!(snap.by_fingerprint[0].bad_or_probe, 1);
+        assert_eq!(snap.by_user.len(), 1);
+        assert_eq!(snap.by_user[0].scope_key, "alice");
+        assert_eq!(snap.by_user[0].auth_success, 1);
+    }
 }

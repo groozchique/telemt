@@ -10,7 +10,10 @@ use crate::config::ProxyConfig;
 use crate::maestro::generation::RuntimeGeneration;
 
 use super::accept::ListenerSlot;
-use super::bind::{BoundListeners, BoundTcpListener, PreparedTcpListener, prepare_listener};
+use super::bind::{
+    BoundListeners, BoundTcpListener, PreparedTcpListener, listener_client_socket_defaults,
+    prepare_listener,
+};
 use super::plan::{ListenerBindSpec, listener_bind_plan};
 #[cfg(unix)]
 use super::unix::UnixAcceptHandle;
@@ -166,9 +169,10 @@ impl ListenerManager {
                 .get(addr)
                 .expect("address originated from target listener plan")
                 .clone();
-            additions.push(prepare_listener(spec).map_err(|error_value| {
-                format!("failed to prepare listener {addr}: {error_value}")
-            })?);
+            let client_socket_defaults = listener_client_socket_defaults(&spec, desired);
+            additions.push(prepare_listener(spec, client_socket_defaults).map_err(
+                |error_value| format!("failed to prepare listener {addr}: {error_value}"),
+            )?);
         }
         let removals = current_addresses
             .difference(&target_addresses)
@@ -414,6 +418,7 @@ mod tests {
             BoundTcpListener {
                 listener: Arc::new(listener),
                 spec,
+                inherited_client_socket_options: None,
             },
             addr,
         )
@@ -500,6 +505,34 @@ mod tests {
         let mut manager = ListenerManager::start(bound, active_runtime, trace, control);
 
         assert_eq!(receiver.borrow().telemetry.live_acceptors(), 1);
+
+        manager.shutdown().await.unwrap();
+        runtime.stop_sessions().await;
+    }
+
+    #[tokio::test]
+    async fn timeout_hot_reload_keeps_existing_listener_without_rebind() {
+        let mut initial = ProxyConfig::default();
+        let (listener, addr) = bound_listener().await;
+        initial.server.listeners = vec![listener_config(addr)];
+        let runtime = test_runtime_generation(1, initial.clone());
+        let active_runtime = Arc::new(ArcSwap::from(runtime.clone()));
+        let bound = BoundListeners {
+            listeners: vec![listener],
+            #[cfg(unix)]
+            unix_listener: None,
+        };
+        let trace = WebTraceStore::new(
+            runtime.config().web.debug.clone(),
+            &runtime.config().web.limits,
+        );
+        let mut manager =
+            ListenerManager::start(bound, active_runtime, trace, WebRuntimeControl::new());
+
+        let mut desired = initial;
+        desired.timeouts.client_keepalive = 90;
+        desired.timeouts.client_ack = 120;
+        assert!(manager.prepare_transition(&desired).unwrap().is_none());
 
         manager.shutdown().await.unwrap();
         runtime.stop_sessions().await;

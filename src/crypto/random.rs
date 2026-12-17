@@ -4,36 +4,29 @@
 #![allow(dead_code)]
 
 use crate::crypto::AesCtr;
-use parking_lot::Mutex;
-use rand::rngs::StdRng;
+use rand::rngs::{StdRng, SysRng};
 use rand::{Rng, RngExt, SeedableRng};
+use std::cell::RefCell;
 use zeroize::Zeroize;
 
-/// Cryptographically secure PRNG with AES-CTR
-pub struct SecureRandom {
-    inner: Mutex<SecureRandomInner>,
-}
+const BUFFER_SIZE: usize = 512;
 
-unsafe impl Send for SecureRandom {}
-unsafe impl Sync for SecureRandom {}
+/// Cryptographically secure PRNG with per-thread AES-CTR buffering.
+pub struct SecureRandom {
+    _private: (),
+}
 
 struct SecureRandomInner {
     rng: StdRng,
     cipher: AesCtr,
-    buffer: Vec<u8>,
-    buffer_start: usize,
+    buffer: [u8; BUFFER_SIZE],
+    pos: usize,
 }
 
-impl Drop for SecureRandomInner {
-    fn drop(&mut self) {
-        self.buffer.zeroize();
-    }
-}
-
-impl SecureRandom {
-    pub fn new() -> Self {
-        let mut seed_source = rand::rng();
-        let mut rng = StdRng::from_rng(&mut seed_source);
+impl SecureRandomInner {
+    fn new() -> Self {
+        let mut rng =
+            StdRng::try_from_rng(&mut SysRng).expect("OS CSPRNG unavailable for SecureRandom");
 
         let mut key = [0u8; 32];
         rng.fill_bytes(&mut key);
@@ -45,47 +38,66 @@ impl SecureRandom {
         key.zeroize();
 
         Self {
-            inner: Mutex::new(SecureRandomInner {
-                rng,
-                cipher,
-                buffer: Vec::with_capacity(1024),
-                buffer_start: 0,
-            }),
+            rng,
+            cipher,
+            buffer: [0u8; BUFFER_SIZE],
+            pos: BUFFER_SIZE,
         }
+    }
+
+    fn fill(&mut self, out: &mut [u8]) {
+        let mut written = 0usize;
+        while written < out.len() {
+            if self.pos >= BUFFER_SIZE {
+                self.rng.fill_bytes(&mut self.buffer);
+                self.cipher.apply(&mut self.buffer);
+                self.pos = 0;
+            }
+
+            let available = BUFFER_SIZE - self.pos;
+            let take = (out.len() - written).min(available);
+            let start = self.pos;
+            let end = start + take;
+            out[written..written + take].copy_from_slice(&self.buffer[start..end]);
+            self.pos = end;
+            written += take;
+        }
+    }
+}
+
+impl Drop for SecureRandomInner {
+    fn drop(&mut self) {
+        self.buffer.zeroize();
+    }
+}
+
+thread_local! {
+    static LOCAL_RNG: RefCell<SecureRandomInner> = RefCell::new(SecureRandomInner::new());
+}
+
+#[inline]
+fn with_local_rng<R>(mut f: impl FnMut(&mut SecureRandomInner) -> R) -> R {
+    match LOCAL_RNG.try_with(|cell| f(&mut cell.borrow_mut())) {
+        Ok(value) => value,
+        Err(_) => {
+            // Fallback during thread-local destruction avoids panics on teardown.
+            let mut fallback = SecureRandomInner::new();
+            f(&mut fallback)
+        }
+    }
+}
+
+impl SecureRandom {
+    pub fn new() -> Self {
+        Self { _private: () }
     }
 
     /// Fill a caller-provided buffer with random bytes.
     pub fn fill(&self, out: &mut [u8]) {
-        let mut inner = self.inner.lock();
-        const CHUNK_SIZE: usize = 512;
-
-        let mut written = 0usize;
-        while written < out.len() {
-            if inner.buffer_start >= inner.buffer.len() {
-                inner.buffer.clear();
-                inner.buffer_start = 0;
-            }
-
-            if inner.buffer.is_empty() {
-                let mut chunk = vec![0u8; CHUNK_SIZE];
-                inner.rng.fill_bytes(&mut chunk);
-                inner.cipher.apply(&mut chunk);
-                inner.buffer.extend_from_slice(&chunk);
-                inner.buffer_start = 0;
-            }
-
-            let available = inner.buffer.len().saturating_sub(inner.buffer_start);
-            let take = (out.len() - written).min(available);
-            let start = inner.buffer_start;
-            let end = start + take;
-            out[written..written + take].copy_from_slice(&inner.buffer[start..end]);
-            inner.buffer_start = end;
-            if inner.buffer_start >= inner.buffer.len() {
-                inner.buffer.clear();
-                inner.buffer_start = 0;
-            }
-            written += take;
+        if out.is_empty() {
+            return;
         }
+        with_local_rng(|inner| inner.fill(out));
     }
 
     /// Generate random bytes
@@ -100,8 +112,7 @@ impl SecureRandom {
         if max == 0 {
             return 0;
         }
-        let mut inner = self.inner.lock();
-        inner.rng.random_range(0..max)
+        with_local_rng(|inner| inner.rng.random_range(0..max))
     }
 
     /// Generate random bits
@@ -110,17 +121,11 @@ impl SecureRandom {
             return 0;
         }
 
-        let bytes_needed = k.div_ceil(8);
-        let bytes = self.bytes(bytes_needed.min(8));
+        let bytes_needed = k.div_ceil(8).min(8);
+        let mut bytes = [0u8; 8];
+        self.fill(&mut bytes[..bytes_needed]);
 
-        let mut result = 0u64;
-        for (i, &b) in bytes.iter().enumerate() {
-            if i >= 8 {
-                break;
-            }
-            result |= (b as u64) << (i * 8);
-        }
-
+        let mut result = u64::from_le_bytes(bytes);
         if k < 64 {
             result &= (1u64 << k) - 1;
         }
@@ -139,23 +144,25 @@ impl SecureRandom {
 
     /// Shuffle slice in place
     pub fn shuffle<T>(&self, slice: &mut [T]) {
-        let mut inner = self.inner.lock();
-        for i in (1..slice.len()).rev() {
-            let j = inner.rng.random_range(0..=i);
-            slice.swap(i, j);
+        if slice.len() <= 1 {
+            return;
         }
+        with_local_rng(|inner| {
+            for i in (1..slice.len()).rev() {
+                let j = inner.rng.random_range(0..=i);
+                slice.swap(i, j);
+            }
+        });
     }
 
     /// Generate random u32
     pub fn u32(&self) -> u32 {
-        let mut inner = self.inner.lock();
-        inner.rng.random()
+        with_local_rng(|inner| inner.rng.random())
     }
 
     /// Generate random u64
     pub fn u64(&self) -> u64 {
-        let mut inner = self.inner.lock();
-        inner.rng.random()
+        with_local_rng(|inner| inner.rng.random())
     }
 }
 
@@ -244,5 +251,41 @@ mod tests {
         assert_eq!(sorted, original);
 
         assert_ne!(shuffled, original);
+    }
+
+    #[test]
+    fn test_multithreaded_distinct_non_zero_output() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SecureRandom>();
+
+        let rng = std::sync::Arc::new(SecureRandom::new());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let rng = std::sync::Arc::clone(&rng);
+            handles.push(std::thread::spawn(move || {
+                let mut samples = Vec::with_capacity(16);
+                for _ in 0..16 {
+                    let mut buf = [0u8; 32];
+                    rng.fill(&mut buf);
+                    assert!(buf.iter().any(|&b| b != 0));
+                    let _ = rng.u64();
+                    assert!(rng.range(17) < 17);
+                    samples.push(buf);
+                }
+                // Cross buffer refill boundary (512B).
+                let mut big = [0u8; 1088];
+                rng.fill(&mut big);
+                assert!(big.iter().any(|&b| b != 0));
+                samples
+            }));
+        }
+
+        let mut all_samples = HashSet::new();
+        for handle in handles {
+            for sample in handle.join().unwrap() {
+                assert!(all_samples.insert(sample), "duplicate 32-byte RNG sample");
+            }
+        }
+        assert_eq!(all_samples.len(), 8 * 16);
     }
 }

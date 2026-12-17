@@ -6,11 +6,13 @@ impl RunningClientHandler {
         let peer = self.peer;
         debug!(peer = %peer, "New connection");
 
-        if let Err(e) = configure_client_socket(
-            &self.stream,
-            self.config.timeouts.client_keepalive,
-            self.config.timeouts.client_ack,
-        ) {
+        if !self.client_socket_options_inherited
+            && let Err(e) = configure_client_socket(
+                &self.stream,
+                self.config.timeouts.client_keepalive,
+                self.config.timeouts.client_ack,
+            )
+        {
             debug!(peer = %peer, error = %e, "Failed to configure client socket");
         }
 

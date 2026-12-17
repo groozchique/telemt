@@ -100,6 +100,7 @@ pub struct RunningClientHandler {
     raw_fd: std::os::unix::io::RawFd,
     rst_on_close: crate::config::RstOnCloseMode,
     tls_response_fragmentation: Option<crate::proxy::handshake::TlsResponseFragmentation>,
+    client_socket_options_inherited: bool,
 }
 
 impl ClientHandler {
@@ -198,7 +199,17 @@ impl ClientHandler {
             raw_fd,
             rst_on_close,
             tls_response_fragmentation,
+            client_socket_options_inherited: false,
         }
+    }
+}
+
+impl RunningClientHandler {
+    /// Mark whether `TCP_NODELAY`, keepalive, and `TCP_USER_TIMEOUT` were already
+    /// inherited from the listening socket with values matching `self.config.timeouts`.
+    pub(crate) fn with_client_socket_options_inherited(mut self, inherited: bool) -> Self {
+        self.client_socket_options_inherited = inherited;
+        self
     }
 }
 

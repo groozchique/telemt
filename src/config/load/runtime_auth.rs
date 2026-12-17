@@ -1,6 +1,10 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::fmt;
 use std::hash::Hasher;
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 
 use crate::crypto::sha256;
 use crate::error::{ProxyError, Result};
@@ -17,14 +21,28 @@ pub(crate) struct UserAuthSnapshot {
     sni_initial_index: HashMap<u8, Vec<u32>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct UserAuthEntry {
     pub(crate) user: String,
     pub(crate) secret: [u8; ACCESS_SECRET_BYTES],
+    /// Pre-keyed HMAC-SHA256 state for FakeTLS ClientHello validation.
+    pub(crate) tls_hmac: Hmac<Sha256>,
     /// Stable secret identity used by process-wide admission fencing.
     pub(crate) credential_id: [u8; 16],
     /// Stable compact key used only to resolve bounded authentication hints.
     pub(crate) hint_key: u64,
+}
+
+impl fmt::Debug for UserAuthEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UserAuthEntry")
+            .field("user", &self.user)
+            .field("secret", &"<redacted>")
+            .field("tls_hmac", &"<redacted>")
+            .field("credential_id", &self.credential_id)
+            .field("hint_key", &self.hint_key)
+            .finish()
+    }
 }
 
 impl UserAuthSnapshot {
@@ -55,6 +73,11 @@ impl UserAuthSnapshot {
 
             let mut secret = [0u8; ACCESS_SECRET_BYTES];
             secret.copy_from_slice(&decoded);
+            let tls_hmac =
+                Hmac::<Sha256>::new_from_slice(&secret).map_err(|_| ProxyError::InvalidSecret {
+                    user: user.clone(),
+                    reason: "Failed to initialize TLS HMAC state".to_string(),
+                })?;
             let digest = sha256(&secret);
             let mut credential_id = [0; 16];
             credential_id.copy_from_slice(&digest[..16]);
@@ -71,6 +94,7 @@ impl UserAuthSnapshot {
             entries.push(UserAuthEntry {
                 user: user.clone(),
                 secret,
+                tls_hmac,
                 credential_id,
                 hint_key,
             });
@@ -194,5 +218,22 @@ mod tests {
                 .unwrap()
                 .contains(&reloaded_id)
         );
+    }
+
+    #[test]
+    fn debug_redacts_secret_and_tls_hmac() {
+        let mut users = HashMap::new();
+        users.insert(
+            "alice".to_string(),
+            "deadbeefcafebabe0123456789abcdef".to_string(),
+        );
+        let snapshot = UserAuthSnapshot::from_users(&users).unwrap();
+        let entry = snapshot.entry_by_id(0).unwrap();
+        let rendered = format!("{entry:?}");
+
+        assert!(rendered.contains("alice"));
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("222, 173, 190, 239"));
+        assert!(!rendered.contains("deadbeef"));
     }
 }

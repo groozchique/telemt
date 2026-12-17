@@ -83,13 +83,6 @@ impl RunningClientHandler {
             ));
         }
 
-        let tls_fingerprint = observe_tls_client_fingerprint(
-            self.stats.as_ref(),
-            &self.config,
-            peer.ip(),
-            &handshake,
-        );
-
         let config = self.config.clone();
         let replay_checker = self.replay_checker.clone();
         let stats = self.stats.clone();
@@ -121,16 +114,16 @@ impl RunningClientHandler {
                 HandshakeResult::Success(result) => result,
                 HandshakeResult::BadClient { reader, writer } => {
                     stats.increment_connects_bad_with_class("tls_handshake_bad_client");
-                    record_tls_fingerprint_bad_or_probe(
+                    observe_and_record_tls_fingerprint_bad_or_probe(
                         stats.as_ref(),
                         &config,
                         peer.ip(),
-                        tls_fingerprint.as_ref(),
+                        &handshake,
                     );
                     return Ok(masking_outcome(
                         reader,
                         writer,
-                        handshake.clone(),
+                        handshake,
                         peer,
                         local_addr,
                         config.clone(),
@@ -140,21 +133,21 @@ impl RunningClientHandler {
                     ));
                 }
                 HandshakeResult::Error(e) => {
-                    record_tls_fingerprint_bad_or_probe(
+                    observe_and_record_tls_fingerprint_bad_or_probe(
                         stats.as_ref(),
                         &config,
                         peer.ip(),
-                        tls_fingerprint.as_ref(),
+                        &handshake,
                     );
                     increment_bad_on_unknown_tls_sni(stats.as_ref(), &e);
                     return Err(e);
                 }
             };
-        record_tls_fingerprint_auth_success(
+        observe_and_record_tls_fingerprint_auth_success(
             stats.as_ref(),
             &config,
             peer.ip(),
-            tls_fingerprint.as_ref(),
+            &handshake,
             tls_user.as_str(),
         );
 

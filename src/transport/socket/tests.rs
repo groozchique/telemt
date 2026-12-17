@@ -206,6 +206,116 @@ fn test_create_listener_applies_client_mss() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn test_listener_client_socket_defaults_inherited_by_accepted_stream() {
+    use std::os::fd::AsRawFd;
+
+    let options = ListenOptions {
+        reuse_port: false,
+        ..Default::default()
+    };
+    let socket = match bind_listener_socket("127.0.0.1:0".parse().unwrap(), &options) {
+        Ok(socket) => socket,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return,
+        Err(e) => panic!("bind_listener_socket failed: {e}"),
+    };
+    let defaults = InheritedClientSocketOptions {
+        keepalive_secs: 45,
+        ack_timeout_secs: 25,
+    };
+    if let Err(e) = configure_listener_client_socket_defaults(&socket, defaults) {
+        if e.kind() == ErrorKind::PermissionDenied {
+            return;
+        }
+        panic!("configure_listener_client_socket_defaults failed: {e}");
+    }
+    activate_listener_socket(&socket, options.backlog).unwrap();
+
+    let listener = TcpListener::from_std(socket.into()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _client = TcpStream::connect(addr).await.unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+
+    let sock_ref = socket2::SockRef::from(&accepted);
+    assert!(
+        sock_ref.tcp_nodelay().unwrap(),
+        "TCP_NODELAY should be inherited"
+    );
+    assert!(
+        sock_ref.keepalive().unwrap(),
+        "SO_KEEPALIVE should be inherited"
+    );
+    let mut keepidle: libc::c_int = 0;
+    let mut keepidle_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc_idle = unsafe {
+        libc::getsockopt(
+            accepted.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPIDLE,
+            (&mut keepidle as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut keepidle_len,
+        )
+    };
+    assert_eq!(rc_idle, 0, "getsockopt(TCP_KEEPIDLE) failed");
+    assert_eq!(keepidle, 45, "TCP_KEEPIDLE should be inherited");
+
+    let mut keepintvl: libc::c_int = 0;
+    let mut keepintvl_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc_intvl = unsafe {
+        libc::getsockopt(
+            accepted.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            (&mut keepintvl as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut keepintvl_len,
+        )
+    };
+    assert_eq!(rc_intvl, 0, "getsockopt(TCP_KEEPINTVL) failed");
+    assert_eq!(keepintvl, 45, "TCP_KEEPINTVL should be inherited");
+
+    let mut user_timeout_ms: libc::c_int = 0;
+    let mut optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            accepted.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            (&mut user_timeout_ms as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut optlen,
+        )
+    };
+    assert_eq!(rc, 0, "getsockopt(TCP_USER_TIMEOUT) failed");
+    assert_eq!(
+        user_timeout_ms, 25_000,
+        "TCP_USER_TIMEOUT should be inherited"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_listener_client_socket_defaults_rejects_ack_timeout_overflow() {
+    let options = ListenOptions {
+        reuse_port: false,
+        ..Default::default()
+    };
+    let socket = match bind_listener_socket("127.0.0.1:0".parse().unwrap(), &options) {
+        Ok(socket) => socket,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return,
+        Err(e) => panic!("bind_listener_socket failed: {e}"),
+    };
+    let too_large_secs = (i32::MAX as u64 / 1000) + 1;
+    let err = configure_listener_client_socket_defaults(
+        &socket,
+        InheritedClientSocketOptions {
+            keepalive_secs: 30,
+            ack_timeout_secs: too_large_secs,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn test_chunked_send_preserves_stream_and_configured_mss() {
     use std::os::fd::AsRawFd;
 

@@ -1,5 +1,7 @@
 //! Passive JA3 / JA4 TLS ClientHello fingerprinting.
 
+use std::fmt::Write as _;
+
 use crate::crypto::hash::md5;
 use crate::crypto::sha256;
 use crate::protocol::constants::TLS_RECORD_HANDSHAKE;
@@ -10,6 +12,7 @@ const EXT_EC_POINT_FORMATS: u16 = 0x000b;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000d;
 const EXT_ALPN: u16 = 0x0010;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsClientFingerprint {
@@ -20,23 +23,23 @@ pub struct TlsClientFingerprint {
 }
 
 #[derive(Default)]
-struct ParsedClientHello {
+struct ParsedClientHello<'a> {
     legacy_version: u16,
     ciphers: Vec<u16>,
     extensions: Vec<u16>,
     supported_groups: Vec<u16>,
-    ec_point_formats: Vec<u8>,
+    ec_point_formats: &'a [u8],
     signature_algorithms: Vec<u16>,
     supported_versions: Vec<u16>,
-    alpn_first: Option<Vec<u8>>,
+    alpn_first: Option<&'a [u8]>,
     sni_present: bool,
 }
 
 pub fn fingerprint_client_hello(handshake: &[u8]) -> Option<TlsClientFingerprint> {
-    let parsed = parse_client_hello(handshake)?;
+    let mut parsed = parse_client_hello(handshake)?;
     let ja3_raw = ja3_raw(&parsed);
     let ja3 = hex::encode(md5(ja3_raw.as_bytes()));
-    let (ja4, ja4_raw) = ja4(&parsed);
+    let (ja4, ja4_raw) = ja4(&mut parsed);
 
     Some(TlsClientFingerprint {
         ja3,
@@ -46,7 +49,7 @@ pub fn fingerprint_client_hello(handshake: &[u8]) -> Option<TlsClientFingerprint
     })
 }
 
-fn parse_client_hello(handshake: &[u8]) -> Option<ParsedClientHello> {
+fn parse_client_hello(handshake: &[u8]) -> Option<ParsedClientHello<'_>> {
     if handshake.len() < 5 || handshake[0] != TLS_RECORD_HANDSHAKE {
         return None;
     }
@@ -193,17 +196,17 @@ fn parse_u16_vector(data: &[u8], len_prefix_len: usize) -> Option<Vec<u16>> {
     Some(out)
 }
 
-fn parse_u8_vector(data: &[u8]) -> Option<Vec<u8>> {
+fn parse_u8_vector(data: &[u8]) -> Option<&[u8]> {
     let list_len = usize::from(*data.first()?);
     let list_start = 1usize;
     let list_end = list_start.checked_add(list_len)?;
     if list_end > data.len() {
         return None;
     }
-    Some(data.get(list_start..list_end)?.to_vec())
+    data.get(list_start..list_end)
 }
 
-fn parse_alpn_first(data: &[u8]) -> Option<Option<Vec<u8>>> {
+fn parse_alpn_first(data: &[u8]) -> Option<Option<&[u8]>> {
     if data.len() < 2 {
         return None;
     }
@@ -226,66 +229,88 @@ fn parse_alpn_first(data: &[u8]) -> Option<Option<Vec<u8>>> {
     if protocol_len == 0 {
         return Some(None);
     }
-    Some(Some(data.get(pos..protocol_end)?.to_vec()))
+    Some(Some(data.get(pos..protocol_end)?))
 }
 
-fn ja3_raw(parsed: &ParsedClientHello) -> String {
-    format!(
-        "{},{},{},{},{}",
-        parsed.legacy_version,
-        join_decimal_u16(&parsed.ciphers),
-        join_decimal_u16(&parsed.extensions),
-        join_decimal_u16(&parsed.supported_groups),
-        join_decimal_u8(&parsed.ec_point_formats)
-    )
+fn ja3_raw(parsed: &ParsedClientHello<'_>) -> String {
+    let estimated_len = 8
+        + parsed.ciphers.len() * 6
+        + parsed.extensions.len() * 5
+        + parsed.supported_groups.len() * 5
+        + parsed.ec_point_formats.len() * 4;
+    let mut out = String::with_capacity(estimated_len);
+    let _ = write!(&mut out, "{},", parsed.legacy_version);
+    push_decimal_u16_joined(&mut out, &parsed.ciphers);
+    out.push(',');
+    push_decimal_u16_joined(&mut out, &parsed.extensions);
+    out.push(',');
+    push_decimal_u16_joined(&mut out, &parsed.supported_groups);
+    out.push(',');
+    push_decimal_u8_joined(&mut out, parsed.ec_point_formats);
+    out
 }
 
-fn ja4(parsed: &ParsedClientHello) -> (String, String) {
-    let a = format!(
-        "t{}{}{:02}{:02}{}",
-        ja4_version_code(parsed),
-        if parsed.sni_present { "d" } else { "i" },
-        count_ja4(parsed.ciphers.len()),
-        count_ja4(parsed.extensions.len()),
-        ja4_alpn_marker(parsed.alpn_first.as_deref())
-    );
+fn ja4(parsed: &mut ParsedClientHello<'_>) -> (String, String) {
+    let alpn = ja4_alpn_marker(parsed.alpn_first);
+    let ciphers_count = count_ja4(parsed.ciphers.len());
+    let extensions_count = count_ja4(parsed.extensions.len());
 
-    let mut ciphers = parsed.ciphers.clone();
-    ciphers.sort_unstable();
-    let cipher_raw = join_hex_u16(&ciphers);
-    let cipher_hash = if ciphers.is_empty() {
-        "000000000000".to_string()
-    } else {
-        sha256_truncated_12(&cipher_raw)
-    };
-
-    let mut extensions_for_hash = parsed
+    parsed.ciphers.sort_unstable();
+    parsed
         .extensions
-        .iter()
-        .copied()
-        .filter(|value| *value != EXT_SNI && *value != EXT_ALPN)
-        .collect::<Vec<_>>();
-    extensions_for_hash.sort_unstable();
-    let extension_raw = join_hex_u16(&extensions_for_hash);
-    let signature_raw = join_hex_u16(&parsed.signature_algorithms);
-    let extension_hash_input = if signature_raw.is_empty() {
-        extension_raw.clone()
-    } else {
-        format!("{extension_raw}_{signature_raw}")
-    };
-    let extension_hash = if extensions_for_hash.is_empty() {
-        "000000000000".to_string()
-    } else {
-        sha256_truncated_12(&extension_hash_input)
-    };
+        .retain(|value| *value != EXT_SNI && *value != EXT_ALPN);
+    parsed.extensions.sort_unstable();
 
-    (
-        format!("{a}_{cipher_hash}_{extension_hash}"),
-        format!("{a}_{cipher_raw}_{extension_hash_input}"),
-    )
+    let raw_cap = 12
+        + parsed.ciphers.len() * 5
+        + parsed.extensions.len() * 5
+        + parsed.signature_algorithms.len() * 5
+        + 2;
+    let mut ja4_raw = String::with_capacity(raw_cap);
+    let _ = write!(
+        &mut ja4_raw,
+        "t{}{}{:02}{:02}{}{}",
+        ja4_version_code(parsed),
+        if parsed.sni_present { 'd' } else { 'i' },
+        ciphers_count,
+        extensions_count,
+        alpn[0] as char,
+        alpn[1] as char,
+    );
+    let header_end = ja4_raw.len();
+
+    ja4_raw.push('_');
+    let cipher_start = ja4_raw.len();
+    push_hex_u16_joined(&mut ja4_raw, &parsed.ciphers);
+    let cipher_end = ja4_raw.len();
+
+    ja4_raw.push('_');
+    let ext_start = ja4_raw.len();
+    push_hex_u16_joined(&mut ja4_raw, &parsed.extensions);
+    if !parsed.signature_algorithms.is_empty() {
+        ja4_raw.push('_');
+        push_hex_u16_joined(&mut ja4_raw, &parsed.signature_algorithms);
+    }
+
+    let mut ja4 = String::with_capacity(header_end + 1 + 12 + 1 + 12);
+    ja4.push_str(&ja4_raw[..header_end]);
+    ja4.push('_');
+    if parsed.ciphers.is_empty() {
+        ja4.push_str("000000000000");
+    } else {
+        push_sha256_truncated_12(&mut ja4, &ja4_raw[cipher_start..cipher_end]);
+    }
+    ja4.push('_');
+    if parsed.extensions.is_empty() {
+        ja4.push_str("000000000000");
+    } else {
+        push_sha256_truncated_12(&mut ja4, &ja4_raw[ext_start..]);
+    }
+
+    (ja4, ja4_raw)
 }
 
-fn ja4_version_code(parsed: &ParsedClientHello) -> &'static str {
+fn ja4_version_code(parsed: &ParsedClientHello<'_>) -> &'static str {
     let version = parsed
         .supported_versions
         .iter()
@@ -306,59 +331,64 @@ fn ja4_version_code(parsed: &ParsedClientHello) -> &'static str {
     }
 }
 
-fn ja4_alpn_marker(alpn_first: Option<&[u8]>) -> String {
+fn ja4_alpn_marker(alpn_first: Option<&[u8]>) -> [u8; 2] {
     let Some(value) = alpn_first else {
-        return "00".to_string();
+        return *b"00";
     };
     let Some(first) = value.first().copied() else {
-        return "00".to_string();
+        return *b"00";
     };
     let last = value.last().copied().unwrap_or(first);
     if first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric() {
-        return format!("{}{}", first as char, last as char);
+        return [first, last];
     }
 
-    let encoded = hex::encode(value);
-    if encoded.is_empty() {
-        return "00".to_string();
-    }
-    let first_hex = encoded.as_bytes()[0] as char;
-    let last_hex = encoded.as_bytes()[encoded.len().saturating_sub(1)] as char;
-    format!("{first_hex}{last_hex}")
+    [
+        HEX_LOWER[(first >> 4) as usize],
+        HEX_LOWER[(last & 0x0f) as usize],
+    ]
 }
 
 fn count_ja4(count: usize) -> usize {
     count.min(99)
 }
 
-fn sha256_truncated_12(input: &str) -> String {
-    let mut encoded = hex::encode(sha256(input.as_bytes()));
-    encoded.truncate(12);
-    encoded
+fn push_sha256_truncated_12(out: &mut String, input: &str) {
+    let digest = sha256(input.as_bytes());
+    for &byte in &digest[..6] {
+        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
+        out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
+    }
 }
 
-fn join_decimal_u16(values: &[u16]) -> String {
-    values
-        .iter()
-        .map(u16::to_string)
-        .collect::<Vec<_>>()
-        .join("-")
+fn push_decimal_u16_joined(out: &mut String, values: &[u16]) {
+    for (idx, &value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push('-');
+        }
+        let _ = write!(out, "{value}");
+    }
 }
 
-fn join_decimal_u8(values: &[u8]) -> String {
-    values
-        .iter()
-        .map(u8::to_string)
-        .collect::<Vec<_>>()
-        .join("-")
+fn push_decimal_u8_joined(out: &mut String, values: &[u8]) {
+    for (idx, &value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push('-');
+        }
+        let _ = write!(out, "{value}");
+    }
 }
 
-fn join_hex_u16(values: &[u16]) -> String {
-    values
-        .iter()
-        .map(|value| format!("{value:04x}"))
-        .collect::<Vec<_>>()
-        .join(",")
+fn push_hex_u16_joined(out: &mut String, values: &[u16]) {
+    for (idx, &value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push(HEX_LOWER[((value >> 12) & 0x0f) as usize] as char);
+        out.push(HEX_LOWER[((value >> 8) & 0x0f) as usize] as char);
+        out.push(HEX_LOWER[((value >> 4) & 0x0f) as usize] as char);
+        out.push(HEX_LOWER[(value & 0x0f) as usize] as char);
+    }
 }
 
 fn read_u16_at(buf: &[u8], pos: usize) -> Option<u16> {
@@ -438,7 +468,52 @@ mod tests {
             fp.ja3_raw,
             "771,4865-4866-49199-255,0-16-10-11-13-43,23-29,0"
         );
-        assert!(fp.ja4.starts_with("t13d0406h2_"));
+        assert_eq!(fp.ja3, hex::encode(md5(fp.ja3_raw.as_bytes())));
+        assert_eq!(
+            fp.ja4_raw,
+            "t13d0406h2_00ff,1301,1302,c02f_000a,000b,000d,002b_0403,0804"
+        );
+        let expected_cipher_hash = &hex::encode(sha256(b"00ff,1301,1302,c02f"))[..12];
+        let expected_ext_hash = &hex::encode(sha256(b"000a,000b,000d,002b_0403,0804"))[..12];
+        assert_eq!(
+            fp.ja4,
+            format!("t13d0406h2_{expected_cipher_hash}_{expected_ext_hash}")
+        );
+    }
+
+    #[test]
+    fn ja4_edge_cases_match_spec_for_empty_and_non_alnum_alpn() {
+        // Non-alphanumeric ALPN + only SNI/ALPN extensions + empty signature algorithms.
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x22; 32]);
+        body.push(0);
+        body.extend_from_slice(&0u16.to_be_bytes()); // empty ciphers
+        body.push(1);
+        body.push(0);
+
+        let mut extensions = Vec::new();
+        append_ext(&mut extensions, EXT_SNI, &[0, 0]);
+        append_ext(&mut extensions, EXT_ALPN, &[0, 4, 3, 0xab, b'-', 0xcd]);
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+
+        let mut record = Vec::new();
+        record.push(TLS_RECORD_HANDSHAKE);
+        record.extend_from_slice(&[0x03, 0x01]);
+        record.extend_from_slice(&((body.len() + 4) as u16).to_be_bytes());
+        record.push(0x01);
+        record.extend_from_slice(&[
+            ((body.len() >> 16) & 0xff) as u8,
+            ((body.len() >> 8) & 0xff) as u8,
+            (body.len() & 0xff) as u8,
+        ]);
+        record.extend_from_slice(&body);
+
+        let fp = fingerprint_client_hello(&record).expect("edge ClientHello must fingerprint");
+        assert_eq!(fp.ja3_raw, "771,,0-16,,");
+        assert_eq!(fp.ja4_raw, "t12d0002ad__");
+        assert_eq!(fp.ja4, "t12d0002ad_000000000000_000000000000");
     }
 
     #[test]

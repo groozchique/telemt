@@ -19,7 +19,11 @@ use tracing::{error, info, warn};
 use crate::config::{ListenerTransport, ProxyConfig};
 use crate::startup::{COMPONENT_LISTENERS_BIND, StartupTracker};
 use crate::transport::find_listener_processes;
-use crate::transport::socket::{activate_listener_socket, bind_listener_socket};
+#[cfg(target_os = "linux")]
+use crate::transport::socket::configure_listener_client_socket_defaults;
+use crate::transport::socket::{
+    InheritedClientSocketOptions, activate_listener_socket, bind_listener_socket,
+};
 #[cfg(unix)]
 use crate::util::secure_fs::AnchoredPath;
 
@@ -51,12 +55,24 @@ impl BoundListeners {
 pub(super) struct BoundTcpListener {
     pub(super) listener: Arc<TcpListener>,
     pub(super) spec: ListenerBindSpec,
+    pub(super) inherited_client_socket_options: Option<InheritedClientSocketOptions>,
 }
 
 /// Socket bound for a candidate transition but not yet listening.
 pub(super) struct PreparedTcpListener {
     socket: Socket,
     spec: ListenerBindSpec,
+    inherited_client_socket_options: Option<InheritedClientSocketOptions>,
+}
+
+pub(super) fn listener_client_socket_defaults(
+    spec: &ListenerBindSpec,
+    config: &ProxyConfig,
+) -> Option<InheritedClientSocketOptions> {
+    (spec.transport == ListenerTransport::Mtproxy).then_some(InheritedClientSocketOptions {
+        keepalive_secs: config.timeouts.client_keepalive,
+        ack_timeout_secs: config.timeouts.client_ack,
+    })
 }
 
 fn mss_segment_multiplier(client_mss: u16) -> u16 {
@@ -99,9 +115,40 @@ fn log_bind_error(addr: SocketAddr, reuse_allow: bool, error_value: &std::io::Er
     }
 }
 
-pub(super) fn prepare_listener(spec: ListenerBindSpec) -> std::io::Result<PreparedTcpListener> {
+pub(super) fn prepare_listener(
+    spec: ListenerBindSpec,
+    client_socket_defaults: Option<InheritedClientSocketOptions>,
+) -> std::io::Result<PreparedTcpListener> {
     match bind_listener_socket(spec.addr, &spec.options) {
-        Ok(socket) => Ok(PreparedTcpListener { socket, spec }),
+        Ok(socket) => {
+            #[cfg(target_os = "linux")]
+            let inherited_client_socket_options = if let Some(defaults) = client_socket_defaults {
+                match configure_listener_client_socket_defaults(&socket, defaults) {
+                    Ok(()) => Some(defaults),
+                    Err(error_value) => {
+                        warn!(
+                            addr = %spec.addr,
+                            error = %error_value,
+                            "Failed to apply listener client socket defaults; falling back to per-connection configuration"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "linux"))]
+            let inherited_client_socket_options = {
+                let _ = client_socket_defaults;
+                None
+            };
+
+            Ok(PreparedTcpListener {
+                socket,
+                spec,
+                inherited_client_socket_options,
+            })
+        }
         Err(error_value) => {
             log_bind_error(spec.addr, spec.options.reuse_port, &error_value);
             Err(error_value)
@@ -116,6 +163,7 @@ impl PreparedTcpListener {
         Ok(BoundTcpListener {
             listener: Arc::new(listener),
             spec: self.spec,
+            inherited_client_socket_options: self.inherited_client_socket_options,
         })
     }
 }
@@ -272,7 +320,8 @@ pub(crate) async fn bind_listeners(
     let plan = listener_bind_plan(config).map_err(std::io::Error::other)?;
     let mut prepared = Vec::with_capacity(plan.len());
     for spec in plan.values().cloned() {
-        prepared.push(prepare_listener(spec)?);
+        let client_socket_defaults = listener_client_socket_defaults(&spec, config);
+        prepared.push(prepare_listener(spec, client_socket_defaults)?);
     }
     let mut listeners = Vec::with_capacity(prepared.len());
     for candidate in prepared {

@@ -82,21 +82,18 @@ pub(super) fn parse_tls_auth_material(
     })
 }
 
-fn compute_tls_hmac_zeroed_digest(secret: &[u8], handshake: &[u8]) -> Option<[u8; 32]> {
-    let mut mac = HmacSha256::new_from_slice(secret).ok()?;
+fn compute_tls_hmac_zeroed_digest_with_mac(base_mac: &HmacSha256, handshake: &[u8]) -> [u8; 32] {
+    let mut mac = base_mac.clone();
     mac.update(&handshake[..tls::TLS_DIGEST_POS]);
     mac.update(&[0u8; tls::TLS_DIGEST_LEN]);
     mac.update(&handshake[tls::TLS_DIGEST_POS + tls::TLS_DIGEST_LEN..]);
-    Some(mac.finalize().into_bytes().into())
+    mac.finalize().into_bytes().into()
 }
 
-/// Validate a candidate secret against parsed TLS authentication material.
-pub(super) fn validate_tls_secret_candidate(
+fn validate_tls_computed_digest(
     parsed: &ParsedTlsAuthMaterial,
-    handshake: &[u8],
-    secret: &[u8],
+    computed: [u8; 32],
 ) -> Option<TlsCandidateValidation> {
-    let computed = compute_tls_hmac_zeroed_digest(secret, handshake)?;
     if !bool::from(parsed.digest[..28].ct_eq(&computed[..28])) {
         return None;
     }
@@ -123,4 +120,122 @@ pub(super) fn validate_tls_secret_candidate(
         session_id: parsed.session_id,
         session_id_len: parsed.session_id_len,
     })
+}
+
+/// Validate a candidate secret against parsed TLS authentication material using a pre-keyed HMAC state.
+pub(super) fn validate_tls_secret_candidate_with_mac(
+    parsed: &ParsedTlsAuthMaterial,
+    handshake: &[u8],
+    base_mac: &HmacSha256,
+) -> Option<TlsCandidateValidation> {
+    if handshake.len() < tls::TLS_DIGEST_POS + tls::TLS_DIGEST_LEN {
+        return None;
+    }
+    let computed = compute_tls_hmac_zeroed_digest_with_mac(base_mac, handshake);
+    validate_tls_computed_digest(parsed, computed)
+}
+
+/// Validate a candidate secret against parsed TLS authentication material.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn validate_tls_secret_candidate(
+    parsed: &ParsedTlsAuthMaterial,
+    handshake: &[u8],
+    secret: &[u8],
+) -> Option<TlsCandidateValidation> {
+    let base_mac = HmacSha256::new_from_slice(secret).ok()?;
+    validate_tls_secret_candidate_with_mac(parsed, handshake, &base_mac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_handshake(secret: &[u8], timestamp: u32, session_id: &[u8]) -> Vec<u8> {
+        let mut handshake = vec![0x42u8; 517];
+        handshake[0] = 0x16;
+        handshake[1] = 0x03;
+        handshake[2] = 0x01;
+        handshake[tls::TLS_DIGEST_POS..tls::TLS_DIGEST_POS + tls::TLS_DIGEST_LEN].fill(0);
+        let sid_len_pos = tls::TLS_DIGEST_POS + tls::TLS_DIGEST_LEN;
+        handshake[sid_len_pos] = session_id.len() as u8;
+        handshake[sid_len_pos + 1..sid_len_pos + 1 + session_id.len()].copy_from_slice(session_id);
+
+        let mut mac = HmacSha256::new_from_slice(secret).unwrap();
+        mac.update(&handshake);
+        let mut digest: [u8; 32] = mac.finalize().into_bytes().into();
+        let ts_bytes = timestamp.to_le_bytes();
+        for i in 0..4 {
+            digest[28 + i] ^= ts_bytes[i];
+        }
+        handshake[tls::TLS_DIGEST_POS..tls::TLS_DIGEST_POS + tls::TLS_DIGEST_LEN]
+            .copy_from_slice(&digest);
+        handshake
+    }
+
+    fn assert_same_validation(
+        lhs: Option<TlsCandidateValidation>,
+        rhs: Option<TlsCandidateValidation>,
+    ) {
+        match (lhs, rhs) {
+            (Some(a), Some(b)) => {
+                assert_eq!(a.digest, b.digest);
+                assert_eq!(a.session_id, b.session_id);
+                assert_eq!(a.session_id_len, b.session_id_len);
+            }
+            (None, None) => {}
+            _ => panic!("validation mismatch: Some vs None"),
+        }
+    }
+
+    #[test]
+    fn prekeyed_mac_matches_secret_validation_across_cases() {
+        let secret = [0xab; 16];
+        let wrong_secret = [0xcd; 16];
+        let session_id = [0x77; 16];
+        let base_mac = HmacSha256::new_from_slice(&secret).unwrap();
+        let wrong_mac = HmacSha256::new_from_slice(&wrong_secret).unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+
+        // Valid current timestamp.
+        let valid_hs = build_handshake(&secret, now, &session_id);
+        let parsed = parse_tls_auth_material(&valid_hs, false, 3600).unwrap();
+        let expected = validate_tls_secret_candidate(&parsed, &valid_hs, &secret);
+        let actual = validate_tls_secret_candidate_with_mac(&parsed, &valid_hs, &base_mac);
+        assert!(actual.is_some());
+        assert_same_validation(expected, actual);
+
+        // Wrong secret.
+        let expected_wrong = validate_tls_secret_candidate(&parsed, &valid_hs, &wrong_secret);
+        let actual_wrong = validate_tls_secret_candidate_with_mac(&parsed, &valid_hs, &wrong_mac);
+        assert!(actual_wrong.is_none());
+        assert_same_validation(expected_wrong, actual_wrong);
+
+        // Boot-time timestamp (< boot_time_cap_secs).
+        let boot_hs = build_handshake(&secret, 60, &session_id);
+        let parsed_boot = parse_tls_auth_material(&boot_hs, false, 3600).unwrap();
+        let expected_boot = validate_tls_secret_candidate(&parsed_boot, &boot_hs, &secret);
+        let actual_boot = validate_tls_secret_candidate_with_mac(&parsed_boot, &boot_hs, &base_mac);
+        assert!(actual_boot.is_some());
+        assert_same_validation(expected_boot, actual_boot);
+
+        // Skewed timestamp: rejected when !ignore_time_skew, accepted when ignore_time_skew.
+        let skewed_hs = build_handshake(&secret, now.saturating_sub(100_000), &session_id);
+        let parsed_strict = parse_tls_auth_material(&skewed_hs, false, 3600).unwrap();
+        let expected_strict = validate_tls_secret_candidate(&parsed_strict, &skewed_hs, &secret);
+        let actual_strict =
+            validate_tls_secret_candidate_with_mac(&parsed_strict, &skewed_hs, &base_mac);
+        assert!(actual_strict.is_none());
+        assert_same_validation(expected_strict, actual_strict);
+
+        let parsed_ignore = parse_tls_auth_material(&skewed_hs, true, 3600).unwrap();
+        let expected_ignore = validate_tls_secret_candidate(&parsed_ignore, &skewed_hs, &secret);
+        let actual_ignore =
+            validate_tls_secret_candidate_with_mac(&parsed_ignore, &skewed_hs, &base_mac);
+        assert!(actual_ignore.is_some());
+        assert_same_validation(expected_ignore, actual_ignore);
+    }
 }

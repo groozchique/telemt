@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::config::{ListenerTransport, RstOnCloseMode};
 use crate::proxy::ClientHandler;
-use crate::transport::socket::set_linger_zero;
+use crate::transport::socket::{InheritedClientSocketOptions, set_linger_zero};
 use crate::web::manager::{HttpConnectionAdmissionError, WebProcessRuntime};
 use crate::web::telemetry::{WebAcceptorGuard, WebHttpConnectionOverloadOutcome};
 
@@ -26,6 +26,7 @@ use crate::maestro::helpers::{
 /// One bound listener and all connection tasks accepted through its lifecycle.
 pub(super) struct ListenerSlot {
     pub(super) spec: ListenerBindSpec,
+    inherited_client_socket_options: Option<InheritedClientSocketOptions>,
     listener: Arc<TcpListener>,
     cancellation: CancellationToken,
     task: Option<JoinHandle<()>>,
@@ -76,8 +77,14 @@ fn spawn_client_session(
     runtime: Arc<RuntimeGeneration>,
     permit: OwnedSemaphorePermit,
     spec: &ListenerBindSpec,
+    inherited_client_socket_options: Option<InheritedClientSocketOptions>,
 ) {
     let config = runtime.config();
+    let client_socket_options_inherited = inherited_client_socket_options
+        == Some(InheritedClientSocketOptions {
+            keepalive_secs: config.timeouts.client_keepalive,
+            ack_timeout_secs: config.timeouts.client_ack,
+        });
     let rst_mode = config.general.rst_on_close;
     #[cfg(unix)]
     let raw_fd = {
@@ -129,6 +136,7 @@ fn spawn_client_session(
             rst_mode,
             tls_response_fragmentation,
         )
+        .with_client_socket_options_inherited(client_socket_options_inherited)
         .run()
         .await
         {
@@ -188,6 +196,7 @@ fn spawn_client_session(
 async fn run_accept_loop(
     listener: Arc<TcpListener>,
     spec: ListenerBindSpec,
+    inherited_client_socket_options: Option<InheritedClientSocketOptions>,
     active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
     web_runtime: Option<Arc<WebProcessRuntime>>,
     connections: TaskTracker,
@@ -300,7 +309,14 @@ async fn run_accept_loop(
                 }
                 match wait_for_permit(&runtime, &cancellation).await {
                     PermitWait::Acquired(permit) => {
-                        spawn_client_session(stream, peer_addr, runtime, permit, &spec);
+                        spawn_client_session(
+                            stream,
+                            peer_addr,
+                            runtime,
+                            permit,
+                            &spec,
+                            inherited_client_socket_options,
+                        );
                     }
                     PermitWait::TimedOut => {
                         runtime.stats.increment_accept_permit_timeout_total();
@@ -351,6 +367,7 @@ impl ListenerSlot {
         let task = tokio::spawn(run_accept_loop(
             bound.listener.clone(),
             bound.spec.clone(),
+            bound.inherited_client_socket_options,
             active_runtime.clone(),
             web_runtime.clone(),
             connections.clone(),
@@ -359,6 +376,7 @@ impl ListenerSlot {
         ));
         Self {
             spec: bound.spec,
+            inherited_client_socket_options: bound.inherited_client_socket_options,
             listener: bound.listener,
             cancellation,
             task: Some(task),
@@ -456,6 +474,7 @@ impl ListenerSlot {
         self.task = Some(tokio::spawn(run_accept_loop(
             self.listener.clone(),
             self.spec.clone(),
+            self.inherited_client_socket_options,
             active_runtime,
             self.web_runtime.clone(),
             self.connections.clone(),

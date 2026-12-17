@@ -52,7 +52,7 @@ mod tls_validation;
 
 use self::auth_candidates::*;
 use self::auth_probe::*;
-use self::tls_auth::{parse_tls_auth_material, validate_tls_secret_candidate};
+use self::tls_auth::{parse_tls_auth_material, validate_tls_secret_candidate_with_mac};
 
 pub(crate) use self::auth_probe::{AuthProbeSaturationState, AuthProbeState};
 #[cfg(test)]

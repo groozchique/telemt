@@ -44,6 +44,66 @@ pub fn configure_tcp_socket(
     Ok(())
 }
 
+/// Client TCP options configured on a listening socket for Linux kernel inheritance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InheritedClientSocketOptions {
+    pub(crate) keepalive_secs: u64,
+    pub(crate) ack_timeout_secs: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn set_tcp_user_timeout_fd(
+    fd: std::os::unix::io::BorrowedFd<'_>,
+    ack_timeout_secs: u64,
+) -> Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::io::AsRawFd;
+
+    let timeout_ms_u64 = ack_timeout_secs
+        .checked_mul(1000)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "ack_timeout_secs is too large"))?;
+    let timeout_ms = i32::try_from(timeout_ms_u64).map_err(|_| {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "ack_timeout_secs exceeds TCP_USER_TIMEOUT range",
+        )
+    })?;
+
+    // SAFETY: `fd` is borrowed from a live socket for the duration of this call,
+    // and `timeout_ms` points to a valid `c_int` of length `size_of::<c_int>()`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            &timeout_ms as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Configure client TCP options on a listening socket so Linux automatically
+/// inherits them onto accepted connections.
+#[cfg(target_os = "linux")]
+pub(crate) fn configure_listener_client_socket_defaults(
+    socket: &Socket,
+    defaults: InheritedClientSocketOptions,
+) -> Result<()> {
+    use std::os::unix::io::AsFd;
+
+    socket.set_tcp_nodelay(true)?;
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(defaults.keepalive_secs))
+        .with_interval(Duration::from_secs(defaults.keepalive_secs));
+    socket.set_tcp_keepalive(&keepalive)?;
+    set_tcp_user_timeout_fd(socket.as_fd(), defaults.ack_timeout_secs)?;
+    Ok(())
+}
+
 /// Configure socket for accepting client connections
 pub fn configure_client_socket(
     stream: &TcpStream,
@@ -70,32 +130,9 @@ pub fn configure_client_socket(
     // is implemented in relay_bidirectional instead
     #[cfg(target_os = "linux")]
     {
-        use std::io::{Error, ErrorKind};
-        use std::os::unix::io::AsRawFd;
+        use std::os::unix::io::AsFd;
 
-        let fd = stream.as_raw_fd();
-        let timeout_ms_u64 = ack_timeout_secs
-            .checked_mul(1000)
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "ack_timeout_secs is too large"))?;
-        let timeout_ms = i32::try_from(timeout_ms_u64).map_err(|_| {
-            Error::new(
-                ErrorKind::InvalidInput,
-                "ack_timeout_secs exceeds TCP_USER_TIMEOUT range",
-            )
-        })?;
-
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_USER_TIMEOUT,
-                &timeout_ms as *const libc::c_int as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(Error::last_os_error());
-        }
+        set_tcp_user_timeout_fd(stream.as_fd(), ack_timeout_secs)?;
     }
 
     Ok(())

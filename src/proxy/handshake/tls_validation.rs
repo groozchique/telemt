@@ -82,7 +82,7 @@ pub(super) async fn validate_tls_client(
                 } else if let Some(entry) = snapshot.entry_by_id($user_id) {
                     validation_checks = validation_checks.saturating_add(1);
                     if let Some(candidate) =
-                        validate_tls_secret_candidate(&parsed, handshake, &entry.secret)
+                        validate_tls_secret_candidate_with_mac(&parsed, handshake, &entry.tls_hmac)
                     {
                         validation_digest = candidate.digest;
                         validation_session_id = candidate.session_id;
