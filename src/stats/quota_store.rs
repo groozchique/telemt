@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -9,6 +9,10 @@ use parking_lot::Mutex;
 use super::{QuotaReserveError, UserQuotaSnapshot};
 use crate::proxy::user_admission::UserIncarnation;
 
+// Cap retired incarnation tombstones so ephemeral user churn cannot grow `users` without bound
+// while preserving recent `high_water` fences for recreation and out-of-order retirement checks.
+const MAX_RETIRED_TOMBSTONES: usize = 4096;
+
 // Cold calendar metadata and its bounded work index never enter reserve/charge.
 mod schedule;
 use schedule::{QuotaSchedule, ScheduleWork};
@@ -18,6 +22,7 @@ pub(crate) use schedule::{QuotaScheduleCheckpoint, QuotaScheduleStatus};
 #[derive(Default)]
 pub struct QuotaStore {
     users: DashMap<String, Arc<QuotaUserSlot>>,
+    retired_tombstones: Mutex<VecDeque<(String, UserIncarnation)>>,
     mutation: Arc<tokio::sync::Mutex<()>>,
     schedule_work: Mutex<ScheduleWork>,
     schedule_notify: tokio::sync::Notify,
@@ -32,6 +37,7 @@ struct QuotaSlotState {
     high_water: UserIncarnation,
     current: Option<QuotaAccount>,
     startup_seed: Option<UserQuotaSnapshot>,
+    removed: bool,
 }
 
 struct QuotaAccount {
@@ -82,29 +88,65 @@ impl QuotaStore {
         )
     }
 
+    fn with_slot<R>(&self, user: &str, mut f: impl FnMut(&mut QuotaSlotState) -> R) -> R {
+        loop {
+            let slot = self.slot(user);
+            let mut state = slot.state.lock();
+            if !state.removed {
+                return f(&mut state);
+            }
+        }
+    }
+
+    fn record_retired_tombstone(&self, user: &str, high_water: UserIncarnation) {
+        let evicted = {
+            let mut tombstones = self.retired_tombstones.lock();
+            tombstones.push_back((user.to_owned(), high_water));
+            if tombstones.len() > MAX_RETIRED_TOMBSTONES {
+                tombstones.pop_front()
+            } else {
+                None
+            }
+        };
+        if let Some((victim, retired_high_water)) = evicted {
+            self.users.remove_if(&victim, |_, slot| {
+                let mut state = slot.state.lock();
+                if state.current.is_none()
+                    && state.startup_seed.is_none()
+                    && state.high_water == retired_high_water
+                {
+                    state.removed = true;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
     pub(crate) fn current_or_legacy_handle(&self, user: &str) -> UserQuotaHandle {
-        let slot = self.slot(user);
-        let mut state = slot.state.lock();
-        if let Some(account) = &state.current {
-            return UserQuotaHandle {
-                incarnation: account.incarnation,
-                counters: Arc::clone(&account.counters),
-            };
-        }
-        let seed = state.startup_seed.take().unwrap_or(UserQuotaSnapshot {
-            used_bytes: 0,
-            last_reset_epoch_secs: 0,
-        });
-        let counters = Arc::new(UserQuotaCounters::from_snapshot(&seed));
-        let incarnation = state.high_water;
-        state.current = Some(QuotaAccount {
-            incarnation,
-            counters: Arc::clone(&counters),
-        });
-        UserQuotaHandle {
-            incarnation,
-            counters,
-        }
+        self.with_slot(user, |state| {
+            if let Some(account) = &state.current {
+                return UserQuotaHandle {
+                    incarnation: account.incarnation,
+                    counters: Arc::clone(&account.counters),
+                };
+            }
+            let seed = state.startup_seed.take().unwrap_or(UserQuotaSnapshot {
+                used_bytes: 0,
+                last_reset_epoch_secs: 0,
+            });
+            let counters = Arc::new(UserQuotaCounters::from_snapshot(&seed));
+            let incarnation = state.high_water;
+            state.current = Some(QuotaAccount {
+                incarnation,
+                counters: Arc::clone(&counters),
+            });
+            UserQuotaHandle {
+                incarnation,
+                counters,
+            }
+        })
     }
 
     pub(crate) fn user(&self, user: &str) -> Arc<UserQuotaCounters> {
@@ -128,88 +170,99 @@ impl QuotaStore {
 
     /// Creates a quota account for a new username lifetime without inheriting a retired account.
     pub(crate) fn activate_fresh(&self, user: &str, incarnation: UserIncarnation) {
-        let slot = self.slot(user);
-        let mut state = slot.state.lock();
-        if incarnation <= state.high_water {
-            return;
-        }
-        let schedule = if state.high_water == 0 {
-            state
-                .current
-                .as_ref()
-                .map(|account| account.counters.schedule.lock().clone())
-                .unwrap_or_default()
-        } else {
-            QuotaSchedule::default()
-        };
-        let snapshot = if state.high_water == 0 {
-            state
-                .current
-                .as_ref()
-                .map(|account| account.counters.snapshot())
-                .or_else(|| state.startup_seed.take())
-        } else {
-            state.startup_seed = None;
-            None
-        }
-        .unwrap_or(UserQuotaSnapshot {
-            used_bytes: 0,
-            last_reset_epoch_secs: 0,
-        });
-        state.high_water = state.high_water.max(incarnation);
-        let counters = Arc::new(UserQuotaCounters::from_snapshot(&snapshot));
-        *counters.schedule.lock() = schedule;
-        state.current = Some(QuotaAccount {
-            incarnation,
-            counters,
+        self.with_slot(user, |state| {
+            if incarnation <= state.high_water {
+                return;
+            }
+            let schedule = if state.high_water == 0 {
+                state
+                    .current
+                    .as_ref()
+                    .map(|account| account.counters.schedule.lock().clone())
+                    .unwrap_or_default()
+            } else {
+                QuotaSchedule::default()
+            };
+            let snapshot = if state.high_water == 0 {
+                state
+                    .current
+                    .as_ref()
+                    .map(|account| account.counters.snapshot())
+                    .or_else(|| state.startup_seed.take())
+            } else {
+                state.startup_seed = None;
+                None
+            }
+            .unwrap_or(UserQuotaSnapshot {
+                used_bytes: 0,
+                last_reset_epoch_secs: 0,
+            });
+            state.high_water = state.high_water.max(incarnation);
+            let counters = Arc::new(UserQuotaCounters::from_snapshot(&snapshot));
+            *counters.schedule.lock() = schedule;
+            state.current = Some(QuotaAccount {
+                incarnation,
+                counters,
+            });
         });
     }
 
     /// Advances a credential incarnation while preserving usage captured at the transition.
     pub(crate) fn advance_preserving_usage(&self, user: &str, incarnation: UserIncarnation) {
-        let slot = self.slot(user);
-        let mut state = slot.state.lock();
-        if incarnation <= state.high_water {
-            return;
-        }
-        let schedule = state
-            .current
-            .as_ref()
-            .map(|account| account.counters.schedule.lock().clone())
-            .unwrap_or_default();
-        let snapshot = state
-            .current
-            .as_ref()
-            .map(|account| account.counters.snapshot())
-            .or_else(|| state.startup_seed.take())
-            .unwrap_or(UserQuotaSnapshot {
-                used_bytes: 0,
-                last_reset_epoch_secs: 0,
+        self.with_slot(user, |state| {
+            if incarnation <= state.high_water {
+                return;
+            }
+            let schedule = state
+                .current
+                .as_ref()
+                .map(|account| account.counters.schedule.lock().clone())
+                .unwrap_or_default();
+            let snapshot = state
+                .current
+                .as_ref()
+                .map(|account| account.counters.snapshot())
+                .or_else(|| state.startup_seed.take())
+                .unwrap_or(UserQuotaSnapshot {
+                    used_bytes: 0,
+                    last_reset_epoch_secs: 0,
+                });
+            state.high_water = incarnation;
+            let counters = Arc::new(UserQuotaCounters::from_snapshot(&snapshot));
+            *counters.schedule.lock() = schedule;
+            state.current = Some(QuotaAccount {
+                incarnation,
+                counters,
             });
-        state.high_water = incarnation;
-        let counters = Arc::new(UserQuotaCounters::from_snapshot(&snapshot));
-        *counters.schedule.lock() = schedule;
-        state.current = Some(QuotaAccount {
-            incarnation,
-            counters,
         });
     }
 
     /// Retires quota ownership without affecting a newer incarnation.
     pub(crate) fn retire_through(&self, user: &str, incarnation: UserIncarnation) {
-        let slot = self.slot(user);
-        let mut state = slot.state.lock();
-        if incarnation < state.high_water {
+        if incarnation == 0 && !self.users.contains_key(user) {
+            self.schedule_retired(user, false);
             return;
         }
-        state.high_water = incarnation;
-        let retained_metadata = state.current.as_ref().is_some_and(|account| {
-            account.counters.schedule.lock().checkpoint != QuotaScheduleCheckpoint::default()
+        let outcome = self.with_slot(user, |state| {
+            if incarnation < state.high_water {
+                return None;
+            }
+            let was_live = state.current.is_some() || state.startup_seed.is_some();
+            let prev_high_water = state.high_water;
+            state.high_water = incarnation;
+            let retained_metadata = state.current.as_ref().is_some_and(|account| {
+                account.counters.schedule.lock().checkpoint != QuotaScheduleCheckpoint::default()
+            });
+            state.current = None;
+            state.startup_seed = None;
+            Some((retained_metadata, was_live || incarnation > prev_high_water))
         });
-        state.current = None;
-        state.startup_seed = None;
-        drop(state);
-        self.schedule_retired(user, retained_metadata);
+        if let Some((retained_metadata, track_tombstone)) = outcome {
+            self.schedule_retired(user, retained_metadata);
+            if track_tombstone {
+                self.record_retired_tombstone(user, incarnation);
+            }
+        }
     }
 
     pub(crate) fn used(&self, user: &str) -> u64 {
@@ -227,17 +280,17 @@ impl QuotaStore {
     }
 
     pub(crate) fn load(&self, user: &str, used_bytes: u64, last_reset_epoch_secs: u64) {
-        let slot = self.slot(user);
-        let mut state = slot.state.lock();
-        let snapshot = UserQuotaSnapshot {
-            used_bytes,
-            last_reset_epoch_secs,
-        };
-        if let Some(account) = &state.current {
-            account.replace_from_snapshot(&snapshot);
-        } else {
-            state.startup_seed = Some(snapshot);
-        }
+        self.with_slot(user, |state| {
+            let snapshot = UserQuotaSnapshot {
+                used_bytes,
+                last_reset_epoch_secs,
+            };
+            if let Some(account) = &state.current {
+                account.replace_from_snapshot(&snapshot);
+            } else {
+                state.startup_seed = Some(snapshot);
+            }
+        });
     }
 
     pub(crate) fn reset(&self, user: &str, now_epoch_secs: u64) -> UserQuotaSnapshot {
@@ -245,16 +298,17 @@ impl QuotaStore {
     }
 
     pub(crate) fn remove(&self, user: &str) {
-        let slot = self.slot(user);
-        let mut state = slot.state.lock();
-        state.high_water = state.high_water.saturating_add(1);
-        let retained_metadata = state.current.as_ref().is_some_and(|account| {
-            account.counters.schedule.lock().checkpoint != QuotaScheduleCheckpoint::default()
+        let (retained_metadata, high_water) = self.with_slot(user, |state| {
+            state.high_water = state.high_water.saturating_add(1);
+            let retained_metadata = state.current.as_ref().is_some_and(|account| {
+                account.counters.schedule.lock().checkpoint != QuotaScheduleCheckpoint::default()
+            });
+            state.current = None;
+            state.startup_seed = None;
+            (retained_metadata, state.high_water)
         });
-        state.current = None;
-        state.startup_seed = None;
-        drop(state);
         self.schedule_retired(user, retained_metadata);
+        self.record_retired_tombstone(user, high_water);
     }
 
     pub(crate) fn snapshot(&self) -> HashMap<String, UserQuotaSnapshot> {
@@ -450,3 +504,50 @@ fn refund_generation(generation: &QuotaGeneration, bytes: u64) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tombstone_tests {
+    use super::*;
+
+    #[test]
+    fn retired_tombstones_are_bounded_without_evicting_active_users() {
+        let store = QuotaStore::default();
+        store.activate_fresh("active", 1);
+        store.handle_exact("active", 1).unwrap().charge(99);
+
+        // Recreate once so an older tombstone entry exists in the FIFO queue.
+        store.activate_fresh("recreated", 1);
+        store.retire_through("recreated", 2);
+        store.activate_fresh("recreated", 3);
+        store.handle_exact("recreated", 3).unwrap().charge(42);
+
+        for idx in 0..(MAX_RETIRED_TOMBSTONES + 256) {
+            let name = format!("ephemeral-{idx}");
+            store.activate_fresh(&name, 1);
+            store.retire_through(&name, 2);
+        }
+
+        assert!(store.users.len() <= MAX_RETIRED_TOMBSTONES + 2);
+        assert_eq!(store.handle_exact("active", 1).unwrap().used(), 99);
+        assert_eq!(store.handle_exact("recreated", 3).unwrap().used(), 42);
+    }
+
+    #[test]
+    fn newer_tombstone_is_not_evicted_by_older_queue_entry() {
+        let store = QuotaStore::default();
+        store.activate_fresh("churned", 1);
+        store.retire_through("churned", 2);
+        store.activate_fresh("churned", 3);
+        store.retire_through("churned", 4);
+
+        for idx in 0..(MAX_RETIRED_TOMBSTONES - 1) {
+            let name = format!("fill-{idx}");
+            store.activate_fresh(&name, 1);
+            store.retire_through(&name, 2);
+        }
+
+        // The older ("churned", 2) entry was popped, while ("churned", 4) remains live.
+        store.activate_fresh("churned", 3);
+        assert!(store.handle_exact("churned", 3).is_none());
+    }
+}

@@ -114,15 +114,15 @@ where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
-    let handshake_fingerprint = {
+    if tracing::enabled!(tracing::Level::TRACE) {
         let digest = sha256(&handshake[..8]);
-        hex::encode(&digest[..4])
-    };
-    trace!(
-        peer = %peer,
-        handshake_fingerprint = %handshake_fingerprint,
-        "MTProto handshake prefix"
-    );
+        let handshake_fingerprint = hex::encode(&digest[..4]);
+        trace!(
+            peer = %peer,
+            handshake_fingerprint = %handshake_fingerprint,
+            "MTProto handshake prefix"
+        );
+    }
 
     let throttle_now = Instant::now();
     if auth_probe_should_apply_preauth_throttle_in(shared, peer.ip(), throttle_now) {

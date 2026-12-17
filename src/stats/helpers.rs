@@ -67,10 +67,12 @@ impl Stats {
         self.refresh_cached_epoch_secs()
     }
 
+    #[inline]
     pub(super) fn touch_user_stats(&self, stats: &UserStats) {
-        stats
-            .last_seen_epoch_secs
-            .store(self.cached_epoch_secs(), Ordering::Relaxed);
+        let now = self.cached_epoch_secs();
+        if stats.last_seen_epoch_secs.load(Ordering::Relaxed) != now {
+            stats.last_seen_epoch_secs.store(now, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn get_or_create_user_stats_handle(&self, user: &str) -> Arc<UserStats> {

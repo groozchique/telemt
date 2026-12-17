@@ -91,14 +91,14 @@ pub(crate) async fn run_conntrack_controller(
     }
 
     let (tx, rx) = mpsc::channel(CONNTRACK_EVENT_QUEUE_CAPACITY);
-    shared.set_conntrack_close_sender(tx);
-    run_conntrack_controller_worker(config_rx, stats, shared, rx, cancellation).await;
+    run_conntrack_controller_worker(config_rx, stats, shared, tx, rx, cancellation).await;
 }
 
 async fn run_conntrack_controller_worker(
     mut config_rx: watch::Receiver<Arc<ProxyConfig>>,
     stats: Arc<Stats>,
     shared: Arc<ProxySharedState>,
+    close_tx: mpsc::Sender<ConntrackCloseEvent>,
     mut close_rx: mpsc::Receiver<ConntrackCloseEvent>,
     cancellation: CancellationToken,
 ) {
@@ -108,6 +108,11 @@ async fn run_conntrack_controller_worker(
     let mut runtime_support = probe_runtime_support(cfg.server.conntrack_control.backend);
     let mut effective_enabled = effective_conntrack_enabled(&cfg, runtime_support);
 
+    if effective_enabled {
+        shared.set_conntrack_close_sender(close_tx.clone());
+    } else {
+        shared.disable_conntrack_close_sender();
+    }
     apply_runtime_state(
         stats.as_ref(),
         shared.as_ref(),
@@ -116,6 +121,12 @@ async fn run_conntrack_controller_worker(
         false,
     );
 
+    let mut sample_interval = tokio::time::interval_at(
+        tokio::time::Instant::now() + PRESSURE_SAMPLE_INTERVAL,
+        PRESSURE_SAMPLE_INTERVAL,
+    );
+    sample_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             _ = cancellation.cancelled() => break,
@@ -123,10 +134,29 @@ async fn run_conntrack_controller_worker(
                 if changed.is_err() {
                     break;
                 }
+                let was_enabled = effective_enabled;
                 cfg = config_rx.borrow_and_update().clone();
                 runtime_support = probe_runtime_support(cfg.server.conntrack_control.backend);
                 effective_enabled = effective_conntrack_enabled(&cfg, runtime_support);
                 delete_budget_tokens = cfg.server.conntrack_control.delete_budget_per_sec;
+                if effective_enabled {
+                    if !was_enabled {
+                        shared.set_conntrack_close_sender(close_tx.clone());
+                        pressure_state.prev_accept_timeout_total = stats.get_accept_permit_timeout_total();
+                        pressure_state.prev_me_queue_pressure_total = stats.get_me_c2me_send_full_total();
+                        sample_interval.reset();
+                    }
+                } else {
+                    if was_enabled {
+                        shared.disable_conntrack_close_sender();
+                    }
+                    if pressure_state.active {
+                        pressure_state.active = false;
+                        pressure_state.low_streak = 0;
+                        info!("Conntrack pressure mode deactivated (feature disabled)");
+                    }
+                    stats.set_conntrack_event_queue_depth(0);
+                }
                 apply_runtime_state(stats.as_ref(), shared.as_ref(), &cfg, runtime_support, pressure_state.active);
             }
             event = close_rx.recv() => {
@@ -162,10 +192,14 @@ async fn run_conntrack_controller_worker(
                     }
                 }
             }
-            _ = tokio::time::sleep(PRESSURE_SAMPLE_INTERVAL) => {
+            _ = sample_interval.tick(), if effective_enabled => {
                 delete_budget_tokens = cfg.server.conntrack_control.delete_budget_per_sec;
                 stats.set_conntrack_event_queue_depth(close_rx.len() as u64);
-                let sample = collect_pressure_sample(stats.as_ref(), &cfg, &mut pressure_state);
+                let fd_pct = tokio::task::spawn_blocking(fd_usage_pct)
+                    .await
+                    .ok()
+                    .flatten();
+                let sample = collect_pressure_sample(stats.as_ref(), &cfg, &mut pressure_state, fd_pct);
                 update_pressure_state(
                     stats.as_ref(),
                     shared.as_ref(),
@@ -220,6 +254,7 @@ fn collect_pressure_sample(
     stats: &Stats,
     cfg: &ProxyConfig,
     state: &mut PressureState,
+    fd_pct: Option<u8>,
 ) -> PressureSample {
     let current_connections = stats.get_current_connections_total();
     let conn_pct = if cfg.server.max_connections == 0 {
@@ -230,8 +265,6 @@ fn collect_pressure_sample(
                 .min(100) as u8,
         )
     };
-
-    let fd_pct = fd_usage_pct();
 
     let accept_total = stats.get_accept_permit_timeout_total();
     let accept_delta = accept_total.saturating_sub(state.prev_accept_timeout_total);
@@ -425,5 +458,36 @@ mod tests {
         assert!(!state.active);
         assert!(!shared.conntrack_pressure_active());
         assert!(!stats.get_conntrack_pressure_active());
+    }
+
+    #[tokio::test]
+    async fn disabled_controller_keeps_close_publisher_disabled() {
+        use crate::proxy::shared_state::ConntrackClosePublishResult;
+
+        let mut cfg = ProxyConfig::default();
+        cfg.server.conntrack_control.inline_conntrack_control = false;
+        let (_tx, rx) = watch::channel(Arc::new(cfg));
+        let stats = Arc::new(Stats::new());
+        let shared = ProxySharedState::new();
+        let cancel = CancellationToken::new();
+
+        let task = tokio::spawn(run_conntrack_controller(
+            rx,
+            Arc::clone(&stats),
+            Arc::clone(&shared),
+            cancel.clone(),
+        ));
+        tokio::task::yield_now().await;
+
+        let addr = "127.0.0.1:443".parse().unwrap();
+        let res = shared.publish_conntrack_close_event(ConntrackCloseEvent {
+            src: addr,
+            dst: addr,
+            reason: ConntrackCloseReason::Timeout,
+        });
+        assert_eq!(res, ConntrackClosePublishResult::Disabled);
+
+        cancel.cancel();
+        task.await.unwrap();
     }
 }

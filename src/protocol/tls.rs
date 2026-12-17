@@ -65,7 +65,9 @@ use super::constants::*;
 use crate::crypto::{SecureRandom, sha256_hmac};
 #[cfg(test)]
 use crate::error::ProxyError;
+use hmac::{Hmac, Mac};
 use ml_kem::{B32, EncapsulationKey as MlKemEncapsulationKey, Key as MlKemKey, MlKem768};
+use sha2::Sha256;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
@@ -294,7 +296,7 @@ impl ServerHelloBuilder {
         let Ok(session_id_len) = u8::try_from(self.session_id.len()) else {
             return Vec::new();
         };
-        let extensions = self.extensions.extensions.clone();
+        let extensions = self.extensions.as_bytes();
         let Ok(extensions_len) = u16::try_from(extensions.len()) else {
             return Vec::new();
         };
@@ -342,7 +344,7 @@ impl ServerHelloBuilder {
         message.extend_from_slice(&extensions_len.to_be_bytes());
 
         // Extensions data
-        message.extend_from_slice(&extensions);
+        message.extend_from_slice(extensions);
 
         message
     }
@@ -753,63 +755,65 @@ pub(crate) fn build_server_hello_with_cipher(
 
     // Build first encrypted flight mimic as opaque ApplicationData bytes.
     // ALPN belongs inside encrypted EncryptedExtensions in real TLS 1.3.
-    let mut fake_cert = Vec::with_capacity(fake_cert_len);
     let _ = alpn;
-    if fake_cert.len() < fake_cert_len {
-        fake_cert.extend_from_slice(&rng.bytes(fake_cert_len - fake_cert.len()));
-    } else if fake_cert.len() > fake_cert_len {
-        fake_cert.truncate(fake_cert_len);
+
+    // Pre-roll optional NewSessionTicket lengths so the full response is built
+    // in a single allocation without intermediate record buffers.
+    let ticket_count = usize::from(new_session_tickets.min(4));
+    let mut ticket_lens = [0usize; 4];
+    let mut tickets_total_len = 0usize;
+    for slot in &mut ticket_lens[..ticket_count] {
+        let ticket_len = rng.range(48) + 48;
+        *slot = ticket_len;
+        tickets_total_len += 5 + ticket_len;
     }
 
-    let mut app_data_record = Vec::with_capacity(5 + fake_cert_len);
-    app_data_record.push(TLS_RECORD_APPLICATION);
-    app_data_record.extend_from_slice(&TLS_VERSION);
-    app_data_record.extend_from_slice(&(fake_cert_len as u16).to_be_bytes());
-    // Fill ApplicationData with fully random bytes of desired length to avoid
-    // deterministic DPI fingerprints (fixed inner content type markers).
-    app_data_record.extend_from_slice(&fake_cert);
-
-    // Build optional NewSessionTicket records (TLS 1.3 handshake messages are encrypted;
-    // here we mimic with opaque ApplicationData records of plausible size).
-    let mut tickets = Vec::new();
-    let ticket_count = new_session_tickets.min(4);
-    if ticket_count > 0 {
-        for _ in 0..ticket_count {
-            let ticket_len: usize = rng.range(48) + 48;
-            let mut record = Vec::with_capacity(5 + ticket_len);
-            record.push(TLS_RECORD_APPLICATION);
-            record.extend_from_slice(&TLS_VERSION);
-            record.extend_from_slice(&(ticket_len as u16).to_be_bytes());
-            record.extend_from_slice(&rng.bytes(ticket_len));
-            tickets.push(record);
-        }
-    }
-
-    // Combine all records
+    // Combine all records directly into one buffer.
     let mut response = Vec::with_capacity(
-        server_hello.len()
-            + change_cipher_spec.len()
-            + app_data_record.len()
-            + tickets.iter().map(|r| r.len()).sum::<usize>(),
+        server_hello.len() + change_cipher_spec.len() + 5 + fake_cert_len + tickets_total_len,
     );
     response.extend_from_slice(&server_hello);
     response.extend_from_slice(&change_cipher_spec);
-    response.extend_from_slice(&app_data_record);
-    for t in &tickets {
-        response.extend_from_slice(t);
+
+    response.push(TLS_RECORD_APPLICATION);
+    response.extend_from_slice(&TLS_VERSION);
+    response.extend_from_slice(&(fake_cert_len as u16).to_be_bytes());
+    let app_data_start = response.len();
+    response.resize(app_data_start + fake_cert_len, 0);
+    // Fill ApplicationData with fully random bytes of desired length to avoid
+    // deterministic DPI fingerprints (fixed inner content type markers).
+    rng.fill(&mut response[app_data_start..]);
+
+    // Build optional NewSessionTicket records (TLS 1.3 handshake messages are encrypted;
+    // here we mimic with opaque ApplicationData records of plausible size).
+    for &ticket_len in &ticket_lens[..ticket_count] {
+        response.push(TLS_RECORD_APPLICATION);
+        response.extend_from_slice(&TLS_VERSION);
+        response.extend_from_slice(&(ticket_len as u16).to_be_bytes());
+        let ticket_start = response.len();
+        response.resize(ticket_start + ticket_len, 0);
+        rng.fill(&mut response[ticket_start..]);
     }
 
-    // Compute HMAC for the response
-    let mut hmac_input = Vec::with_capacity(TLS_DIGEST_LEN + response.len());
-    hmac_input.extend_from_slice(client_digest);
-    hmac_input.extend_from_slice(&response);
-    let response_digest = sha256_hmac(secret, &hmac_input);
+    // Stream HMAC directly over (client_digest || response) without an extra copy.
+    let response_digest = sha256_hmac_two(secret, client_digest, &response);
 
     // Insert computed digest into ServerHello
     // Position: record header (5) + message type (1) + length (3) + version (2) = 11
     response[TLS_DIGEST_POS..TLS_DIGEST_POS + TLS_DIGEST_LEN].copy_from_slice(&response_digest);
 
     response
+}
+
+fn sha256_hmac_two(key: &[u8], first: &[u8], second: &[u8]) -> [u8; 32] {
+    match Hmac::<Sha256>::new_from_slice(key) {
+        Ok(mut mac) => {
+            mac.update(first);
+            mac.update(second);
+            mac.finalize().into_bytes().into()
+        }
+        Err(_) => [0u8; 32],
+    }
 }
 
 /// Extract SNI (server_name) from a TLS ClientHello.

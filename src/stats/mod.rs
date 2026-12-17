@@ -133,6 +133,19 @@ impl Drop for RouteCutoverParkLease {
 
 // ============= Stats =============
 
+#[repr(align(64))]
+#[derive(Default)]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 #[derive(Default)]
 pub struct Stats {
     connects_all: AtomicU64,
@@ -352,10 +365,10 @@ pub struct Stats {
     flow_wait_middle_rate_limit_cancelled_total: AtomicU64,
     flow_wait_middle_rate_limit_ms_total: AtomicU64,
     session_drop_fallback_total: AtomicU64,
-    telemetry_core_enabled: AtomicBool,
-    telemetry_user_enabled: AtomicBool,
-    telemetry_me_level: AtomicU8,
-    cached_epoch_secs: AtomicU64,
+    telemetry_core_enabled: CachePadded<AtomicBool>,
+    telemetry_user_enabled: CachePadded<AtomicBool>,
+    telemetry_me_level: CachePadded<AtomicU8>,
+    cached_epoch_secs: CachePadded<AtomicU64>,
     tls_fingerprints: tls_fingerprints::TlsFingerprintCollector,
     user_stats: DashMap<String, Arc<UserStats>>,
     quota_store: Arc<QuotaStore>,
@@ -364,6 +377,7 @@ pub struct Stats {
     start_time: parking_lot::RwLock<Option<Instant>>,
 }
 
+#[repr(align(64))]
 #[derive(Default)]
 pub struct UserStats {
     pub connects: AtomicU64,
@@ -464,6 +478,9 @@ impl Stats {
         Arc::clone(&self.connection_authority)
     }
 }
+
+static_assertions::const_assert!(std::mem::align_of::<UserStats>() >= 64);
+static_assertions::const_assert!(std::mem::align_of::<CachePadded<AtomicBool>>() >= 64);
 
 #[cfg(test)]
 mod tests;

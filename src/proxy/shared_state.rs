@@ -101,6 +101,7 @@ pub(crate) struct ProxySharedState {
     pub(crate) direct_buffer_budget: Arc<DirectBufferBudget>,
     user_admission: Arc<UserAdmissionAuthority>,
     pub(crate) conntrack_pressure_active: AtomicBool,
+    pub(crate) conntrack_close_enabled: AtomicBool,
     pub(crate) conntrack_close_tx: Mutex<Option<mpsc::Sender<ConntrackCloseEvent>>>,
     masking_fallback_permits: Arc<Semaphore>,
 }
@@ -188,6 +189,7 @@ impl ProxySharedState {
             direct_buffer_budget,
             user_admission,
             conntrack_pressure_active: AtomicBool::new(false),
+            conntrack_close_enabled: AtomicBool::new(false),
             conntrack_close_tx: Mutex::new(None),
             masking_fallback_permits: Arc::new(Semaphore::new(MASKING_FALLBACK_MAX_CONCURRENT)),
         })
@@ -348,9 +350,11 @@ impl ProxySharedState {
                 self.conntrack_close_tx.clear_poison();
             }
         }
+        self.conntrack_close_enabled.store(true, Ordering::Release);
     }
 
     pub(crate) fn disable_conntrack_close_sender(&self) {
+        self.conntrack_close_enabled.store(false, Ordering::Release);
         match self.conntrack_close_tx.lock() {
             Ok(mut guard) => {
                 *guard = None;
@@ -367,6 +371,9 @@ impl ProxySharedState {
         &self,
         event: ConntrackCloseEvent,
     ) -> ConntrackClosePublishResult {
+        if !self.conntrack_close_enabled.load(Ordering::Acquire) {
+            return ConntrackClosePublishResult::Disabled;
+        }
         let tx = match self.conntrack_close_tx.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => {
@@ -526,5 +533,35 @@ mod tests {
         for registration in register.join().unwrap().into_iter().flatten() {
             assert!(registration.token().is_cancelled());
         }
+    }
+
+    #[test]
+    fn conntrack_close_publish_fast_path_tracks_enable_and_disable() {
+        let shared = ProxySharedState::new();
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let event = ConntrackCloseEvent {
+            src: addr,
+            dst: addr,
+            reason: ConntrackCloseReason::Timeout,
+        };
+
+        assert_eq!(
+            shared.publish_conntrack_close_event(event),
+            ConntrackClosePublishResult::Disabled
+        );
+
+        let (tx, mut rx) = mpsc::channel(4);
+        shared.set_conntrack_close_sender(tx);
+        assert_eq!(
+            shared.publish_conntrack_close_event(event),
+            ConntrackClosePublishResult::Sent
+        );
+        assert!(rx.try_recv().is_ok());
+
+        shared.disable_conntrack_close_sender();
+        assert_eq!(
+            shared.publish_conntrack_close_event(event),
+            ConntrackClosePublishResult::Disabled
+        );
     }
 }

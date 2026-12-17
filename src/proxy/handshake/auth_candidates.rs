@@ -196,10 +196,11 @@ pub(super) fn validate_mtproto_secret_candidate(
     is_tls: bool,
     mode_policy: MtprotoModePolicy,
 ) -> Option<MtprotoCandidateValidation> {
-    let mut dec_key_input = Zeroizing::new(Vec::with_capacity(PREKEY_LEN + secret.len()));
-    dec_key_input.extend_from_slice(dec_prekey);
-    dec_key_input.extend_from_slice(secret);
+    let mut dec_key_input = [0u8; PREKEY_LEN + ACCESS_SECRET_BYTES];
+    dec_key_input[..PREKEY_LEN].copy_from_slice(dec_prekey);
+    dec_key_input[PREKEY_LEN..].copy_from_slice(secret);
     let dec_key = Zeroizing::new(sha256(&dec_key_input));
+    zeroize::Zeroize::zeroize(&mut dec_key_input);
 
     let mut decryptor = AesCtr::new(&dec_key, dec_iv);
     let mut decrypted = *handshake;
@@ -218,10 +219,11 @@ pub(super) fn validate_mtproto_secret_candidate(
 
     let dc_idx = i16::from_le_bytes([decrypted[DC_IDX_POS], decrypted[DC_IDX_POS + 1]]);
 
-    let mut enc_key_input = Zeroizing::new(Vec::with_capacity(PREKEY_LEN + secret.len()));
-    enc_key_input.extend_from_slice(enc_prekey);
-    enc_key_input.extend_from_slice(secret);
+    let mut enc_key_input = [0u8; PREKEY_LEN + ACCESS_SECRET_BYTES];
+    enc_key_input[..PREKEY_LEN].copy_from_slice(enc_prekey);
+    enc_key_input[PREKEY_LEN..].copy_from_slice(secret);
     let enc_key = Zeroizing::new(sha256(&enc_key_input));
+    zeroize::Zeroize::zeroize(&mut enc_key_input);
 
     let encryptor = AesCtr::new(&enc_key, enc_iv);
 
