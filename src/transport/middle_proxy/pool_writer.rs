@@ -102,6 +102,8 @@ const ME_IDLE_KEEPALIVE_MAX_SECS: u64 = 5;
 const ME_RPC_PROXY_REQ_RESPONSE_WAIT_MS: u64 = 700;
 const ME_PING_TRACKER_CLEANUP_EVERY: u32 = 32;
 const ME_SERVICE_SIGNAL_SEND_TIMEOUT_MS: u64 = 50;
+const WRITER_BATCH_MAX_COMMANDS: usize = 32;
+const WRITER_BATCH_MAX_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 enum WriterTeardownMode {
@@ -131,33 +133,84 @@ async fn writer_command_loop(
     mut rpc_writer: RpcWriter,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let mut inflight_permits = Vec::with_capacity(WRITER_BATCH_MAX_COMMANDS);
+    let mut inflight_c2me_permits = Vec::with_capacity(WRITER_BATCH_MAX_COMMANDS);
+
     loop {
-        tokio::select! {
+        let first = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Ok(()),
-            cmd = rx.recv() => {
-                match cmd {
-                    Some(WriterCommand::Data {
-                        payload,
-                        _permit,
-                        mut writer_permit,
-                    }) => {
-                        writer_permit.mark_inflight();
-                        rpc_writer.send(&payload).await?;
+            cmd = rx.recv() => cmd,
+        };
+        let Some(first) = first else {
+            return Ok(());
+        };
+
+        rpc_writer.clear_batch();
+        let mut flush_socket = false;
+        let mut close_after_flush = false;
+        let mut batch_commands = 0usize;
+        let mut next_cmd = Some(first);
+
+        while let Some(cmd) = next_cmd.take() {
+            match cmd {
+                WriterCommand::Data {
+                    payload,
+                    _permit,
+                    mut writer_permit,
+                } => {
+                    writer_permit.mark_inflight();
+                    rpc_writer.append_payload(&payload);
+                    inflight_permits.push(writer_permit);
+                    if let Some(permit) = _permit {
+                        inflight_c2me_permits.push(permit);
                     }
-                    Some(WriterCommand::DataAndFlush(payload)) => {
-                        rpc_writer.send_and_flush(&payload).await?;
-                    }
-                    Some(WriterCommand::ProxyReq(mut command)) => {
-                        command.writer_permit.mark_inflight();
-                        rpc_writer.send_proxy_req(&command).await?;
-                    }
-                    Some(WriterCommand::ControlAndFlush(payload)) => {
-                        rpc_writer.send_and_flush(&payload).await?;
-                    }
-                    Some(WriterCommand::Close) | None => return Ok(()),
+                }
+                WriterCommand::DataAndFlush(payload) => {
+                    rpc_writer.append_payload(&payload);
+                    flush_socket = true;
+                }
+                WriterCommand::ProxyReq(mut command) => {
+                    command.writer_permit.mark_inflight();
+                    rpc_writer.append_proxy_req(&command);
+                    inflight_permits.push(command.writer_permit);
+                    inflight_c2me_permits.push(command._permit);
+                }
+                WriterCommand::ControlAndFlush(payload) => {
+                    rpc_writer.append_payload(&payload);
+                    flush_socket = true;
+                }
+                WriterCommand::Close => {
+                    close_after_flush = true;
+                    break;
                 }
             }
+
+            batch_commands += 1;
+            if batch_commands >= WRITER_BATCH_MAX_COMMANDS
+                || rpc_writer.batch_len() >= WRITER_BATCH_MAX_BYTES
+            {
+                break;
+            }
+
+            match rx.try_recv() {
+                Ok(cmd) => next_cmd = Some(cmd),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    close_after_flush = true;
+                    break;
+                }
+            }
+        }
+
+        if rpc_writer.batch_len() > 0 {
+            rpc_writer.flush_batch(flush_socket).await?;
+        }
+        inflight_permits.clear();
+        inflight_c2me_permits.clear();
+
+        if close_after_flush {
+            return Ok(());
         }
     }
 }
@@ -399,5 +452,233 @@ async fn rpc_proxy_req_signal_loop(
 
         stats_signal.increment_me_rpc_proxy_req_signal_close_sent_total();
         conn_lease.unregister().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use bytes::Bytes;
+    use socket2::SockRef;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::crypto::{AesCbcDecryptor, AesCbcEncryptor};
+    use crate::protocol::constants::{RPC_FLAG_EXTMODE2, RPC_FLAG_INTERMEDIATE, RPC_FLAG_MAGIC};
+    use crate::stats::Stats;
+    use crate::stream::BufferPool;
+    use crate::transport::middle_proxy::codec::{
+        ProxyReqCommand, RpcChecksumMode, WriterBytePermit, rpc_crc,
+    };
+
+    #[tokio::test]
+    async fn writer_command_loop_coalesces_mixed_batch_into_single_encrypted_write_and_releases_permits()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut peer = accept_task.await.unwrap();
+        let (_rd, wr) = client.into_split();
+
+        let key = [0x33u8; 32];
+        let iv = [0x77u8; 16];
+        let crc_mode = RpcChecksumMode::Crc32c;
+        let rpc_writer = RpcWriter {
+            writer: wr,
+            cipher: AesCbcEncryptor::new(&key, &iv),
+            seq_no: 0,
+            crc_mode,
+            frame_buf: Vec::new(),
+        };
+
+        let stats = Arc::new(Stats::default());
+        let writer_budget = Arc::new(Semaphore::new(4));
+        let c2me_budget = Arc::new(Semaphore::new(4));
+        let buf_pool = Arc::new(BufferPool::with_config(256, 4));
+        let (tx, rx) = mpsc::channel(8);
+
+        let data_payload = Bytes::from_static(&[0x11u8; 12]);
+        let conn_id = 0x1122_3344_5566_7788u64;
+        let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345);
+        let our_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let proto_flags = RPC_FLAG_MAGIC | RPC_FLAG_EXTMODE2 | RPC_FLAG_INTERMEDIATE;
+        let mut proxy_payload = buf_pool.get();
+        proxy_payload.extend_from_slice(b"ABCD");
+        let control_payload = build_control_payload(RPC_PING_U32, 0xCAFE_BABEu64);
+
+        tx.send(WriterCommand::Data {
+            payload: data_payload.clone(),
+            _permit: Some(c2me_budget.clone().try_acquire_owned().unwrap()),
+            writer_permit: WriterBytePermit::new(
+                writer_budget.clone().try_acquire_owned().unwrap(),
+                16 * 1024,
+                stats.clone(),
+            ),
+        })
+        .await
+        .unwrap();
+        tx.send(WriterCommand::ProxyReq(ProxyReqCommand {
+            conn_id,
+            client_addr,
+            our_addr,
+            proto_flags,
+            proxy_tag: None,
+            payload: proxy_payload,
+            _permit: c2me_budget.clone().try_acquire_owned().unwrap(),
+            writer_permit: WriterBytePermit::new(
+                writer_budget.clone().try_acquire_owned().unwrap(),
+                16 * 1024,
+                stats.clone(),
+            ),
+        }))
+        .await
+        .unwrap();
+        tx.send(WriterCommand::ControlAndFlush(control_payload))
+            .await
+            .unwrap();
+        tx.send(WriterCommand::Close).await.unwrap();
+
+        assert_eq!(
+            stats.get_me_writer_byte_budget_queued_bytes_gauge(),
+            32 * 1024
+        );
+        assert_eq!(stats.get_me_writer_byte_budget_inflight_bytes_gauge(), 0);
+        assert_eq!(writer_budget.available_permits(), 2);
+        assert_eq!(c2me_budget.available_permits(), 2);
+
+        writer_command_loop(rx, rpc_writer, CancellationToken::new())
+            .await
+            .expect("coalesced batch write should succeed");
+
+        assert_eq!(stats.get_me_writer_byte_budget_queued_bytes_gauge(), 0);
+        assert_eq!(stats.get_me_writer_byte_budget_inflight_bytes_gauge(), 0);
+        assert_eq!(writer_budget.available_permits(), 4);
+        assert_eq!(c2me_budget.available_permits(), 4);
+
+        // 24B (Data) + 72B (ProxyReq) + 24B (ControlAndFlush) = 120B, padded once to 128B.
+        // Separate per-frame padding would emit 32 + 80 + 32 = 144B across 3 writes.
+        let mut wire = vec![0u8; 256];
+        let n = peer.read(&mut wire).await.unwrap();
+        assert_eq!(n, 128, "expected single coalesced 128-byte encrypted batch");
+        assert_eq!(
+            peer.read(&mut [0u8; 1]).await.unwrap(),
+            0,
+            "expected EOF after Close"
+        );
+        wire.truncate(n);
+
+        AesCbcDecryptor::new(&key, &iv)
+            .decrypt_in_place(&mut wire)
+            .unwrap();
+
+        let expected_proxy_payload =
+            build_proxy_req_payload(conn_id, client_addr, our_addr, b"ABCD", None, proto_flags);
+        let expected_payloads: [&[u8]; 3] = [
+            data_payload.as_ref(),
+            expected_proxy_payload.as_ref(),
+            &control_payload,
+        ];
+
+        let mut offset = 0usize;
+        for (expected_seq, expected_payload) in expected_payloads.iter().enumerate() {
+            let fl = u32::from_le_bytes(wire[offset..offset + 4].try_into().unwrap()) as usize;
+            let frame = &wire[offset..offset + fl];
+            let seq = i32::from_le_bytes(frame[4..8].try_into().unwrap());
+            let crc_offset = fl - 4;
+            let wire_crc = u32::from_le_bytes(frame[crc_offset..fl].try_into().unwrap());
+            assert_eq!(seq, expected_seq as i32);
+            assert_eq!(wire_crc, rpc_crc(crc_mode, &frame[..crc_offset]));
+            assert_eq!(&frame[8..crc_offset], *expected_payload);
+            offset += fl;
+        }
+        assert_eq!(offset, 120);
+        assert_eq!(
+            &wire[120..128],
+            &[0x04, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[tokio::test]
+    async fn writer_command_loop_releases_writer_byte_permits_and_gauges_on_write_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let peer = accept_task.await.unwrap();
+        let (mut rd, wr) = client.into_split();
+
+        // Force an immediate TCP RST so the kernel transitions the client socket to closed.
+        SockRef::from(&peer)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(peer);
+        let _ = rd.read(&mut [0u8; 1]).await;
+
+        let rpc_writer = RpcWriter {
+            writer: wr,
+            cipher: AesCbcEncryptor::new(&[0x44u8; 32], &[0x88u8; 16]),
+            seq_no: 0,
+            crc_mode: RpcChecksumMode::Crc32,
+            frame_buf: Vec::new(),
+        };
+
+        let stats = Arc::new(Stats::default());
+        let writer_budget = Arc::new(Semaphore::new(4));
+        let c2me_budget = Arc::new(Semaphore::new(4));
+        let buf_pool = Arc::new(BufferPool::with_config(256, 4));
+        let (tx, rx) = mpsc::channel(8);
+
+        let mut proxy_payload = buf_pool.get();
+        proxy_payload.extend_from_slice(b"EFGH");
+
+        tx.send(WriterCommand::Data {
+            payload: Bytes::from_static(&[0x22u8; 12]),
+            _permit: Some(c2me_budget.clone().try_acquire_owned().unwrap()),
+            writer_permit: WriterBytePermit::new(
+                writer_budget.clone().try_acquire_owned().unwrap(),
+                16 * 1024,
+                stats.clone(),
+            ),
+        })
+        .await
+        .unwrap();
+        tx.send(WriterCommand::ProxyReq(ProxyReqCommand {
+            conn_id: 99,
+            client_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 23456),
+            our_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+            proto_flags: RPC_FLAG_MAGIC | RPC_FLAG_EXTMODE2 | RPC_FLAG_INTERMEDIATE,
+            proxy_tag: None,
+            payload: proxy_payload,
+            _permit: c2me_budget.clone().try_acquire_owned().unwrap(),
+            writer_permit: WriterBytePermit::new(
+                writer_budget.clone().try_acquire_owned().unwrap(),
+                16 * 1024,
+                stats.clone(),
+            ),
+        }))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            stats.get_me_writer_byte_budget_queued_bytes_gauge(),
+            32 * 1024
+        );
+        assert_eq!(stats.get_me_writer_byte_budget_inflight_bytes_gauge(), 0);
+
+        let err = writer_command_loop(rx, rpc_writer, CancellationToken::new())
+            .await
+            .expect_err("batch write to reset peer must fail");
+        assert!(
+            matches!(err, ProxyError::Io(_)),
+            "expected ProxyError::Io, got {err:?}"
+        );
+        assert_eq!(stats.get_me_writer_byte_budget_queued_bytes_gauge(), 0);
+        assert_eq!(stats.get_me_writer_byte_budget_inflight_bytes_gauge(), 0);
+        assert_eq!(writer_budget.available_permits(), 4);
+        assert_eq!(c2me_budget.available_permits(), 4);
     }
 }

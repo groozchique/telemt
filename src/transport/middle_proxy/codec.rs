@@ -142,14 +142,24 @@ fn build_rpc_frame_into(
     payload: &[u8],
     crc_mode: RpcChecksumMode,
 ) {
-    let total_len = 4 + 4 + payload.len() + 4;
     frame.clear();
-    frame.reserve_exact(total_len + 15);
+    append_rpc_frame_into(frame, seq_no, payload, crc_mode);
+}
+
+fn append_rpc_frame_into(
+    frame: &mut Vec<u8>,
+    seq_no: i32,
+    payload: &[u8],
+    crc_mode: RpcChecksumMode,
+) {
+    let start = frame.len();
+    let total_len = 4 + 4 + payload.len() + 4;
+    frame.reserve(total_len + 15);
     let total_len = total_len as u32;
     frame.extend_from_slice(&total_len.to_le_bytes());
     frame.extend_from_slice(&seq_no.to_le_bytes());
     frame.extend_from_slice(payload);
-    let c = rpc_crc(crc_mode, &frame);
+    let c = rpc_crc(crc_mode, &frame[start..]);
     frame.extend_from_slice(&c.to_le_bytes());
 }
 
@@ -313,7 +323,7 @@ pub(crate) fn cbc_decrypt_inplace(
 }
 
 pub(crate) struct RpcWriter {
-    pub(crate) writer: tokio::io::WriteHalf<tokio::net::TcpStream>,
+    pub(crate) writer: tokio::net::tcp::OwnedWriteHalf,
     pub(crate) cipher: AesCbcEncryptor,
     pub(crate) seq_no: i32,
     pub(crate) crc_mode: RpcChecksumMode,
@@ -321,21 +331,32 @@ pub(crate) struct RpcWriter {
 }
 
 impl RpcWriter {
-    pub(crate) async fn send(&mut self, payload: &[u8]) -> Result<()> {
-        build_rpc_frame_into(&mut self.frame_buf, self.seq_no, payload, self.crc_mode);
-        self.seq_no = self.seq_no.wrapping_add(1);
-        self.encrypt_and_write_frame().await
+    /// Clears the pending batch buffer and shrinks it only if capacity grew past the retain threshold.
+    pub(crate) fn clear_batch(&mut self) {
+        self.frame_buf.clear();
+        if self.frame_buf.capacity() > RPC_WRITER_FRAME_BUF_SHRINK_THRESHOLD {
+            self.frame_buf.shrink_to(RPC_WRITER_FRAME_BUF_RETAIN);
+        }
     }
 
-    pub(crate) async fn send_proxy_req(&mut self, command: &ProxyReqCommand) -> Result<()> {
+    pub(crate) fn batch_len(&self) -> usize {
+        self.frame_buf.len()
+    }
+
+    pub(crate) fn append_payload(&mut self, payload: &[u8]) {
+        append_rpc_frame_into(&mut self.frame_buf, self.seq_no, payload, self.crc_mode);
+        self.seq_no = self.seq_no.wrapping_add(1);
+    }
+
+    pub(crate) fn append_proxy_req(&mut self, command: &ProxyReqCommand) {
+        let start = self.frame_buf.len();
         let payload_len = proxy_req_payload_len(
             command.payload.len(),
             command.proxy_tag.as_ref().map(|tag| tag.as_slice()),
             command.proto_flags,
         );
         let total_len = 4 + 4 + payload_len + 4;
-        self.frame_buf.clear();
-        self.frame_buf.reserve_exact(total_len + 15);
+        self.frame_buf.reserve(total_len + 15);
         self.frame_buf
             .extend_from_slice(&(total_len as u32).to_le_bytes());
         self.frame_buf.extend_from_slice(&self.seq_no.to_le_bytes());
@@ -348,34 +369,58 @@ impl RpcWriter {
             command.proxy_tag.as_ref().map(|tag| tag.as_slice()),
             command.proto_flags,
         );
-        let c = rpc_crc(self.crc_mode, &self.frame_buf);
+        let c = rpc_crc(self.crc_mode, &self.frame_buf[start..]);
         self.frame_buf.extend_from_slice(&c.to_le_bytes());
         self.seq_no = self.seq_no.wrapping_add(1);
-        self.encrypt_and_write_frame().await
     }
 
-    async fn encrypt_and_write_frame(&mut self) -> Result<()> {
+    /// Pads the coalesced batch to 16 bytes, encrypts it in place, and writes it in one socket write.
+    pub(crate) async fn flush_batch(&mut self, flush_socket: bool) -> Result<()> {
+        if self.frame_buf.is_empty() {
+            return Ok(());
+        }
+
+        // Every ME RPC frame is 4-byte aligned, so trailing 0x04000000 skip-padding
+        // words align the full batch to the 16-byte AES-CBC block boundary.
         let pad = (16 - (self.frame_buf.len() % 16)) % 16;
         let pad_pattern: [u8; 4] = [0x04, 0x00, 0x00, 0x00];
         for i in 0..pad {
             self.frame_buf.push(pad_pattern[i % 4]);
         }
 
-        self.cipher
-            .encrypt_in_place(&mut self.frame_buf)
-            .map_err(|e| ProxyError::Crypto(format!("{e}")))?;
+        if let Err(e) = self.cipher.encrypt_in_place(&mut self.frame_buf) {
+            self.clear_batch();
+            return Err(ProxyError::Crypto(format!("{e}")));
+        }
 
         let write_result = self.writer.write_all(&self.frame_buf).await;
-        if self.frame_buf.capacity() > RPC_WRITER_FRAME_BUF_SHRINK_THRESHOLD {
-            self.frame_buf.clear();
-            self.frame_buf.shrink_to(RPC_WRITER_FRAME_BUF_RETAIN);
+        self.clear_batch();
+        write_result.map_err(ProxyError::Io)?;
+        if flush_socket {
+            self.writer.flush().await.map_err(ProxyError::Io)?;
         }
-        write_result.map_err(ProxyError::Io)
+        Ok(())
     }
 
+    #[allow(dead_code)]
+    pub(crate) async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        self.clear_batch();
+        self.append_payload(payload);
+        self.flush_batch(false).await
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn send_proxy_req(&mut self, command: &ProxyReqCommand) -> Result<()> {
+        self.clear_batch();
+        self.append_proxy_req(command);
+        self.flush_batch(false).await
+    }
+
+    #[allow(dead_code)]
     pub(crate) async fn send_and_flush(&mut self, payload: &[u8]) -> Result<()> {
-        self.send(payload).await?;
-        self.writer.flush().await.map_err(ProxyError::Io)
+        self.clear_batch();
+        self.append_payload(payload);
+        self.flush_batch(true).await
     }
 }
 

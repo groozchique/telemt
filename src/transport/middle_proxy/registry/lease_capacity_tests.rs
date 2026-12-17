@@ -40,7 +40,6 @@ async fn finite_cleanup_capacity_waits_until_dropped_route_is_received() {
         lease.unregister().await;
     }
     assert!(registry.routing.map.is_empty());
-    assert!(registry.routing.byte_budget.is_empty());
     assert_eq!(registry.cleanup_tx.capacity(), 128);
 }
 

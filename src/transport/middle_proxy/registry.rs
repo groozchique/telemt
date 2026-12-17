@@ -67,9 +67,14 @@ pub(super) struct WriterActivitySnapshot {
     pub active_sessions_by_target_dc: HashMap<i16, usize>,
 }
 
+#[derive(Clone)]
+struct RouteEntry {
+    tx: mpsc::Sender<MeResponse>,
+    byte_budget: Arc<Semaphore>,
+}
+
 struct RoutingTable {
-    map: DashMap<u64, mpsc::Sender<MeResponse>>,
-    byte_budget: DashMap<u64, Arc<Semaphore>>,
+    map: DashMap<u64, RouteEntry>,
 }
 
 struct WriterTable {
@@ -214,7 +219,6 @@ impl ConnRegistry {
         Self {
             routing: RoutingTable {
                 map: DashMap::new(),
-                byte_budget: DashMap::new(),
             },
             writers: WriterTable {
                 map: DashMap::new(),
@@ -318,17 +322,18 @@ impl ConnRegistry {
     fn register_route(&self) -> (u64, mpsc::Receiver<MeResponse>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(self.route_channel_capacity);
-        self.routing.map.insert(id, tx);
-        self.routing.byte_budget.insert(
+        self.routing.map.insert(
             id,
-            Arc::new(Semaphore::new(self.route_byte_permits_per_conn)),
+            RouteEntry {
+                tx,
+                byte_budget: Arc::new(Semaphore::new(self.route_byte_permits_per_conn)),
+            },
         );
         (id, rx)
     }
 
     fn remove_route_now(&self, id: u64) {
         self.routing.map.remove(&id);
-        self.routing.byte_budget.remove(&id);
         self.hot_binding.map.remove(&id);
     }
 }

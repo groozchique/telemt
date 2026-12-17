@@ -74,7 +74,6 @@ impl ConnRegistry {
     /// Unregister connection, returning associated writer_id if any.
     pub async fn unregister(&self, id: u64) -> Option<u64> {
         self.routing.map.remove(&id);
-        self.routing.byte_budget.remove(&id);
         self.hot_binding.map.remove(&id);
         let mut binding = self.binding.inner.lock().await;
         let previous_meta = binding.meta.remove(&id);
@@ -95,8 +94,7 @@ impl ConnRegistry {
     }
 
     async fn attach_route_byte_permit(
-        &self,
-        id: u64,
+        semaphore: &Arc<tokio::sync::Semaphore>,
         resp: MeResponse,
         timeout_ms: Option<u64>,
     ) -> std::result::Result<MeResponse, RouteResult> {
@@ -117,21 +115,13 @@ impl ConnRegistry {
             });
         }
 
-        let Some(semaphore) = self
-            .routing
-            .byte_budget
-            .get(&id)
-            .map(|entry| entry.value().clone())
-        else {
-            return Err(RouteResult::NoConn);
-        };
         let permits = Self::route_data_permits(data.len());
         let permit = match timeout_ms {
-            Some(0) => semaphore
+            Some(0) => Arc::clone(semaphore)
                 .try_acquire_many_owned(permits)
                 .map_err(|_| RouteResult::QueueFullHigh)?,
             Some(timeout_ms) => {
-                let acquire = semaphore.acquire_many_owned(permits);
+                let acquire = Arc::clone(semaphore).acquire_many_owned(permits);
                 match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), acquire).await
                 {
                     Ok(Ok(permit)) => permit,
@@ -139,7 +129,7 @@ impl ConnRegistry {
                     Err(_) => return Err(RouteResult::QueueFullHigh),
                 }
             }
-            None => semaphore
+            None => Arc::clone(semaphore)
                 .acquire_many_owned(permits)
                 .await
                 .map_err(|_| RouteResult::ChannelClosed)?,
@@ -154,9 +144,7 @@ impl ConnRegistry {
 
     #[allow(dead_code)]
     pub async fn route(&self, id: u64, resp: MeResponse) -> RouteResult {
-        let tx = self.routing.map.get(&id).map(|entry| entry.value().clone());
-
-        let Some(tx) = tx else {
+        let Some(entry) = self.routing.map.get(&id).map(|entry| entry.value().clone()) else {
             return RouteResult::NoConn;
         };
 
@@ -164,15 +152,15 @@ impl ConnRegistry {
             .route_backpressure_base_timeout_ms
             .load(Ordering::Relaxed)
             .max(1);
-        let resp = match self
-            .attach_route_byte_permit(id, resp, Some(base_timeout_ms))
-            .await
-        {
-            Ok(resp) => resp,
-            Err(result) => return result,
-        };
+        let resp =
+            match Self::attach_route_byte_permit(&entry.byte_budget, resp, Some(base_timeout_ms))
+                .await
+            {
+                Ok(resp) => resp,
+                Err(result) => return result,
+            };
 
-        match tx.try_send(resp) {
+        match entry.tx.try_send(resp) {
             Ok(()) => RouteResult::Routed,
             Err(TrySendError::Closed(_)) => RouteResult::ChannelClosed,
             Err(TrySendError::Full(resp)) => {
@@ -185,7 +173,9 @@ impl ConnRegistry {
                     .route_backpressure_high_watermark_pct
                     .load(Ordering::Relaxed)
                     .clamp(1, 100);
-                let used = self.route_channel_capacity.saturating_sub(tx.capacity());
+                let used = self
+                    .route_channel_capacity
+                    .saturating_sub(entry.tx.capacity());
                 let used_pct = if self.route_channel_capacity == 0 {
                     100
                 } else {
@@ -199,7 +189,7 @@ impl ConnRegistry {
                 };
                 let timeout_dur = Duration::from_millis(timeout_ms);
 
-                match tokio::time::timeout(timeout_dur, tx.send(resp)).await {
+                match tokio::time::timeout(timeout_dur, entry.tx.send(resp)).await {
                     Ok(Ok(())) => RouteResult::Routed,
                     Ok(Err(_)) => RouteResult::ChannelClosed,
                     Err(_) => {
@@ -215,17 +205,30 @@ impl ConnRegistry {
     }
 
     pub async fn route_nowait(&self, id: u64, resp: MeResponse) -> RouteResult {
-        let tx = self.routing.map.get(&id).map(|entry| entry.value().clone());
-
-        let Some(tx) = tx else {
+        let Some(entry) = self.routing.map.get(&id) else {
             return RouteResult::NoConn;
         };
-        let resp = match self.attach_route_byte_permit(id, resp, Some(0)).await {
-            Ok(resp) => resp,
-            Err(result) => return result,
+        let resp = match resp {
+            MeResponse::Data {
+                flags,
+                data,
+                route_permit: None,
+            } => {
+                let permits = Self::route_data_permits(data.len());
+                let permit = match Arc::clone(&entry.byte_budget).try_acquire_many_owned(permits) {
+                    Ok(permit) => permit,
+                    Err(_) => return RouteResult::QueueFullHigh,
+                };
+                MeResponse::Data {
+                    flags,
+                    data,
+                    route_permit: Some(RouteBytePermit::new(permit)),
+                }
+            }
+            other => other,
         };
 
-        match tx.try_send(resp) {
+        match entry.tx.try_send(resp) {
             Ok(()) => RouteResult::Routed,
             Err(TrySendError::Closed(_)) => RouteResult::ChannelClosed,
             Err(TrySendError::Full(_)) => RouteResult::QueueFullBase,
@@ -242,20 +245,17 @@ impl ConnRegistry {
             return self.route_nowait(id, resp).await;
         }
 
-        let tx = self.routing.map.get(&id).map(|entry| entry.value().clone());
-
-        let Some(tx) = tx else {
+        let Some(entry) = self.routing.map.get(&id).map(|entry| entry.value().clone()) else {
             return RouteResult::NoConn;
         };
-        let resp = match self
-            .attach_route_byte_permit(id, resp, Some(timeout_ms))
+        let resp = match Self::attach_route_byte_permit(&entry.byte_budget, resp, Some(timeout_ms))
             .await
         {
             Ok(resp) => resp,
             Err(result) => return result,
         };
 
-        match tx.try_send(resp) {
+        match entry.tx.try_send(resp) {
             Ok(()) => RouteResult::Routed,
             Err(TrySendError::Closed(_)) => RouteResult::ChannelClosed,
             Err(TrySendError::Full(resp)) => {
@@ -263,7 +263,9 @@ impl ConnRegistry {
                     .route_backpressure_high_watermark_pct
                     .load(Ordering::Relaxed)
                     .clamp(1, 100);
-                let used = self.route_channel_capacity.saturating_sub(tx.capacity());
+                let used = self
+                    .route_channel_capacity
+                    .saturating_sub(entry.tx.capacity());
                 let used_pct = if self.route_channel_capacity == 0 {
                     100
                 } else {
@@ -272,7 +274,7 @@ impl ConnRegistry {
                 let high_profile = used_pct >= high_watermark_pct;
                 let timeout_dur = Duration::from_millis(timeout_ms.max(1));
 
-                match tokio::time::timeout(timeout_dur, tx.send(resp)).await {
+                match tokio::time::timeout(timeout_dur, entry.tx.send(resp)).await {
                     Ok(Ok(())) => RouteResult::Routed,
                     Ok(Err(_)) => RouteResult::ChannelClosed,
                     Err(_) => {

@@ -13,7 +13,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -65,9 +66,9 @@ impl KdfClientPortSource {
 /// Result of a successful ME handshake with timings.
 pub(crate) struct HandshakeOutput {
     /// Read half positioned after the encrypted handshake response.
-    pub rd: ReadHalf<TcpStream>,
+    pub rd: OwnedReadHalf,
     /// Write half positioned after the encrypted handshake request.
-    pub wr: WriteHalf<TcpStream>,
+    pub wr: OwnedWriteHalf,
     /// Translated local IP advertised in subsequent proxy requests.
     pub source_ip: IpAddr,
     /// Key for decrypting subsequent ME frames.
@@ -381,7 +382,7 @@ impl MePool {
                 Some(client_addr_for_kdf.ip()),
             );
         }
-        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (mut rd, mut wr) = stream.into_split();
 
         let my_nonce: [u8; 16] = rng.bytes(16).try_into().unwrap();
         let crypto_ts = std::time::SystemTime::now()

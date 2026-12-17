@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::AsyncReadExt;
-use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -224,10 +224,10 @@ async fn drain_fairness_scheduler(
     data_route_queue_full_streak: &mut HashMap<u64, u8>,
     backpressure_enabled: bool,
     stats: &Stats,
+    now: Instant,
 ) {
     let mut deferred_stalled = Vec::new();
     for _ in 0..FAIRNESS_DRAIN_BUDGET_PER_LOOP {
-        let now = Instant::now();
         let SchedulerDecision::Dispatch(candidate) = fairness.next_decision(now) else {
             break;
         };
@@ -281,7 +281,7 @@ async fn drain_fairness_scheduler(
 }
 
 pub(crate) async fn reader_loop(
-    mut rd: tokio::io::ReadHalf<TcpStream>,
+    mut rd: OwnedReadHalf,
     dk: [u8; 32],
     div: [u8; 16],
     crc_mode: RpcChecksumMode,
@@ -366,6 +366,7 @@ pub(crate) async fn reader_loop(
                         &mut data_route_queue_full_streak,
                         backpressure_enabled,
                         stats.as_ref(),
+                        Instant::now(),
                     )
                     .await;
                 } else if fairness.pressure_state() != PressureState::Normal {
@@ -391,6 +392,7 @@ pub(crate) async fn reader_loop(
             }
         }
 
+        let mut batch_now: Option<Instant> = None;
         while dec_len >= 12 {
             let fl = u32::from_le_bytes(dec[0..4].try_into().unwrap()) as usize;
             if fl == 4 {
@@ -448,7 +450,8 @@ pub(crate) async fn reader_loop(
                 trace!(cid, flags, len = data.len(), "RPC_PROXY_ANS");
 
                 if fairshare_enabled {
-                    let admission = fairness.enqueue_data(cid, flags, data, Instant::now());
+                    let now = *batch_now.get_or_insert_with(Instant::now);
+                    let admission = fairness.enqueue_data(cid, flags, data, now);
                     if !matches!(admission, AdmissionDecision::Admit) {
                         stats.increment_me_route_drop_queue_full();
                         stats.increment_me_route_drop_queue_full_high();
@@ -561,7 +564,8 @@ pub(crate) async fn reader_loop(
                     let mut guard = ping_tracker.lock().await;
                     guard.remove(&ping_id)
                 } {
-                    let rtt = sent.elapsed().as_secs_f64() * 1000.0;
+                    let now = *batch_now.get_or_insert_with(Instant::now);
+                    let rtt = now.saturating_duration_since(sent).as_secs_f64() * 1000.0;
                     let mut stats = rtt_stats.lock().await;
                     let entry = stats.entry(writer_id).or_insert((rtt, rtt));
                     entry.1 = entry.1 * 0.8 + rtt * 0.2;
@@ -600,6 +604,7 @@ pub(crate) async fn reader_loop(
         }
 
         if fairness.has_pending() {
+            let now = *batch_now.get_or_insert_with(Instant::now);
             drain_fairness_scheduler(
                 &mut fairness,
                 reg.as_ref(),
@@ -607,10 +612,12 @@ pub(crate) async fn reader_loop(
                 &mut data_route_queue_full_streak,
                 backpressure_enabled,
                 stats.as_ref(),
+                now,
             )
             .await;
         } else if fairness.pressure_state() != PressureState::Normal {
-            let _ = fairness.next_decision(Instant::now());
+            let now = *batch_now.get_or_insert_with(Instant::now);
+            let _ = fairness.next_decision(now);
         }
         fairness_metrics.sync(fairness.snapshot());
     }
@@ -845,7 +852,16 @@ mod tests {
         let mut streak = HashMap::new();
         let stats = Stats::new();
 
-        drain_fairness_scheduler(&mut fairness, &reg, &tx, &mut streak, true, &stats).await;
+        drain_fairness_scheduler(
+            &mut fairness,
+            &reg,
+            &tx,
+            &mut streak,
+            true,
+            &stats,
+            Instant::now(),
+        )
+        .await;
 
         for _ in 0..6 {
             match fast_rx.try_recv() {
@@ -907,7 +923,16 @@ mod tests {
         let mut streak = HashMap::new();
         let stats = Stats::new();
 
-        drain_fairness_scheduler(&mut fairness, &reg, &tx, &mut streak, true, &stats).await;
+        drain_fairness_scheduler(
+            &mut fairness,
+            &reg,
+            &tx,
+            &mut streak,
+            true,
+            &stats,
+            Instant::now(),
+        )
+        .await;
 
         match healthy_rx.try_recv() {
             Ok(MeResponse::Data { data, .. }) => assert_eq!(data, Bytes::from_static(b"good")),
@@ -931,7 +956,7 @@ mod tests {
 
         let stream = TcpStream::connect(addr).await.unwrap();
         let _peer = peer_task.await.unwrap();
-        let (rd, _wr) = tokio::io::split(stream);
+        let (rd, _wr) = stream.into_split();
 
         let mut dec = BytesMut::new();
         dec.extend_from_slice(&8u32.to_le_bytes());
@@ -1043,7 +1068,7 @@ mod tests {
         });
 
         let stream = TcpStream::connect(addr).await.unwrap();
-        let (rd, _wr) = tokio::io::split(stream);
+        let (rd, _wr) = stream.into_split();
         let cancel = CancellationToken::new();
         let (tx, _rx) = mpsc::channel(8);
 
