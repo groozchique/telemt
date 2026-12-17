@@ -2,6 +2,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tokio::time::Instant as TokioInstant;
 use tracing::{info, warn};
 
@@ -12,6 +13,39 @@ use super::state::{
 use super::{ProfileKey, TokenHash, WebProcessRuntime};
 use crate::maestro::generation::RuntimeGeneration;
 use crate::web::session::SessionCloseReason;
+
+const MAX_CLEANUP_SCRATCH_CAPACITY: usize = 4096;
+
+static CLEANUP_SESSIONS_SCRATCH: Mutex<Vec<Arc<crate::web::session::WebSession>>> =
+    Mutex::new(Vec::new());
+
+struct CleanupSessionsScratch {
+    sessions: Vec<Arc<crate::web::session::WebSession>>,
+}
+
+impl CleanupSessionsScratch {
+    fn take() -> Self {
+        let sessions = CLEANUP_SESSIONS_SCRATCH
+            .try_lock()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or_default();
+        Self { sessions }
+    }
+}
+
+impl Drop for CleanupSessionsScratch {
+    fn drop(&mut self) {
+        self.sessions.clear();
+        if self.sessions.capacity() > MAX_CLEANUP_SCRATCH_CAPACITY {
+            self.sessions.shrink_to(MAX_CLEANUP_SCRATCH_CAPACITY);
+        }
+        if let Some(mut slot) = CLEANUP_SESSIONS_SCRATCH.try_lock()
+            && slot.capacity() < self.sessions.capacity()
+        {
+            *slot = std::mem::take(&mut self.sessions);
+        }
+    }
+}
 
 /// Result of draining all process-owned WEB work under one absolute deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,11 +119,12 @@ impl WebProcessRuntime {
             self.limits.max_sessions_global.saturating_mul(16),
         );
         let trace_session_id = session.trace_session_id();
-        if state
+        let indexed_bootstrap = state
             .session_index
             .get(&trace_session_id)
-            .is_some_and(|index| index.session_hash == hash)
-        {
+            .filter(|index| index.session_hash == hash)
+            .map(|index| index.bootstrap_hash);
+        if indexed_bootstrap.is_some() {
             state.session_index.remove(&trace_session_id);
             remember_closed_session_locked(
                 &mut state,
@@ -101,19 +136,31 @@ impl WebProcessRuntime {
                 self.limits.max_sessions_global,
             );
         }
-        let bootstrap_hashes = state
-            .bootstraps
-            .iter()
-            .filter_map(|(bootstrap_hash, bootstrap)| {
-                bootstrap
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| session.token_hash() == hash)
-                    .then_some(*bootstrap_hash)
-            })
-            .collect::<Vec<_>>();
-        for bootstrap_hash in bootstrap_hashes {
-            remove_bootstrap_locked(&mut state, bootstrap_hash);
+        if !state.bootstraps.is_empty() {
+            if let Some(bootstrap_hash) = indexed_bootstrap {
+                if state
+                    .bootstraps
+                    .get(&bootstrap_hash)
+                    .and_then(|bootstrap| bootstrap.session.as_ref())
+                    .is_some_and(|linked| linked.token_hash() == hash)
+                {
+                    remove_bootstrap_locked(&mut state, bootstrap_hash);
+                }
+            } else {
+                let mut bootstrap_hashes = Vec::new();
+                for (bootstrap_hash, bootstrap) in &state.bootstraps {
+                    if bootstrap
+                        .session
+                        .as_ref()
+                        .is_some_and(|linked| linked.token_hash() == hash)
+                    {
+                        bootstrap_hashes.push(*bootstrap_hash);
+                    }
+                }
+                for bootstrap_hash in bootstrap_hashes {
+                    remove_bootstrap_locked(&mut state, bootstrap_hash);
+                }
+            }
         }
         self.telemetry
             .record_session_closed(session.carrier(), reason);
@@ -206,45 +253,43 @@ impl WebProcessRuntime {
             outcome.detached
         };
         drop(detached);
-        let (sessions, expired_chains) = {
+        let mut scratch = CleanupSessionsScratch::take();
+        let expired_chains = {
             let mut state = self.state.lock();
             state.apply_issuance_policy(generation.id, config.enabled);
-            let expired = state
-                .bootstraps
-                .iter()
-                .filter_map(|(hash, bootstrap)| {
-                    (bootstrap.carrier_phase == super::state::CarrierChainPhase::Provisional
+            let mut expired_chains = Vec::new();
+            if !state.bootstraps.is_empty() {
+                let mut expired_hashes = Vec::new();
+                for (hash, bootstrap) in &state.bootstraps {
+                    if bootstrap.carrier_phase == super::state::CarrierChainPhase::Provisional
                         && bootstrap
                             .carrier_deadline_at
                             .is_some_and(|deadline| now >= deadline)
-                        && bootstrap
-                            .session
-                            .as_ref()
-                            .is_some_and(|session| !session.is_carrier_committed()))
-                    .then_some((*hash, bootstrap.session.clone()))
-                })
-                .collect::<Vec<_>>();
-            let expired_chains = expired
-                .iter()
-                .filter_map(|(_, session)| session.clone())
-                .collect::<Vec<_>>();
-            for (hash, _) in expired {
-                remove_bootstrap_locked(&mut state, hash);
+                        && let Some(session) = bootstrap.session.as_ref()
+                        && !session.is_carrier_committed()
+                    {
+                        expired_hashes.push(*hash);
+                        expired_chains.push(Arc::clone(session));
+                    }
+                }
+                for hash in expired_hashes {
+                    remove_bootstrap_locked(&mut state, hash);
+                }
             }
             let expired_recoveries = remove_expired_locked(&mut state, now);
-            self.telemetry.record_bridge_recovery_count(
-                crate::web::telemetry::WebBridgeRecoveryEvent::ExpiredUnused,
-                expired_recoveries,
-            );
-            (
-                state.sessions.values().cloned().collect::<Vec<_>>(),
-                expired_chains,
-            )
+            if expired_recoveries != 0 {
+                self.telemetry.record_bridge_recovery_count(
+                    crate::web::telemetry::WebBridgeRecoveryEvent::ExpiredUnused,
+                    expired_recoveries,
+                );
+            }
+            scratch.sessions.extend(state.sessions.values().cloned());
+            expired_chains
         };
         for session in expired_chains {
             session.close(SessionCloseReason::NegotiationTimeout);
         }
-        for session in sessions {
+        for session in scratch.sessions.drain(..) {
             session.close_if_due(now);
         }
     }

@@ -189,17 +189,13 @@ impl WebSession {
         self.poll_down_inner(cursor, false).await
     }
 
-    /// Reserves session and process queue capacity while the session lock is held.
-    pub(super) fn reserve_locked(
+    fn session_fits_locked(
         &self,
-        state: &mut SessionState,
+        state: &SessionState,
         bytes: usize,
         items: usize,
         class: PendingClass,
     ) -> bool {
-        if bytes == 0 && items == 0 {
-            return true;
-        }
         let data_byte_limit = self
             .limits
             .pending_bytes_per_session
@@ -219,11 +215,7 @@ impl WebSession {
         let pending_control_items = state
             .pending_control_items
             .saturating_add(resident.control_items);
-        if state.closed {
-            return false;
-        }
-        let control = class == PendingClass::Control;
-        let fits = if control {
+        if class == PendingClass::Control {
             bytes <= self.limits.control_bytes_per_session
                 && items <= item_reserve
                 && pending_bytes <= self.limits.pending_bytes_per_session.saturating_sub(bytes)
@@ -251,8 +243,24 @@ impl WebSession {
                 && items <= item_limit
                 && data_bytes <= byte_limit - bytes
                 && data_items <= item_limit - items
-        };
-        if !fits {
+        }
+    }
+
+    /// Reserves session and process queue capacity while the session lock is held.
+    pub(super) fn reserve_locked(
+        &self,
+        state: &mut SessionState,
+        bytes: usize,
+        items: usize,
+        class: PendingClass,
+    ) -> bool {
+        if bytes == 0 && items == 0 {
+            return true;
+        }
+        if state.closed {
+            return false;
+        }
+        if !self.session_fits_locked(state, bytes, items, class) {
             if let Some(manager) = self.manager.upgrade() {
                 manager.telemetry().record_rejection(
                     crate::web::telemetry::WebRejectionReason::QueueSessionCapacity,
@@ -263,6 +271,7 @@ impl WebSession {
         let Some(manager) = self.manager.upgrade() else {
             return false;
         };
+        let control = class == PendingClass::Control;
         if !manager.try_reserve_pending(
             self.profile_key,
             bytes,
@@ -290,14 +299,15 @@ impl WebSession {
         items: usize,
         control: bool,
     ) {
-        state.pending_bytes = state.pending_bytes.saturating_sub(bytes);
-        state.pending_items = state.pending_items.saturating_sub(items);
-        if control {
-            state.pending_control_bytes = state.pending_control_bytes.saturating_sub(bytes);
-            state.pending_control_items = state.pending_control_items.saturating_sub(items);
+        if bytes == 0 && items == 0 {
+            return;
         }
-        if let Some(manager) = self.manager.upgrade() {
-            effects.notify(manager.release_pending_quiet(self.profile_key, bytes, items, control));
+        self.release_local_locked(state, bytes, items, control);
+        if let Some(manager) = self.manager.upgrade()
+            && let Some(notify) =
+                manager.release_pending_quiet_if_waiters(self.profile_key, bytes, items, control)
+        {
+            effects.notify(notify);
         }
     }
 
@@ -316,27 +326,45 @@ impl WebSession {
         }
     }
 
-    /// Coalesces one flow-control update into the bounded control queue.
-    pub(super) fn queue_window_locked(
+    /// Releases consumed inbound data accounting and coalesces or enqueues a flow-control
+    /// update under a single global budget lock acquisition.
+    pub(super) fn release_and_queue_window_locked(
         &self,
         state: &mut SessionState,
         effects: &mut DeferredSessionEffects,
+        release_bytes: usize,
+        release_items: usize,
         stream_id: u32,
         amount: u32,
     ) -> bool {
         if amount == 0 {
+            self.release_locked(state, effects, release_bytes, release_items, false);
             return true;
         }
-        if self.carrier().uses_lanes() {
-            return self.queue_control_locked(
-                state,
-                effects,
-                FrameType::Window,
-                stream_id,
-                &frame::window_payload(amount),
-            );
-        }
-        if let Some(index) = state.pending_windows.get(&stream_id).copied()
+        let uses_lanes = self.carrier().uses_lanes();
+        if uses_lanes {
+            let Some(lane) = state.carrier_lanes.get_mut(&stream_id) else {
+                self.release_locked(state, effects, release_bytes, release_items, false);
+                return false;
+            };
+            if let Some(&index) = lane.pending_windows.get(&stream_id)
+                && let Some(queued) = lane.pending_frames.get_mut(index)
+            {
+                let previous = u32::from_be_bytes(
+                    queued.encoded[frame::HEADER_BYTES..frame::HEADER_BYTES + 4]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                );
+                if let Some(total) = previous.checked_add(amount) {
+                    queued.encoded[frame::HEADER_BYTES..frame::HEADER_BYTES + 4]
+                        .copy_from_slice(&total.to_be_bytes());
+                    let notify = Arc::clone(&lane.notify);
+                    self.release_locked(state, effects, release_bytes, release_items, false);
+                    effects.notify(notify);
+                    return true;
+                }
+            }
+        } else if let Some(&index) = state.pending_windows.get(&stream_id)
             && let Some(queued) = state.pending_frames.get_mut(index)
         {
             let previous = u32::from_be_bytes(
@@ -347,17 +375,95 @@ impl WebSession {
             if let Some(total) = previous.checked_add(amount) {
                 queued.encoded[frame::HEADER_BYTES..frame::HEADER_BYTES + 4]
                     .copy_from_slice(&total.to_be_bytes());
+                self.release_locked(state, effects, release_bytes, release_items, false);
                 effects.notify(Arc::clone(&self.down_notify));
                 return true;
             }
         }
-        self.queue_control_locked(
-            state,
-            effects,
-            FrameType::Window,
-            stream_id,
-            &frame::window_payload(amount),
-        )
+
+        let payload = frame::window_payload(amount);
+        let cost = frame::HEADER_BYTES + payload.len() + QUEUE_ITEM_COST;
+        self.release_local_locked(state, release_bytes, release_items, false);
+        let Some(manager) = self.manager.upgrade() else {
+            return false;
+        };
+        if state.closed {
+            if let Some(notify) = manager.release_pending_quiet_if_waiters(
+                self.profile_key,
+                release_bytes,
+                release_items,
+                false,
+            ) {
+                effects.notify(notify);
+            }
+            return false;
+        }
+        if !self.session_fits_locked(state, cost, 1, PendingClass::Control) {
+            if let Some(notify) = manager.release_pending_quiet_if_waiters(
+                self.profile_key,
+                release_bytes,
+                release_items,
+                false,
+            ) {
+                effects.notify(notify);
+            }
+            manager
+                .telemetry()
+                .record_rejection(crate::web::telemetry::WebRejectionReason::QueueSessionCapacity);
+            return false;
+        }
+        let (reserved, notify) = manager.release_data_and_try_reserve_control_quiet(
+            self.profile_key,
+            release_bytes,
+            release_items,
+            cost,
+            1,
+        );
+        if let Some(notify) = notify {
+            effects.notify(notify);
+        }
+        if !reserved {
+            return false;
+        }
+        state.pending_bytes += cost;
+        state.pending_items += 1;
+        state.pending_control_bytes += cost;
+        state.pending_control_items += 1;
+        let mut encoded = BytesMut::with_capacity(frame::HEADER_BYTES + payload.len());
+        encoded.put_u8(FrameType::Window as u8);
+        encoded.put_u8((stream_id >> 16) as u8);
+        encoded.put_u8((stream_id >> 8) as u8);
+        encoded.put_u8(stream_id as u8);
+        encoded.put_u32(payload.len() as u32);
+        encoded.extend_from_slice(&payload);
+        if uses_lanes {
+            let Some(lane) = state.carrier_lanes.get_mut(&stream_id) else {
+                self.release_locked(state, effects, cost, 1, true);
+                return false;
+            };
+            let index = lane.pending_frames.len();
+            lane.pending_frames.push_back(QueuedFrame {
+                encoded,
+                frame_type: FrameType::Window,
+                stream_id,
+                control: true,
+                cost,
+            });
+            lane.pending_windows.insert(stream_id, index);
+            effects.notify(Arc::clone(&lane.notify));
+        } else {
+            let index = state.pending_frames.len();
+            state.pending_frames.push_back(QueuedFrame {
+                encoded,
+                frame_type: FrameType::Window,
+                stream_id,
+                control: true,
+                cost,
+            });
+            state.pending_windows.insert(stream_id, index);
+            effects.notify(Arc::clone(&self.down_notify));
+        }
+        true
     }
 
     /// Appends one control frame under both reserved queue budgets.

@@ -30,20 +30,15 @@ impl WebSession {
         cx: &mut Context<'_>,
         output: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let first = self.with_state_effects(|state, effects| {
-            self.try_read_locked(state, effects, stream, output, None)
+        // Cloning an arbitrary RawWaker may invoke caller code, so prepare it
+        // before locking session state and drop any unused or replaced handle
+        // after unlock.
+        let mut waker_slot = Some(cx.waker().clone());
+        let attempt = self.with_state_effects(|state, effects| {
+            self.try_read_locked(state, effects, stream, output, &mut waker_slot)
         });
-        if !matches!(first, ReadAttempt::Pending) {
-            return self.finish_read_attempt(first);
-        }
-
-        // Cloning an arbitrary RawWaker may invoke caller code, so it is never
-        // performed while the session state is locked.
-        let waker = cx.waker().clone();
-        let second = self.with_state_effects(|state, effects| {
-            self.try_read_locked(state, effects, stream, output, Some(waker))
-        });
-        self.finish_read_attempt(second)
+        drop(waker_slot);
+        self.finish_read_attempt(attempt)
     }
 
     fn try_read_locked(
@@ -52,7 +47,7 @@ impl WebSession {
         effects: &mut DeferredSessionEffects,
         stream: StreamIdentity,
         output: &mut ReadBuf<'_>,
-        prepared_waker: Option<Waker>,
+        waker_slot: &mut Option<Waker>,
     ) -> ReadAttempt {
         let (count, finished) = {
             let Some(stream_state) = state
@@ -60,22 +55,12 @@ impl WebSession {
                 .get_mut(&stream.id)
                 .filter(|state| state.instance == stream.instance)
             else {
-                if let Some(waker) = prepared_waker {
-                    effects.drop_waker(waker);
-                }
                 return ReadAttempt::Ready;
             };
             let Some(chunk) = stream_state.inbound.front_mut() else {
-                if let Some(waker) = prepared_waker {
-                    if let Some(previous) = stream_state.read_waker.replace(waker) {
-                        effects.drop_waker(previous);
-                    }
-                }
+                install_waker(&mut stream_state.read_waker, waker_slot);
                 return ReadAttempt::Pending;
             };
-            if let Some(waker) = prepared_waker {
-                effects.drop_waker(waker);
-            }
             let available = &chunk.bytes[chunk.offset..];
             let count = available.len().min(output.remaining());
             output.put_slice(&available[..count]);
@@ -88,14 +73,14 @@ impl WebSession {
             (count, finished)
         };
         let overhead = if finished { QUEUE_ITEM_COST } else { 0 };
-        self.release_locked(
+        if !self.release_and_queue_window_locked(
             state,
             effects,
             count + overhead,
             usize::from(finished),
-            false,
-        );
-        if !self.queue_window_locked(state, effects, stream.id, count as u32) {
+            stream.id,
+            count as u32,
+        ) {
             return ReadAttempt::Backpressure;
         }
         ReadAttempt::Ready
@@ -124,19 +109,15 @@ impl WebSession {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let first = self.with_state_effects(|state, effects| {
-            self.try_write_locked(state, effects, stream, input, None)
+        // Cloning an arbitrary RawWaker may invoke caller code, so prepare it
+        // before locking session state and drop any unused or replaced handle
+        // after unlock.
+        let mut waker_slot = Some(cx.waker().clone());
+        let attempt = self.with_state_effects(|state, effects| {
+            self.try_write_locked(state, effects, stream, input, &mut waker_slot)
         });
-        if !matches!(first, WriteAttempt::Pending) {
-            return finish_write_attempt(first);
-        }
-
-        // The second locked check closes the producer-versus-registration race.
-        let waker = cx.waker().clone();
-        let second = self.with_state_effects(|state, effects| {
-            self.try_write_locked(state, effects, stream, input, Some(waker))
-        });
-        finish_write_attempt(second)
+        drop(waker_slot);
+        finish_write_attempt(attempt)
     }
 
     fn try_write_locked(
@@ -145,16 +126,13 @@ impl WebSession {
         effects: &mut DeferredSessionEffects,
         stream: StreamIdentity,
         input: &[u8],
-        prepared_waker: Option<Waker>,
+        waker_slot: &mut Option<Waker>,
     ) -> WriteAttempt {
         let Some(stream_state) = state
             .streams
             .get_mut(&stream.id)
             .filter(|state| state.instance == stream.instance)
         else {
-            if let Some(waker) = prepared_waker {
-                effects.drop_waker(waker);
-            }
             return WriteAttempt::Closed;
         };
         let count = input
@@ -170,7 +148,7 @@ impl WebSession {
             })
             .min(stream_state.send_credit as usize);
         if count == 0 {
-            install_waker(&mut stream_state.write_waker, prepared_waker, effects);
+            install_waker(&mut stream_state.write_waker, waker_slot);
             return WriteAttempt::Pending;
         }
         if !self.queue_data_locked(state, effects, stream.id, &input[..count]) {
@@ -179,14 +157,9 @@ impl WebSession {
                 .get_mut(&stream.id)
                 .filter(|state| state.instance == stream.instance)
             {
-                install_waker(&mut stream_state.write_waker, prepared_waker, effects);
-            } else if let Some(waker) = prepared_waker {
-                effects.drop_waker(waker);
+                install_waker(&mut stream_state.write_waker, waker_slot);
             }
             return WriteAttempt::Pending;
-        }
-        if let Some(waker) = prepared_waker {
-            effects.drop_waker(waker);
         }
         let Some(stream_state) = state
             .streams
@@ -211,15 +184,18 @@ impl WebSession {
     }
 }
 
-fn install_waker(
-    slot: &mut Option<Waker>,
-    prepared: Option<Waker>,
-    effects: &mut DeferredSessionEffects,
-) {
-    if let Some(prepared) = prepared
-        && let Some(previous) = slot.replace(prepared)
+fn install_waker(slot: &mut Option<Waker>, waker_slot: &mut Option<Waker>) {
+    let Some(prepared) = waker_slot.as_ref() else {
+        return;
+    };
+    if slot
+        .as_ref()
+        .is_some_and(|existing| existing.will_wake(prepared))
     {
-        effects.drop_waker(previous);
+        return;
+    }
+    if let Some(prepared) = waker_slot.take() {
+        *waker_slot = slot.replace(prepared);
     }
 }
 

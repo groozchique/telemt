@@ -79,3 +79,98 @@ fn quiet_queue_release_updates_accounting_before_notification_dispatch() {
     notify.notify_waiters();
     assert_eq!(counter.0.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn release_skips_notify_without_waiters_and_wakes_registered_waiter() {
+    let budget = WebDataBudget::new(WebLimitsConfig::default());
+    assert!(budget.try_reserve_queue([1; 32], 64, 1, false, false));
+    assert!(
+        budget
+            .release_queue_quiet_if_waiters([1; 32], 64, 1, false)
+            .is_none()
+    );
+
+    assert!(budget.try_reserve_queue([1; 32], 64, 1, false, false));
+    let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut context = Context::from_waker(&waker);
+    let wait_handle = budget.notify();
+    let mut notified = Box::pin(wait_handle.notified());
+    assert!(matches!(
+        notified.as_mut().poll(&mut context),
+        Poll::Pending
+    ));
+
+    let notify = budget
+        .release_queue_quiet_if_waiters([1; 32], 64, 1, false)
+        .expect("registered waiter must receive a wake handle");
+    assert_eq!(counter.0.load(Ordering::Acquire), 0);
+    notify.notify_waiters();
+    assert_eq!(counter.0.load(Ordering::Acquire), 1);
+
+    drop(notify);
+    drop(notified);
+    drop(wait_handle);
+    assert!(budget.try_reserve_queue([1; 32], 64, 1, false, false));
+    assert!(
+        budget
+            .release_queue_quiet_if_waiters([1; 32], 64, 1, false)
+            .is_none()
+    );
+}
+
+#[test]
+fn combined_release_and_control_reserve_updates_accounting_and_wakes_waiter() {
+    let limits = WebLimitsConfig::default();
+    let control_limit = limits.control_bytes_global;
+    let control_bytes = 268usize;
+    let budget = WebDataBudget::new(limits);
+    assert!(budget.try_reserve_queue([1; 32], 1024, 1, false, false));
+
+    let counter = Arc::new(WakeCounter(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut context = Context::from_waker(&waker);
+    let wait_handle = budget.notify();
+    let mut notified = Box::pin(wait_handle.notified());
+    assert!(matches!(
+        notified.as_mut().poll(&mut context),
+        Poll::Pending
+    ));
+
+    let (reserved, notify) =
+        budget.release_data_and_try_reserve_control([1; 32], 1024, 1, control_bytes, 1);
+    assert!(reserved);
+    let snap = budget.snapshot();
+    assert_eq!(snap.queue_bytes, control_bytes);
+    assert_eq!(snap.queue_items, 1);
+    assert_eq!(snap.queue_control_bytes, control_bytes);
+    assert_eq!(snap.queue_control_items, 1);
+    assert_eq!(snap.owners, 1);
+    assert_eq!(counter.0.load(Ordering::Acquire), 0);
+    let notify = notify.expect("registered waiter must receive wake handle");
+    notify.notify_waiters();
+    assert_eq!(counter.0.load(Ordering::Acquire), 1);
+    drop(notify);
+
+    // Exhaust control budget and verify data release still commits and notifies on reserve failure.
+    assert!(budget.try_reserve_queue([2; 32], control_limit - control_bytes, 1, true, false));
+    assert!(budget.try_reserve_queue([3; 32], 512, 1, false, false));
+    let mut notified_again = Box::pin(wait_handle.notified());
+    assert!(matches!(
+        notified_again.as_mut().poll(&mut context),
+        Poll::Pending
+    ));
+
+    let (reserved, notify) =
+        budget.release_data_and_try_reserve_control([3; 32], 512, 1, control_bytes, 1);
+    assert!(!reserved);
+    let snap = budget.snapshot();
+    assert_eq!(snap.queue_bytes, control_limit);
+    assert_eq!(snap.queue_items, 2);
+    assert_eq!(snap.queue_control_bytes, control_limit);
+    assert_eq!(snap.queue_control_items, 2);
+    assert_eq!(snap.owners, 2);
+    let notify = notify.expect("failed follow-up reserve must still wake on data release");
+    notify.notify_waiters();
+    assert_eq!(counter.0.load(Ordering::Acquire), 2);
+}

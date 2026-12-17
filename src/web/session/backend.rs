@@ -225,6 +225,21 @@ impl Drop for StreamCompletion {
     }
 }
 
+struct WebLogicalReader {
+    session: Arc<WebSession>,
+    stream: StreamIdentity,
+}
+
+impl tokio::io::AsyncRead for WebLogicalReader {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        output: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        self.session.poll_read(self.stream, cx, output)
+    }
+}
+
 async fn run_stream(
     session: Arc<WebSession>,
     stream_identity: StreamIdentity,
@@ -240,7 +255,11 @@ async fn run_stream(
     use crate::proxy::authenticated::run_authenticated;
     use crate::proxy::handshake::handle_mtproto_handshake_for_web_user;
 
-    let (mut reader, writer) = tokio::io::split(stream);
+    let mut reader = WebLogicalReader {
+        session: Arc::clone(&session),
+        stream: stream_identity,
+    };
+    let writer = stream;
     let mut handshake = [0u8; HANDSHAKE_LEN];
     let peer = std::net::SocketAddr::new(session.client_ip, peer_port);
     deps.stats.increment_connects_all();

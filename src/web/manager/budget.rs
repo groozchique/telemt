@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 
 use parking_lot::Mutex;
 use tokio::sync::{Notify, OwnedSemaphorePermit};
@@ -101,6 +101,18 @@ impl WebDataBudget {
         downlink: bool,
     ) -> bool {
         let mut state = self.state.lock();
+        self.try_reserve_queue_locked(&mut state, owner, bytes, items, control, downlink)
+    }
+
+    fn try_reserve_queue_locked(
+        &self,
+        state: &mut BudgetState,
+        owner: ProfileKey,
+        bytes: usize,
+        items: usize,
+        control: bool,
+        downlink: bool,
+    ) -> bool {
         if state.closed {
             return false;
         }
@@ -167,7 +179,7 @@ impl WebDataBudget {
             state.queue_control_items += items;
         }
         add_owner(&mut state.owner_bytes, owner, bytes);
-        update_high_water(&mut state);
+        update_high_water(state);
         true
     }
 
@@ -178,8 +190,16 @@ impl WebDataBudget {
         items: usize,
         control: bool,
     ) {
-        let notify = self.release_queue_quiet(owner, bytes, items, control);
-        notify.notify_waiters();
+        if bytes == 0 && items == 0 {
+            return;
+        }
+        {
+            let mut state = self.state.lock();
+            release_queue_locked(&mut state, owner, bytes, items, control);
+        }
+        if self.has_waiters() {
+            self.notify.notify_waiters();
+        }
     }
 
     /// Releases queue accounting and returns the notification capability uninvoked.
@@ -190,16 +210,65 @@ impl WebDataBudget {
         items: usize,
         control: bool,
     ) -> Arc<Notify> {
-        let mut state = self.state.lock();
-        state.queue_bytes = state.queue_bytes.saturating_sub(bytes);
-        state.queue_items = state.queue_items.saturating_sub(items);
-        if control {
-            state.queue_control_bytes = state.queue_control_bytes.saturating_sub(bytes);
-            state.queue_control_items = state.queue_control_items.saturating_sub(items);
+        if bytes != 0 || items != 0 {
+            let mut state = self.state.lock();
+            release_queue_locked(&mut state, owner, bytes, items, control);
         }
-        remove_owner(&mut state.owner_bytes, owner, bytes);
-        drop(state);
         Arc::clone(&self.notify)
+    }
+
+    /// Releases queue accounting and returns a wake handle only when waiters exist.
+    pub(super) fn release_queue_quiet_if_waiters(
+        &self,
+        owner: ProfileKey,
+        bytes: usize,
+        items: usize,
+        control: bool,
+    ) -> Option<Arc<Notify>> {
+        if bytes == 0 && items == 0 {
+            return None;
+        }
+        {
+            let mut state = self.state.lock();
+            release_queue_locked(&mut state, owner, bytes, items, control);
+        }
+        self.has_waiters().then(|| Arc::clone(&self.notify))
+    }
+
+    /// Releases data queue accounting and attempts one control reservation under one lock.
+    pub(super) fn release_data_and_try_reserve_control(
+        &self,
+        owner: ProfileKey,
+        release_bytes: usize,
+        release_items: usize,
+        reserve_bytes: usize,
+        reserve_items: usize,
+    ) -> (bool, Option<Arc<Notify>>) {
+        let released = release_bytes != 0 || release_items != 0;
+        let reserved = {
+            let mut state = self.state.lock();
+            if released {
+                release_queue_locked(&mut state, owner, release_bytes, release_items, false);
+            }
+            self.try_reserve_queue_locked(
+                &mut state,
+                owner,
+                reserve_bytes,
+                reserve_items,
+                true,
+                false,
+            )
+        };
+        let notify = (released && self.has_waiters()).then(|| Arc::clone(&self.notify));
+        (reserved, notify)
+    }
+
+    fn has_waiters(&self) -> bool {
+        // Pair with the SeqCst fence in `notify()` (Dekker store-load barrier)
+        // so a waiter observing pre-release accounting cannot race with a
+        // releaser observing `strong_count == 1`.
+        fence(Ordering::SeqCst);
+        Arc::strong_count(&self.notify) > 1
     }
 
     pub(super) fn try_reserve_websocket(
@@ -245,7 +314,11 @@ impl WebDataBudget {
     }
 
     pub(super) fn notify(&self) -> Arc<Notify> {
-        Arc::clone(&self.notify)
+        let notify = Arc::clone(&self.notify);
+        // Pair with `has_waiters()` so the incremented strong count is visible
+        // before the waiter reads budget or session accounting.
+        fence(Ordering::SeqCst);
+        notify
     }
 
     pub(super) fn take_pressure(&self) -> bool {
@@ -309,11 +382,17 @@ impl WebDataBudget {
     }
 
     fn release_websocket(&self, owner: ProfileKey, bytes: usize) {
-        let mut state = self.state.lock();
-        state.websocket_bytes = state.websocket_bytes.saturating_sub(bytes);
-        remove_owner(&mut state.owner_bytes, owner, bytes);
-        drop(state);
-        self.notify.notify_waiters();
+        if bytes == 0 {
+            return;
+        }
+        {
+            let mut state = self.state.lock();
+            state.websocket_bytes = state.websocket_bytes.saturating_sub(bytes);
+            remove_owner(&mut state.owner_bytes, owner, bytes);
+        }
+        if self.has_waiters() {
+            self.notify.notify_waiters();
+        }
     }
 }
 
@@ -429,6 +508,42 @@ impl WebProcessRuntime {
             .release_queue_quiet(owner, bytes, items, control)
     }
 
+    /// Releases queue accounting without invoking wake callbacks unless waiters are registered.
+    pub(crate) fn release_pending_quiet_if_waiters(
+        &self,
+        owner: ProfileKey,
+        bytes: usize,
+        items: usize,
+        control: bool,
+    ) -> Option<Arc<Notify>> {
+        self.data_budget
+            .release_queue_quiet_if_waiters(owner, bytes, items, control)
+    }
+
+    /// Releases data queue capacity and attempts one control reservation under a single lock.
+    pub(crate) fn release_data_and_try_reserve_control_quiet(
+        &self,
+        owner: ProfileKey,
+        release_bytes: usize,
+        release_items: usize,
+        reserve_bytes: usize,
+        reserve_items: usize,
+    ) -> (bool, Option<Arc<Notify>>) {
+        let (reserved, notify) = self.data_budget.release_data_and_try_reserve_control(
+            owner,
+            release_bytes,
+            release_items,
+            reserve_bytes,
+            reserve_items,
+        );
+        if !reserved {
+            self.record_limit_hit();
+            self.telemetry
+                .record_rejection(WebRejectionReason::QueueGlobalCapacity);
+        }
+        (reserved, notify)
+    }
+
     /// Returns the shared notification source for global queue capacity changes.
     pub(crate) fn budget_notify(&self) -> Arc<Notify> {
         self.data_budget.notify()
@@ -463,6 +578,22 @@ pub(super) fn control_item_reserve(limits: &WebLimitsConfig) -> usize {
     limits
         .max_sessions_global
         .saturating_mul(16usize.saturating_add(limits.max_streams_per_session.saturating_mul(3)))
+}
+
+fn release_queue_locked(
+    state: &mut BudgetState,
+    owner: ProfileKey,
+    bytes: usize,
+    items: usize,
+    control: bool,
+) {
+    state.queue_bytes = state.queue_bytes.saturating_sub(bytes);
+    state.queue_items = state.queue_items.saturating_sub(items);
+    if control {
+        state.queue_control_bytes = state.queue_control_bytes.saturating_sub(bytes);
+        state.queue_control_items = state.queue_control_items.saturating_sub(items);
+    }
+    remove_owner(&mut state.owner_bytes, owner, bytes);
 }
 
 fn add_owner(values: &mut HashMap<ProfileKey, usize>, owner: ProfileKey, bytes: usize) {
