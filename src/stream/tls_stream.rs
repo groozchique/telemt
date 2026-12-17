@@ -277,14 +277,13 @@ enum TlsReaderState {
         header: HeaderBuffer<TLS_HEADER_SIZE>,
     },
 
-    /// Reading the TLS record body (payload)
-    ReadingBody {
-        record_type: u8,
-        length: usize,
-        buffer: BytesMut,
-    },
+    /// Streaming TLS Application Data payload directly into caller's ReadBuf
+    StreamingAppData { remaining: usize },
 
-    /// Have buffered data ready to yield to caller
+    /// Draining a control record body (ChangeCipherSpec or Alert) into a stack buffer
+    SkippingControl { record_type: u8, remaining: usize },
+
+    /// Have buffered data ready to yield to caller (e.g. coalesced handshake tail)
     Yielding { buffer: YieldBuffer },
 
     /// Stream encountered an error and cannot be used
@@ -304,7 +303,8 @@ impl StreamState for TlsReaderState {
         match self {
             Self::Idle => "Idle",
             Self::ReadingHeader { .. } => "ReadingHeader",
-            Self::ReadingBody { .. } => "ReadingBody",
+            Self::StreamingAppData { .. } => "StreamingAppData",
+            Self::SkippingControl { .. } => "SkippingControl",
             Self::Yielding { .. } => "Yielding",
             Self::Poisoned { .. } => "Poisoned",
         }
@@ -317,7 +317,7 @@ impl StreamState for TlsReaderState {
 ///
 /// This wrapper is responsible ONLY for TLS record framing and skipping
 /// non-data records (like CCS). It does not decrypt TLS: payload bytes are passed
-/// as-is to upper layers (crypto stream).
+/// directly into the caller's `ReadBuf` with zero per-record heap allocations.
 ///
 /// State machine overview:
 ///
@@ -326,20 +326,14 @@ impl StreamState for TlsReaderState {
 /// └──────────┘                    └───────┬───────┘
 ///      ▲                                  │
 ///      │                           header complete
-///      │                                  │
-///      │                                  ▼
-///      │                          ┌───────────────┐
-///      │        skip record       │  ReadingBody  │
-///      │ <-------- (CCS) -------- │               │
-///      │                          └───────┬───────┘
-///      │                                  │
-///      │                              body complete
-///      │                                  ▼
-///      │                          ┌───────────────┐
-///      │                          │   Yielding    │
-///      │                          └───────────────┘
+///      │                          ┌───────┴───────┐
+///      │                          ▼               ▼
+///      │                ┌──────────────────┐ ┌──────────────────┐
+///      │ <─ remaining=0 │ StreamingAppData │ │ SkippingControl  │
+///      │                └──────────────────┘ │   (CCS / Alert)  │
+///      │ <─────────────── CCS skipped ────── └──────────────────┘
 ///      │
-///      │    errors / w any state
+///      │    errors / any state
 ///      ▼
 /// ┌───────────────────────────────────────────────┐
 /// │                    Poisoned                   │
@@ -352,7 +346,6 @@ impl StreamState for TlsReaderState {
 pub struct FakeTlsReader<R> {
     upstream: R,
     state: TlsReaderState,
-    body_scratch: Vec<u8>,
 }
 
 impl<R> FakeTlsReader<R> {
@@ -360,7 +353,6 @@ impl<R> FakeTlsReader<R> {
         Self {
             upstream,
             state: TlsReaderState::Idle,
-            body_scratch: Vec::new(),
         }
     }
 
@@ -377,11 +369,6 @@ impl<R> FakeTlsReader<R> {
     pub fn into_inner_with_pending_plaintext(mut self) -> (R, Vec<u8>) {
         let pending = match std::mem::replace(&mut self.state, TlsReaderState::Idle) {
             TlsReaderState::Yielding { buffer } => buffer.as_slice().to_vec(),
-            TlsReaderState::ReadingBody {
-                record_type,
-                buffer,
-                ..
-            } if record_type == TLS_RECORD_APPLICATION => buffer.to_vec(),
             _ => Vec::new(),
         };
         (self.upstream, pending)
@@ -412,12 +399,6 @@ enum HeaderPollResult {
     Pending,
     Eof,
     Complete(TlsRecordHeader),
-    Error(io::Error),
-}
-
-enum BodyPollResult {
-    Pending,
-    Complete(Bytes),
     Error(io::Error),
 }
 
@@ -501,69 +482,17 @@ impl<R: AsyncRead + Unpin> AsyncRead for FakeTlsReader<R> {
                             }
 
                             let length = parsed.length as usize;
-                            this.state = TlsReaderState::ReadingBody {
-                                record_type: parsed.record_type,
-                                length,
-                                buffer: BytesMut::with_capacity(length),
-                            };
-                        }
-                    }
-                }
-
-                // Read TLS payload
-                TlsReaderState::ReadingBody {
-                    record_type,
-                    length,
-                    mut buffer,
-                } => {
-                    let result = poll_read_body(
-                        &mut this.upstream,
-                        cx,
-                        &mut buffer,
-                        length,
-                        &mut this.body_scratch,
-                    );
-
-                    match result {
-                        BodyPollResult::Pending => {
-                            this.state = TlsReaderState::ReadingBody {
-                                record_type,
-                                length,
-                                buffer,
-                            };
-                            return Poll::Pending;
-                        }
-                        BodyPollResult::Error(e) => {
-                            this.poison(Error::new(e.kind(), e.to_string()));
-                            return Poll::Ready(Err(e));
-                        }
-                        BodyPollResult::Complete(data) => {
-                            match record_type {
-                                TLS_RECORD_CHANGE_CIPHER => {
-                                    // CCS is expected in some clients, ignore it.
-                                    this.state = TlsReaderState::Idle;
-                                    continue;
-                                }
-
+                            match parsed.record_type {
                                 TLS_RECORD_APPLICATION => {
-                                    // This is what we actually want.
-                                    if data.is_empty() {
-                                        this.state = TlsReaderState::Idle;
-                                        continue;
-                                    }
-
-                                    this.state = TlsReaderState::Yielding {
-                                        buffer: YieldBuffer::new(data),
+                                    this.state =
+                                        TlsReaderState::StreamingAppData { remaining: length };
+                                }
+                                TLS_RECORD_CHANGE_CIPHER | TLS_RECORD_ALERT => {
+                                    this.state = TlsReaderState::SkippingControl {
+                                        record_type: parsed.record_type,
+                                        remaining: length,
                                     };
-                                    // loop continues and will yield immediately
                                 }
-
-                                TLS_RECORD_ALERT => {
-                                    // Treat TLS alert as EOF-like termination.
-                                    this.state = TlsReaderState::Idle;
-                                    return Poll::Ready(Ok(()));
-                                }
-
                                 TLS_RECORD_HANDSHAKE => {
                                     // After FakeTLS handshake is done, we do not expect any Handshake records.
                                     let err = Error::new(
@@ -573,16 +502,131 @@ impl<R: AsyncRead + Unpin> AsyncRead for FakeTlsReader<R> {
                                     this.poison(Error::new(err.kind(), err.to_string()));
                                     return Poll::Ready(Err(err));
                                 }
-
                                 _ => {
                                     let err = Error::new(
                                         ErrorKind::InvalidData,
-                                        format!("unknown TLS record type: 0x{:02x}", record_type),
+                                        format!(
+                                            "unknown TLS record type: 0x{:02x}",
+                                            parsed.record_type
+                                        ),
                                     );
                                     this.poison(Error::new(err.kind(), err.to_string()));
                                     return Poll::Ready(Err(err));
                                 }
                             }
+                        }
+                    }
+                }
+
+                // Stream Application Data directly into caller's ReadBuf
+                TlsReaderState::StreamingAppData { mut remaining } => {
+                    if remaining == 0 {
+                        this.state = TlsReaderState::Idle;
+                        continue;
+                    }
+
+                    if buf.remaining() == 0 {
+                        this.state = TlsReaderState::StreamingAppData { remaining };
+                        return Poll::Ready(Ok(()));
+                    }
+
+                    let to_read = remaining.min(buf.remaining());
+                    let unfilled = buf.initialize_unfilled_to(to_read);
+                    let mut sub = ReadBuf::new(unfilled);
+
+                    match Pin::new(&mut this.upstream).poll_read(cx, &mut sub) {
+                        Poll::Pending => {
+                            this.state = TlsReaderState::StreamingAppData { remaining };
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            this.poison(Error::new(e.kind(), e.to_string()));
+                            return Poll::Ready(Err(e));
+                        }
+                        Poll::Ready(Ok(())) => {
+                            let n = sub.filled().len();
+                            if n == 0 {
+                                let err = Error::new(
+                                    ErrorKind::UnexpectedEof,
+                                    format!(
+                                        "unexpected EOF in TLS body ({} bytes remaining)",
+                                        remaining
+                                    ),
+                                );
+                                this.poison(Error::new(err.kind(), err.to_string()));
+                                return Poll::Ready(Err(err));
+                            }
+
+                            buf.advance(n);
+                            remaining -= n;
+                            if remaining == 0 {
+                                this.state = TlsReaderState::Idle;
+                            } else {
+                                this.state = TlsReaderState::StreamingAppData { remaining };
+                            }
+                            return Poll::Ready(Ok(()));
+                        }
+                    }
+                }
+
+                // Drain control record body (CCS / Alert) into a tiny stack buffer
+                TlsReaderState::SkippingControl {
+                    record_type,
+                    mut remaining,
+                } => {
+                    let mut discard = [0u8; 4];
+                    while remaining > 0 {
+                        let to_read = remaining.min(discard.len());
+                        let mut sub = ReadBuf::new(&mut discard[..to_read]);
+
+                        match Pin::new(&mut this.upstream).poll_read(cx, &mut sub) {
+                            Poll::Pending => {
+                                this.state = TlsReaderState::SkippingControl {
+                                    record_type,
+                                    remaining,
+                                };
+                                return Poll::Pending;
+                            }
+                            Poll::Ready(Err(e)) => {
+                                this.poison(Error::new(e.kind(), e.to_string()));
+                                return Poll::Ready(Err(e));
+                            }
+                            Poll::Ready(Ok(())) => {
+                                let n = sub.filled().len();
+                                if n == 0 {
+                                    let err = Error::new(
+                                        ErrorKind::UnexpectedEof,
+                                        format!(
+                                            "unexpected EOF in TLS body ({} bytes remaining)",
+                                            remaining
+                                        ),
+                                    );
+                                    this.poison(Error::new(err.kind(), err.to_string()));
+                                    return Poll::Ready(Err(err));
+                                }
+                                remaining -= n;
+                            }
+                        }
+                    }
+
+                    match record_type {
+                        TLS_RECORD_CHANGE_CIPHER => {
+                            // CCS is expected in some clients, ignore it.
+                            this.state = TlsReaderState::Idle;
+                            continue;
+                        }
+                        TLS_RECORD_ALERT => {
+                            // Treat TLS alert as EOF-like termination.
+                            this.state = TlsReaderState::Idle;
+                            return Poll::Ready(Ok(()));
+                        }
+                        _ => {
+                            let err = Error::new(
+                                ErrorKind::InvalidData,
+                                format!("unknown TLS record type: 0x{:02x}", record_type),
+                            );
+                            this.poison(Error::new(err.kind(), err.to_string()));
+                            return Poll::Ready(Err(err));
                         }
                     }
                 }
@@ -635,73 +679,63 @@ fn poll_read_header<R: AsyncRead + Unpin>(
     }
 }
 
-/// Poll to read record body (standalone function to avoid borrow issues)
-fn poll_read_body<R: AsyncRead + Unpin>(
-    upstream: &mut R,
-    cx: &mut Context<'_>,
-    buffer: &mut BytesMut,
-    target_len: usize,
-    scratch: &mut Vec<u8>,
-) -> BodyPollResult {
-    while buffer.len() < target_len {
-        let remaining = target_len - buffer.len();
-        let chunk_len = remaining.min(8192);
-
-        if scratch.len() < chunk_len {
-            scratch.resize(chunk_len, 0);
-        }
-
-        let n = {
-            let mut read_buf = ReadBuf::new(&mut scratch[..chunk_len]);
-            match Pin::new(&mut *upstream).poll_read(cx, &mut read_buf) {
-                Poll::Pending => return BodyPollResult::Pending,
-                Poll::Ready(Err(e)) => return BodyPollResult::Error(e),
-                Poll::Ready(Ok(())) => read_buf.filled().len(),
-            }
-        };
-
-        if n == 0 {
-            return BodyPollResult::Error(Error::new(
-                ErrorKind::UnexpectedEof,
-                format!(
-                    "unexpected EOF in TLS body (got {} of {} bytes)",
-                    buffer.len(),
-                    target_len
-                ),
-            ));
-        }
-        buffer.extend_from_slice(&scratch[..n]);
-    }
-
-    BodyPollResult::Complete(buffer.split().freeze())
-}
-
 impl<R: AsyncRead + Unpin> FakeTlsReader<R> {
     /// Read exactly n bytes through TLS layer.
     ///
     /// This accumulates data across multiple TLS ApplicationData records.
+    /// If the final ApplicationData record extends beyond `n` bytes, any
+    /// remaining bytes of that record are drained into `Yielding` so that
+    /// `into_inner_with_pending_plaintext` can reframe a coalesced tail
+    /// without leaving an unframed partial record on the raw transport.
     pub async fn read_exact(&mut self, n: usize) -> Result<Bytes> {
         if self.is_poisoned() {
             return Err(self.take_poison_error());
         }
 
-        let mut result = BytesMut::with_capacity(n);
+        let mut result = vec![0u8; n];
+        let mut filled = 0;
 
-        while result.len() < n {
-            let mut buf = vec![0u8; n - result.len()];
-            let read = AsyncReadExt::read(self, &mut buf).await?;
+        while filled < n {
+            let read = AsyncReadExt::read(self, &mut result[filled..]).await?;
 
             if read == 0 {
                 return Err(Error::new(
                     ErrorKind::UnexpectedEof,
-                    format!("expected {} bytes, got {}", n, result.len()),
+                    format!("expected {} bytes, got {}", n, filled),
                 ));
             }
 
-            result.extend_from_slice(&buf[..read]);
+            filled += read;
         }
 
-        Ok(result.freeze())
+        if let TlsReaderState::StreamingAppData { remaining } = self.state {
+            if remaining > 0 {
+                let mut tail = vec![0u8; remaining];
+                let mut tail_filled = 0;
+                while tail_filled < remaining {
+                    let read = AsyncReadExt::read(self, &mut tail[tail_filled..]).await?;
+                    if read == 0 {
+                        let err = Error::new(
+                            ErrorKind::UnexpectedEof,
+                            format!(
+                                "unexpected EOF in TLS body ({} bytes remaining)",
+                                remaining - tail_filled
+                            ),
+                        );
+                        self.poison(Error::new(err.kind(), err.to_string()));
+                        return Err(err);
+                    }
+                    tail_filled += read;
+                }
+                self.state = TlsReaderState::Yielding {
+                    buffer: YieldBuffer::new(Bytes::from(tail)),
+                };
+            } else {
+                self.state = TlsReaderState::Idle;
+            }
+        }
+
+        Ok(Bytes::from(result))
     }
 }
 
@@ -1448,7 +1482,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_tls_reader_unexpected_eof_body() {
-        // Valid header but truncated body
+        // Valid header (length = 16) but truncated body (only 8 bytes)
         let mut record = vec![
             TLS_RECORD_APPLICATION,
             TLS_VERSION[0],
@@ -1456,15 +1490,148 @@ mod tests {
             0x00,
             0x10, // length = 16
         ];
-        record.extend_from_slice(&[0u8; 8]); // Only 8 bytes of body
+        record.extend_from_slice(&[0x5Au8; 8]); // Only 8 bytes of body
 
         let reader = ChunkedReader::new(&record, 100);
         let mut tls_reader = FakeTlsReader::new(reader);
 
         let mut buf = vec![0u8; 16];
-        let result = tls_reader.read(&mut buf).await;
+        let first = tls_reader.read(&mut buf).await.unwrap();
+        assert_eq!(first, 8);
+        assert_eq!(&buf[..8], &[0x5Au8; 8]);
+        assert_eq!(tls_reader.state_name(), "StreamingAppData");
 
-        assert!(result.is_err());
+        let err = tls_reader.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert!(tls_reader.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn test_tls_reader_streaming_app_data_larger_than_read_buf() {
+        let payload1: Vec<u8> = (0..100)
+            .map(|i| (i as u8).wrapping_mul(3).wrapping_add(1))
+            .collect();
+        let payload2: Vec<u8> = (0..40)
+            .map(|i| (i as u8).wrapping_mul(7).wrapping_add(5))
+            .collect();
+
+        let mut wire = build_tls_record(&payload1);
+        wire.extend_from_slice(&build_tls_record(&payload2));
+
+        let reader = ChunkedReader::new(&wire, 256);
+        let mut tls_reader = FakeTlsReader::new(reader);
+
+        let mut got1 = Vec::new();
+        let mut small = [0u8; 13];
+        while got1.len() < payload1.len() {
+            let n = tls_reader.read(&mut small).await.unwrap();
+            assert!(n > 0);
+            got1.extend_from_slice(&small[..n]);
+            if got1.len() < payload1.len() {
+                assert_eq!(tls_reader.state_name(), "StreamingAppData");
+            }
+        }
+        assert_eq!(got1, payload1);
+        assert_eq!(tls_reader.state_name(), "Idle");
+
+        let mut got2 = Vec::new();
+        while got2.len() < payload2.len() {
+            let n = tls_reader.read(&mut small).await.unwrap();
+            assert!(n > 0);
+            got2.extend_from_slice(&small[..n]);
+        }
+        assert_eq!(got2, payload2);
+        assert_eq!(tls_reader.state_name(), "Idle");
+        assert_eq!(tls_reader.read(&mut small).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_tls_reader_interleaved_ccs_fragmented_app_data_and_alert_eof() {
+        let part1 = b"first-fragmented-payload";
+        let part2 = b"second-fragmented-payload";
+        let alert = [
+            TLS_RECORD_ALERT,
+            TLS_VERSION[0],
+            TLS_VERSION[1],
+            0x00,
+            0x02,
+            0x01,
+            0x00, // close_notify
+        ];
+
+        let mut wire = build_ccs_record();
+        wire.extend_from_slice(&build_tls_record(part1));
+        wire.extend_from_slice(&build_ccs_record());
+        wire.extend_from_slice(&build_tls_record(part2));
+        wire.extend_from_slice(&alert);
+        wire.extend_from_slice(&build_tls_record(b"trailing-after-alert"));
+
+        // 1-byte upstream chunks fragment every header, CCS, AppData, and 2-byte Alert.
+        let reader = ChunkedReader::new(&wire, 1);
+        let mut tls_reader = FakeTlsReader::new(reader);
+
+        let mut received = Vec::new();
+        let mut buf = [0u8; 7];
+        loop {
+            let n = tls_reader.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+        }
+
+        let mut expected = part1.to_vec();
+        expected.extend_from_slice(part2);
+        assert_eq!(received, expected);
+        assert_eq!(tls_reader.state_name(), "Idle");
+        assert!(!tls_reader.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn test_tls_reader_unexpected_eof_mid_streaming_poisons() {
+        let mut wire = vec![
+            TLS_RECORD_APPLICATION,
+            TLS_VERSION[0],
+            TLS_VERSION[1],
+            0x00,
+            0x20, // length = 32
+        ];
+        wire.extend_from_slice(&[0xABu8; 10]);
+
+        let reader = ChunkedReader::new(&wire, 4);
+        let mut tls_reader = FakeTlsReader::new(reader);
+
+        let mut buf = [0u8; 6];
+        assert_eq!(tls_reader.read(&mut buf).await.unwrap(), 4);
+        assert_eq!(tls_reader.state_name(), "StreamingAppData");
+        assert_eq!(tls_reader.read(&mut buf).await.unwrap(), 4);
+        assert_eq!(tls_reader.read(&mut buf).await.unwrap(), 2);
+
+        let err = tls_reader.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert!(tls_reader.is_poisoned());
+
+        // Subsequent reads stay poisoned.
+        assert!(tls_reader.read(&mut buf).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_tls_reader_unexpected_handshake_rejects_at_header() {
+        let record = [
+            TLS_RECORD_HANDSHAKE,
+            TLS_VERSION[0],
+            TLS_VERSION[1],
+            0x00,
+            0x04, // valid handshake length, body intentionally omitted
+        ];
+
+        let reader = ChunkedReader::new(&record, 100);
+        let mut tls_reader = FakeTlsReader::new(reader);
+
+        let mut buf = [0u8; 8];
+        let err = tls_reader.read(&mut buf).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(tls_reader.is_poisoned());
     }
 
     // ============= Header Parsing Tests =============

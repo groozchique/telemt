@@ -1,20 +1,31 @@
 use super::*;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 
-#[test]
-fn reading_body_pending_application_plaintext_is_preserved_on_into_inner() {
-    let sample = b"coalesced-tail-after-mtproto";
-    let mut reader = FakeTlsReader::new(tokio::io::empty());
-    reader.state = TlsReaderState::ReadingBody {
-        record_type: TLS_RECORD_APPLICATION,
-        length: sample.len(),
-        buffer: BytesMut::from(&sample[..]),
-    };
+#[tokio::test]
+async fn coalesced_tail_after_read_exact_is_preserved_on_into_inner() {
+    let prefix = b"0123456789abcdef";
+    let tail = b"coalesced-tail-after-mtproto";
+    let mut payload = Vec::with_capacity(prefix.len() + tail.len());
+    payload.extend_from_slice(prefix);
+    payload.extend_from_slice(tail);
+
+    let mut wire = vec![
+        TLS_RECORD_APPLICATION,
+        TLS_VERSION[0],
+        TLS_VERSION[1],
+        (payload.len() >> 8) as u8,
+        payload.len() as u8,
+    ];
+    wire.extend_from_slice(&payload);
+
+    let mut reader = FakeTlsReader::new(std::io::Cursor::new(wire));
+    let got = reader.read_exact(prefix.len()).await.unwrap();
+    assert_eq!(&got[..], prefix);
 
     let (_inner, pending) = reader.into_inner_with_pending_plaintext();
     assert_eq!(
-        pending, sample,
-        "partial application-data body must survive into fallback path"
+        pending, tail,
+        "coalesced application-data tail must survive into fallback path"
     );
 }
 
@@ -31,20 +42,27 @@ fn yielding_pending_plaintext_is_preserved_on_into_inner() {
 }
 
 #[test]
-fn reading_body_non_application_record_does_not_produce_plaintext() {
-    let sample = b"unexpected-handshake-fragment";
-    let mut reader = FakeTlsReader::new(tokio::io::empty());
-    reader.state = TlsReaderState::ReadingBody {
-        record_type: TLS_RECORD_HANDSHAKE,
-        length: sample.len(),
-        buffer: BytesMut::from(&sample[..]),
-    };
+fn streaming_and_control_states_do_not_produce_pending_plaintext() {
+    for state in [
+        TlsReaderState::StreamingAppData { remaining: 64 },
+        TlsReaderState::SkippingControl {
+            record_type: TLS_RECORD_CHANGE_CIPHER,
+            remaining: 1,
+        },
+        TlsReaderState::SkippingControl {
+            record_type: TLS_RECORD_ALERT,
+            remaining: 2,
+        },
+    ] {
+        let mut reader = FakeTlsReader::new(tokio::io::empty());
+        reader.state = state;
 
-    let (_inner, pending) = reader.into_inner_with_pending_plaintext();
-    assert!(
-        pending.is_empty(),
-        "non-application partial body must not be surfaced as plaintext"
-    );
+        let (_inner, pending) = reader.into_inner_with_pending_plaintext();
+        assert!(
+            pending.is_empty(),
+            "streaming/control states buffer no decoded plaintext inside FakeTlsReader"
+        );
+    }
 }
 
 #[test]
@@ -67,13 +85,16 @@ fn partial_header_state_does_not_produce_plaintext() {
 #[test]
 fn edge_zero_length_application_fragment_remains_empty_without_panics() {
     let mut reader = FakeTlsReader::new(tokio::io::empty());
-    reader.state = TlsReaderState::ReadingBody {
-        record_type: TLS_RECORD_APPLICATION,
-        length: 0,
-        buffer: BytesMut::new(),
-    };
+    reader.state = TlsReaderState::StreamingAppData { remaining: 0 };
 
     let (_inner, pending) = reader.into_inner_with_pending_plaintext();
+    assert!(pending.is_empty());
+
+    let mut yielding = FakeTlsReader::new(tokio::io::empty());
+    yielding.state = TlsReaderState::Yielding {
+        buffer: YieldBuffer::new(Bytes::new()),
+    };
+    let (_inner, pending) = yielding.into_inner_with_pending_plaintext();
     assert!(pending.is_empty());
 }
 
@@ -99,10 +120,8 @@ fn stress_large_application_fragment_survives_state_extraction() {
     }
 
     let mut reader = FakeTlsReader::new(tokio::io::empty());
-    reader.state = TlsReaderState::ReadingBody {
-        record_type: TLS_RECORD_APPLICATION,
-        length: payload.len(),
-        buffer: BytesMut::from(&payload[..]),
+    reader.state = TlsReaderState::Yielding {
+        buffer: YieldBuffer::new(Bytes::from(payload.clone())),
     };
 
     let (_inner, pending) = reader.into_inner_with_pending_plaintext();
@@ -127,22 +146,36 @@ fn light_fuzz_state_matrix_preserves_pending_contract() {
             *b = (seed as u8).wrapping_add(idx as u8);
         }
 
-        let record_type = match seed & 0x3 {
-            0 => TLS_RECORD_APPLICATION,
-            1 => TLS_RECORD_HANDSHAKE,
-            2 => TLS_RECORD_ALERT,
-            _ => TLS_RECORD_CHANGE_CIPHER,
-        };
-
         let mut reader = FakeTlsReader::new(tokio::io::empty());
-        reader.state = TlsReaderState::ReadingBody {
-            record_type,
-            length: payload.len(),
-            buffer: BytesMut::from(&payload[..]),
+        let expect_payload = match seed & 0x3 {
+            0 => {
+                reader.state = TlsReaderState::Yielding {
+                    buffer: YieldBuffer::new(Bytes::from(payload.clone())),
+                };
+                true
+            }
+            1 => {
+                reader.state = TlsReaderState::StreamingAppData { remaining: len };
+                false
+            }
+            2 => {
+                reader.state = TlsReaderState::SkippingControl {
+                    record_type: TLS_RECORD_ALERT,
+                    remaining: 2,
+                };
+                false
+            }
+            _ => {
+                reader.state = TlsReaderState::SkippingControl {
+                    record_type: TLS_RECORD_CHANGE_CIPHER,
+                    remaining: 1,
+                };
+                false
+            }
         };
 
         let (_inner, pending) = reader.into_inner_with_pending_plaintext();
-        if record_type == TLS_RECORD_APPLICATION {
+        if expect_payload {
             assert_eq!(pending, payload);
         } else {
             assert!(pending.is_empty());
