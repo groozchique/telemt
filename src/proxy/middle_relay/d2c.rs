@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) const USER_OCTETS_BATCH_FLUSH_BYTES: u64 = 64 * 1024;
 pub(super) const USER_OCTETS_BATCH_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+/// Flush cross-frame S2C coalescing batches before exceeding a single FakeTLS DRS record (~16044 B min).
+const ME_D2C_CROSS_FRAME_COALESCE_MAX_BYTES: usize = 16_000;
 
 #[derive(Clone, Copy)]
 pub(super) enum UserOctetsDirection {
@@ -44,7 +46,15 @@ impl<'a> SessionOctetsBatch<'a> {
 
     #[inline]
     pub(super) fn record(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
         self.record_at(bytes, Instant::now());
+    }
+
+    #[inline]
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending_bytes > 0
     }
 
     #[inline]
@@ -303,6 +313,393 @@ pub(super) enum MeWriterResponseOutcome {
     Close,
 }
 
+/// Accounting targets committed only after buffered S2C bytes are written to the client.
+pub(super) struct D2cCommitCtx<'a, 'b, 'c> {
+    pub(super) stats: &'a Stats,
+    pub(super) user: &'a str,
+    pub(super) user_stats: Option<&'a UserStats>,
+    pub(super) octets_batch: Option<&'b mut SessionOctetsBatch<'c>>,
+    pub(super) bytes_me2c: &'a AtomicU64,
+}
+
+impl D2cCommitCtx<'_, '_, '_> {
+    fn commit_data(&mut self, frames: u64, bytes: u64, mode: MeD2cWriteMode) {
+        if frames == 0 {
+            return;
+        }
+        self.bytes_me2c.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(octets_batch) = self.octets_batch.as_deref_mut() {
+            octets_batch.record(bytes);
+        } else if let Some(user_stats) = self.user_stats {
+            self.stats.add_user_octets_to_handle(user_stats, bytes);
+        } else {
+            self.stats.add_user_octets_to(self.user, bytes);
+        }
+        self.stats.add_me_d2c_payload_bytes_total(bytes);
+        for _ in 0..frames {
+            self.stats.increment_me_d2c_data_frames_total();
+            self.stats.increment_me_d2c_write_mode(mode);
+        }
+    }
+
+    fn commit_acks(&self, frames: u64) {
+        for _ in 0..frames {
+            self.stats.increment_me_d2c_ack_frames_total();
+        }
+    }
+}
+
+#[inline]
+fn record_single_quota_write_fail(stats: &Stats, quota_bytes: Option<u64>) {
+    if let Some(qb) = quota_bytes {
+        stats.add_quota_write_fail_bytes_total(qb);
+        stats.increment_quota_write_fail_events_total();
+    }
+}
+
+/// Accumulates framed ME->client payloads and 4-byte quickacks into a single
+/// mutable buffer so they can be encrypted in place and written as one record
+/// up to `ME_D2C_CROSS_FRAME_COALESCE_MAX_BYTES`.
+pub(super) struct D2cWriteBatch {
+    buf: Vec<u8>,
+    pending_data_frames: u64,
+    pending_data_bytes: u64,
+    pending_ack_frames: u64,
+    pending_quota_bytes: u64,
+    pending_quota_events: u64,
+}
+
+impl D2cWriteBatch {
+    pub(super) fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pending_data_frames: 0,
+            pending_data_bytes: 0,
+            pending_ack_frames: 0,
+            pending_quota_bytes: 0,
+            pending_quota_events: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    pub(super) fn reclaim_idle(&mut self) {
+        self.buf = Vec::new();
+    }
+
+    pub(super) fn shrink_on_exit(&mut self, threshold: usize) {
+        if self.buf.capacity() > threshold {
+            self.buf.clear();
+            self.buf.shrink_to(threshold);
+        } else {
+            self.buf.clear();
+        }
+    }
+
+    pub(super) fn maybe_shrink_hysteresis(
+        &mut self,
+        threshold: usize,
+        factor: usize,
+        stats: &Stats,
+    ) {
+        let shrink_trigger = threshold.saturating_mul(factor);
+        if self.buf.capacity() > shrink_trigger {
+            let cap_before = self.buf.capacity();
+            self.buf.shrink_to(threshold);
+            let cap_after = self.buf.capacity();
+            let bytes_freed = cap_before.saturating_sub(cap_after) as u64;
+            stats.observe_me_d2c_frame_buf_shrink(bytes_freed);
+        }
+    }
+
+    fn clear_pending_metrics(&mut self) {
+        self.pending_data_frames = 0;
+        self.pending_data_bytes = 0;
+        self.pending_ack_frames = 0;
+        self.pending_quota_bytes = 0;
+        self.pending_quota_events = 0;
+    }
+
+    fn record_quota_write_fail(&mut self, stats: &Stats) {
+        if self.pending_quota_events > 0 {
+            stats.add_quota_write_fail_bytes_total(self.pending_quota_bytes);
+            for _ in 0..self.pending_quota_events {
+                stats.increment_quota_write_fail_events_total();
+            }
+            self.pending_quota_bytes = 0;
+            self.pending_quota_events = 0;
+        }
+    }
+
+    pub(super) async fn flush<W>(
+        &mut self,
+        client_writer: &mut CryptoWriter<W>,
+        commit: &mut D2cCommitCtx<'_, '_, '_>,
+        cancel: &CancellationToken,
+    ) -> Result<()>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+
+        let result =
+            write_all_in_place_client_or_cancel(client_writer, self.buf.as_mut_slice(), cancel)
+                .await;
+        self.buf.clear();
+        match result {
+            Ok(()) => {
+                let data_frames = self.pending_data_frames;
+                let data_bytes = self.pending_data_bytes;
+                let ack_frames = self.pending_ack_frames;
+                self.clear_pending_metrics();
+                commit.commit_data(data_frames, data_bytes, MeD2cWriteMode::Coalesced);
+                commit.commit_acks(ack_frames);
+                Ok(())
+            }
+            Err(err) => {
+                self.record_quota_write_fail(commit.stats);
+                self.clear_pending_metrics();
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn append_or_write_payload<W>(
+        &mut self,
+        client_writer: &mut CryptoWriter<W>,
+        proto_tag: ProtoTag,
+        flags: u32,
+        data: &[u8],
+        rng: &SecureRandom,
+        commit: &mut D2cCommitCtx<'_, '_, '_>,
+        quota_bytes: Option<u64>,
+        cancel: &CancellationToken,
+    ) -> Result<MeD2cWriteMode>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let quickack = (flags & RPC_FLAG_QUICKACK) != 0;
+
+        let header_res: Result<([u8; 4], usize, usize, usize)> = match proto_tag {
+            ProtoTag::Abridged => {
+                if !data.len().is_multiple_of(4) {
+                    Err(ProxyError::Proxy(format!(
+                        "Abridged payload must be 4-byte aligned, got {}",
+                        data.len()
+                    )))
+                } else {
+                    let len_words = data.len() / 4;
+                    if len_words < 0x7f {
+                        let mut first = len_words as u8;
+                        if quickack {
+                            first |= 0x80;
+                        }
+                        Ok((
+                            [first, 0, 0, 0],
+                            1usize,
+                            0usize,
+                            1usize.saturating_add(data.len()),
+                        ))
+                    } else if len_words < (1 << 24) {
+                        let mut first = 0x7fu8;
+                        if quickack {
+                            first |= 0x80;
+                        }
+                        let lw = (len_words as u32).to_le_bytes();
+                        Ok((
+                            [first, lw[0], lw[1], lw[2]],
+                            4usize,
+                            0usize,
+                            4usize.saturating_add(data.len()),
+                        ))
+                    } else {
+                        Err(ProxyError::Proxy(format!(
+                            "Abridged frame too large: {}",
+                            data.len()
+                        )))
+                    }
+                }
+            }
+            ProtoTag::Intermediate | ProtoTag::Secure => {
+                let padding_res = if proto_tag == ProtoTag::Secure {
+                    if !is_valid_secure_payload_len(data.len()) {
+                        Err(ProxyError::Proxy(format!(
+                            "Secure payload must be 4-byte aligned, got {}",
+                            data.len()
+                        )))
+                    } else {
+                        Ok(secure_padding_len(data.len(), rng))
+                    }
+                } else {
+                    Ok(0)
+                };
+                match padding_res {
+                    Ok(padding_len) => {
+                        compute_intermediate_secure_wire_len(data.len(), padding_len, quickack).map(
+                            |(len_val, total)| (len_val.to_le_bytes(), 4usize, padding_len, total),
+                        )
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        };
+
+        let (header, header_len, padding_len, wire_len) = match header_res {
+            Ok(parts) => parts,
+            Err(err) => {
+                let _ = self.flush(client_writer, commit, cancel).await;
+                record_single_quota_write_fail(commit.stats, quota_bytes);
+                return Err(err);
+            }
+        };
+
+        if wire_len <= ME_D2C_SINGLE_WRITE_COALESCE_MAX_BYTES {
+            if !self.buf.is_empty()
+                && self.buf.len().saturating_add(wire_len) > ME_D2C_CROSS_FRAME_COALESCE_MAX_BYTES
+                && let Err(err) = self.flush(client_writer, commit, cancel).await
+            {
+                record_single_quota_write_fail(commit.stats, quota_bytes);
+                return Err(err);
+            }
+
+            self.buf.reserve(wire_len);
+            self.buf.extend_from_slice(&header[..header_len]);
+            self.buf.extend_from_slice(data);
+            if padding_len > 0 {
+                let start = self.buf.len();
+                self.buf.resize(start + padding_len, 0);
+                rng.fill(&mut self.buf[start..]);
+            }
+            self.pending_data_frames = self.pending_data_frames.saturating_add(1);
+            self.pending_data_bytes = self.pending_data_bytes.saturating_add(data.len() as u64);
+            if let Some(qb) = quota_bytes {
+                self.pending_quota_bytes = self.pending_quota_bytes.saturating_add(qb);
+                self.pending_quota_events = self.pending_quota_events.saturating_add(1);
+            }
+            if self.buf.len() >= ME_D2C_CROSS_FRAME_COALESCE_MAX_BYTES {
+                self.flush(client_writer, commit, cancel).await?;
+            }
+            return Ok(MeD2cWriteMode::Coalesced);
+        }
+
+        // Oversized frame (> ME_D2C_SINGLE_WRITE_COALESCE_MAX_BYTES): flush earlier coalesced frames first to keep wire order.
+        if let Err(err) = self.flush(client_writer, commit, cancel).await {
+            record_single_quota_write_fail(commit.stats, quota_bytes);
+            return Err(err);
+        }
+
+        let split_res = async {
+            let mut hdr = header;
+            write_all_in_place_client_or_cancel(client_writer, &mut hdr[..header_len], cancel)
+                .await?;
+            write_all_client_or_cancel(client_writer, data, cancel).await?;
+            if padding_len > 0 {
+                self.buf.clear();
+                self.buf.resize(padding_len, 0);
+                rng.fill(self.buf.as_mut_slice());
+                let pad_res = write_all_in_place_client_or_cancel(
+                    client_writer,
+                    self.buf.as_mut_slice(),
+                    cancel,
+                )
+                .await;
+                self.buf.clear();
+                pad_res?;
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = split_res {
+            record_single_quota_write_fail(commit.stats, quota_bytes);
+            return Err(err);
+        }
+
+        commit.commit_data(1, data.len() as u64, MeD2cWriteMode::Split);
+        Ok(MeD2cWriteMode::Split)
+    }
+
+    pub(super) async fn append_ack<W>(
+        &mut self,
+        client_writer: &mut CryptoWriter<W>,
+        proto_tag: ProtoTag,
+        confirm: u32,
+        commit: &mut D2cCommitCtx<'_, '_, '_>,
+        cancel: &CancellationToken,
+    ) -> Result<()>
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        if !self.buf.is_empty()
+            && self.buf.len().saturating_add(4) > ME_D2C_CROSS_FRAME_COALESCE_MAX_BYTES
+        {
+            self.flush(client_writer, commit, cancel).await?;
+        }
+        let bytes = if proto_tag == ProtoTag::Abridged {
+            confirm.to_be_bytes()
+        } else {
+            confirm.to_le_bytes()
+        };
+        self.buf.extend_from_slice(&bytes);
+        self.pending_ack_frames = self.pending_ack_frames.saturating_add(1);
+        if self.buf.len() >= ME_D2C_CROSS_FRAME_COALESCE_MAX_BYTES {
+            self.flush(client_writer, commit, cancel).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Consumes rate-limit budget without breaking coalescing when tokens are immediately
+/// available; flushes any buffered S2C bytes only right before sleeping for refill.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_traffic_budget_flushing_batch<W>(
+    lease: Option<&Arc<TrafficLease>>,
+    direction: RateDirection,
+    bytes: u64,
+    cancel: &CancellationToken,
+    write_batch: &mut D2cWriteBatch,
+    client_writer: &mut CryptoWriter<W>,
+    commit: &mut D2cCommitCtx<'_, '_, '_>,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    if bytes == 0 {
+        return Ok(());
+    }
+    let Some(lease) = lease else {
+        return Ok(());
+    };
+    let consume = lease.try_consume(direction, bytes);
+    if consume.granted >= bytes {
+        return Ok(());
+    }
+    if !write_batch.is_empty() {
+        write_batch.flush(client_writer, commit, cancel).await?;
+    }
+    let remaining = bytes.saturating_sub(consume.granted);
+    wait_for_traffic_budget_or_cancel(
+        Some(lease),
+        direction,
+        remaining,
+        cancel,
+        commit.stats,
+        None,
+    )
+    .await
+}
+
 #[cfg(test)]
 pub(crate) async fn process_me_writer_response<W>(
     response: MeResponse,
@@ -370,12 +767,21 @@ pub(crate) async fn process_me_writer_response_with_traffic_lease<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    process_me_writer_response_with_batch(
+    let mut write_batch = D2cWriteBatch {
+        buf: std::mem::take(frame_buf),
+        pending_data_frames: 0,
+        pending_data_bytes: 0,
+        pending_ack_frames: 0,
+        pending_quota_bytes: 0,
+        pending_quota_events: 0,
+    };
+    let result = process_me_writer_response_with_batch(
         response,
         client_writer,
         proto_tag,
         rng,
-        frame_buf,
+        &mut write_batch,
+        true,
         stats,
         user,
         quota_user_stats,
@@ -390,7 +796,9 @@ where
         ack_flush_immediate,
         batched,
     )
-    .await
+    .await;
+    *frame_buf = write_batch.buf;
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -399,7 +807,8 @@ pub(super) async fn process_me_writer_response_with_batch<W>(
     client_writer: &mut CryptoWriter<W>,
     proto_tag: ProtoTag,
     rng: &SecureRandom,
-    frame_buf: &mut Vec<u8>,
+    write_batch: &mut D2cWriteBatch,
+    flush_each_frame: bool,
     stats: &Stats,
     user: &str,
     user_stats: Option<&UserStats>,
@@ -417,6 +826,13 @@ pub(super) async fn process_me_writer_response_with_batch<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let mut commit = D2cCommitCtx {
+        stats,
+        user,
+        user_stats,
+        octets_batch,
+        bytes_me2c,
+    };
     match response {
         MeResponse::Data { flags, data, .. } => {
             if batched {
@@ -438,71 +854,64 @@ where
                 .await
                 {
                     Ok(_) => {}
-                    Err(MiddleQuotaReserveError::LimitExceeded) => {
-                        stats.increment_me_d2c_quota_reject_total(MeD2cQuotaRejectStage::PreWrite);
-                        return Err(ProxyError::DataQuotaExceeded {
-                            user: user.to_string(),
-                        });
-                    }
-                    Err(MiddleQuotaReserveError::Contended) => {
-                        return Err(ProxyError::Proxy(
-                            "ME D->C quota reservation contended".into(),
-                        ));
-                    }
-                    Err(MiddleQuotaReserveError::Cancelled) => {
-                        return Err(ProxyError::Proxy(
-                            "ME D->C quota reservation cancelled".into(),
-                        ));
-                    }
-                    Err(MiddleQuotaReserveError::DeadlineExceeded) => {
-                        return Err(ProxyError::Proxy(
-                            "ME D->C quota reservation deadline exceeded".into(),
-                        ));
+                    Err(err) => {
+                        // Best-effort flush of earlier authorized frames before surfacing the error.
+                        let _ = write_batch.flush(client_writer, &mut commit, cancel).await;
+                        return match err {
+                            MiddleQuotaReserveError::LimitExceeded => {
+                                stats.increment_me_d2c_quota_reject_total(
+                                    MeD2cQuotaRejectStage::PreWrite,
+                                );
+                                Err(ProxyError::DataQuotaExceeded {
+                                    user: user.to_string(),
+                                })
+                            }
+                            MiddleQuotaReserveError::Contended => Err(ProxyError::Proxy(
+                                "ME D->C quota reservation contended".into(),
+                            )),
+                            MiddleQuotaReserveError::Cancelled => Err(ProxyError::Proxy(
+                                "ME D->C quota reservation cancelled".into(),
+                            )),
+                            MiddleQuotaReserveError::DeadlineExceeded => Err(ProxyError::Proxy(
+                                "ME D->C quota reservation deadline exceeded".into(),
+                            )),
+                        };
                     }
                 }
             }
-            wait_for_traffic_budget_or_cancel(
+            let quota_bytes = quota_limit.map(|_| data_len);
+            if let Err(err) = wait_for_traffic_budget_flushing_batch(
                 traffic_lease,
                 RateDirection::Down,
                 data_len,
                 cancel,
-                stats,
-                None,
-            )
-            .await?;
-
-            let write_mode = match write_client_payload(
+                write_batch,
                 client_writer,
-                proto_tag,
-                flags,
-                &data,
-                rng,
-                frame_buf,
-                cancel,
+                &mut commit,
             )
             .await
             {
-                Ok(mode) => mode,
-                Err(err) => {
-                    if quota_limit.is_some() {
-                        stats.add_quota_write_fail_bytes_total(data_len);
-                        stats.increment_quota_write_fail_events_total();
-                    }
-                    return Err(err);
-                }
-            };
-
-            bytes_me2c.fetch_add(data_len, Ordering::Relaxed);
-            if let Some(octets_batch) = octets_batch {
-                octets_batch.record(data_len);
-            } else if let Some(user_stats) = user_stats {
-                stats.add_user_octets_to_handle(user_stats, data_len);
-            } else {
-                stats.add_user_octets_to(user, data_len);
+                record_single_quota_write_fail(commit.stats, quota_bytes);
+                return Err(err);
             }
-            stats.increment_me_d2c_data_frames_total();
-            stats.add_me_d2c_payload_bytes_total(data_len);
-            stats.increment_me_d2c_write_mode(write_mode);
+
+            let _write_mode = write_batch
+                .append_or_write_payload(
+                    client_writer,
+                    proto_tag,
+                    flags,
+                    &data,
+                    rng,
+                    &mut commit,
+                    quota_bytes,
+                    cancel,
+                )
+                .await?;
+            if flush_each_frame {
+                write_batch
+                    .flush(client_writer, &mut commit, cancel)
+                    .await?;
+            }
 
             Ok(MeWriterResponseOutcome::Continue {
                 frames: 1,
@@ -516,17 +925,24 @@ where
             } else {
                 trace!(conn_id, confirm, "ME->C quickack");
             }
-            wait_for_traffic_budget_or_cancel(
+            wait_for_traffic_budget_flushing_batch(
                 traffic_lease,
                 RateDirection::Down,
                 4,
                 cancel,
-                stats,
-                None,
+                write_batch,
+                client_writer,
+                &mut commit,
             )
             .await?;
-            write_client_ack(client_writer, proto_tag, confirm, cancel).await?;
-            stats.increment_me_d2c_ack_frames_total();
+            write_batch
+                .append_ack(client_writer, proto_tag, confirm, &mut commit, cancel)
+                .await?;
+            if flush_each_frame {
+                write_batch
+                    .flush(client_writer, &mut commit, cancel)
+                    .await?;
+            }
 
             Ok(MeWriterResponseOutcome::Continue {
                 frames: 1,
@@ -564,6 +980,7 @@ pub(in crate::proxy::middle_relay) fn compute_intermediate_secure_wire_len(
     Ok((len_val, total))
 }
 
+#[cfg(test)]
 pub(super) async fn write_client_payload<W>(
     client_writer: &mut CryptoWriter<W>,
     proto_tag: ProtoTag,
@@ -576,127 +993,60 @@ pub(super) async fn write_client_payload<W>(
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let quickack = (flags & RPC_FLAG_QUICKACK) != 0;
-
-    let write_mode = match proto_tag {
-        ProtoTag::Abridged => {
-            if !data.len().is_multiple_of(4) {
-                return Err(ProxyError::Proxy(format!(
-                    "Abridged payload must be 4-byte aligned, got {}",
-                    data.len()
-                )));
-            }
-
-            let len_words = data.len() / 4;
-            if len_words < 0x7f {
-                let mut first = len_words as u8;
-                if quickack {
-                    first |= 0x80;
-                }
-                let wire_len = 1usize.saturating_add(data.len());
-                if wire_len <= ME_D2C_SINGLE_WRITE_COALESCE_MAX_BYTES {
-                    frame_buf.clear();
-                    frame_buf.reserve(wire_len);
-                    frame_buf.push(first);
-                    frame_buf.extend_from_slice(data);
-                    write_all_client_or_cancel(client_writer, frame_buf.as_slice(), cancel).await?;
-                    MeD2cWriteMode::Coalesced
-                } else {
-                    let header = [first];
-                    write_all_client_or_cancel(client_writer, &header, cancel).await?;
-                    write_all_client_or_cancel(client_writer, data, cancel).await?;
-                    MeD2cWriteMode::Split
-                }
-            } else if len_words < (1 << 24) {
-                let mut first = 0x7fu8;
-                if quickack {
-                    first |= 0x80;
-                }
-                let lw = (len_words as u32).to_le_bytes();
-                let wire_len = 4usize.saturating_add(data.len());
-                if wire_len <= ME_D2C_SINGLE_WRITE_COALESCE_MAX_BYTES {
-                    frame_buf.clear();
-                    frame_buf.reserve(wire_len);
-                    frame_buf.extend_from_slice(&[first, lw[0], lw[1], lw[2]]);
-                    frame_buf.extend_from_slice(data);
-                    write_all_client_or_cancel(client_writer, frame_buf.as_slice(), cancel).await?;
-                    MeD2cWriteMode::Coalesced
-                } else {
-                    let header = [first, lw[0], lw[1], lw[2]];
-                    write_all_client_or_cancel(client_writer, &header, cancel).await?;
-                    write_all_client_or_cancel(client_writer, data, cancel).await?;
-                    MeD2cWriteMode::Split
-                }
-            } else {
-                return Err(ProxyError::Proxy(format!(
-                    "Abridged frame too large: {}",
-                    data.len()
-                )));
-            }
-        }
-        ProtoTag::Intermediate | ProtoTag::Secure => {
-            let padding_len = if proto_tag == ProtoTag::Secure {
-                if !is_valid_secure_payload_len(data.len()) {
-                    return Err(ProxyError::Proxy(format!(
-                        "Secure payload must be 4-byte aligned, got {}",
-                        data.len()
-                    )));
-                }
-                secure_padding_len(data.len(), rng)
-            } else {
-                0
-            };
-
-            let (len_val, total) =
-                compute_intermediate_secure_wire_len(data.len(), padding_len, quickack)?;
-            if total <= ME_D2C_SINGLE_WRITE_COALESCE_MAX_BYTES {
-                frame_buf.clear();
-                frame_buf.reserve(total);
-                frame_buf.extend_from_slice(&len_val.to_le_bytes());
-                frame_buf.extend_from_slice(data);
-                if padding_len > 0 {
-                    let start = frame_buf.len();
-                    frame_buf.resize(start + padding_len, 0);
-                    rng.fill(&mut frame_buf[start..]);
-                }
-                write_all_client_or_cancel(client_writer, frame_buf.as_slice(), cancel).await?;
-                MeD2cWriteMode::Coalesced
-            } else {
-                let header = len_val.to_le_bytes();
-                write_all_client_or_cancel(client_writer, &header, cancel).await?;
-                write_all_client_or_cancel(client_writer, data, cancel).await?;
-                if padding_len > 0 {
-                    frame_buf.clear();
-                    if frame_buf.capacity() < padding_len {
-                        frame_buf.reserve(padding_len);
-                    }
-                    frame_buf.resize(padding_len, 0);
-                    rng.fill(frame_buf.as_mut_slice());
-                    write_all_client_or_cancel(client_writer, frame_buf.as_slice(), cancel).await?;
-                }
-                MeD2cWriteMode::Split
-            }
-        }
+    let stats = Stats::new();
+    let bytes_me2c = AtomicU64::new(0);
+    let mut commit = D2cCommitCtx {
+        stats: &stats,
+        user: "",
+        user_stats: None,
+        octets_batch: None,
+        bytes_me2c: &bytes_me2c,
     };
-
-    Ok(write_mode)
+    let mut batch = D2cWriteBatch {
+        buf: std::mem::take(frame_buf),
+        pending_data_frames: 0,
+        pending_data_bytes: 0,
+        pending_ack_frames: 0,
+        pending_quota_bytes: 0,
+        pending_quota_events: 0,
+    };
+    batch.buf.clear();
+    let mode_res = batch
+        .append_or_write_payload(
+            client_writer,
+            proto_tag,
+            flags,
+            data,
+            rng,
+            &mut commit,
+            None,
+            cancel,
+        )
+        .await;
+    let res = match mode_res {
+        Ok(mode) => batch
+            .flush(client_writer, &mut commit, cancel)
+            .await
+            .map(|()| mode),
+        Err(err) => Err(err),
+    };
+    *frame_buf = batch.buf;
+    res
 }
 
-pub(super) async fn write_client_ack<W>(
+pub(super) async fn write_all_in_place_client_or_cancel<W>(
     client_writer: &mut CryptoWriter<W>,
-    proto_tag: ProtoTag,
-    confirm: u32,
+    bytes: &mut [u8],
     cancel: &CancellationToken,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let bytes = if proto_tag == ProtoTag::Abridged {
-        confirm.to_be_bytes()
-    } else {
-        confirm.to_le_bytes()
-    };
-    write_all_client_or_cancel(client_writer, &bytes, cancel).await
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ProxyError::MiddleClientWriterCancelled),
+        result = client_writer.write_all_in_place(bytes) => result.map_err(ProxyError::Io),
+    }
 }
 
 pub(super) async fn write_all_client_or_cancel<W>(

@@ -54,8 +54,8 @@ use self::c2me::{
     should_yield_c2me_sender,
 };
 use self::d2c::{
-    MeD2cFlushPolicy, MeWriterResponseOutcome, SessionOctetsBatch, UserOctetsDirection,
-    classify_me_d2c_flush_reason, flush_client_or_cancel,
+    D2cCommitCtx, D2cWriteBatch, MeD2cFlushPolicy, MeWriterResponseOutcome, SessionOctetsBatch,
+    UserOctetsDirection, classify_me_d2c_flush_reason, flush_client_or_cancel,
     me_d2c_flush_reason_requires_client_flush, observe_me_d2c_flush_event,
     process_me_writer_response_with_batch,
 };

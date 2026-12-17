@@ -762,6 +762,81 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
     }
 }
 
+impl<W: AsyncWrite + Unpin> CryptoWriter<W> {
+    /// Encrypt `buf` in place and write all bytes to the upstream writer without
+    /// copying through `self.scratch`.
+    ///
+    /// Cancelling the returned future after encryption begins poisons the writer
+    /// so subsequent writes cannot desynchronize the AES-CTR keystream.
+    pub async fn write_all_in_place(&mut self, buf: &mut [u8]) -> Result<()> {
+        if matches!(self.state, CryptoWriterState::Poisoned { .. }) {
+            return Err(self.take_poison_error());
+        }
+
+        if buf.is_empty() {
+            return Ok(());
+        }
+
+        // Preserve strict ciphertext ordering if a prior AsyncWrite left pending bytes.
+        std::future::poll_fn(|cx| self.poll_flush_pending(cx)).await?;
+
+        self.encryptor.apply(buf);
+
+        struct CancelPoisonGuard<'a, W> {
+            writer: &'a mut CryptoWriter<W>,
+            armed: bool,
+        }
+
+        impl<W> Drop for CancelPoisonGuard<'_, W> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.writer.poison(io::Error::new(
+                        ErrorKind::Interrupted,
+                        "in-place encrypted write cancelled before completion",
+                    ));
+                }
+            }
+        }
+
+        let mut guard = CancelPoisonGuard {
+            writer: self,
+            armed: true,
+        };
+        let mut written = 0usize;
+
+        std::future::poll_fn(|cx| {
+            while written < buf.len() {
+                match Pin::new(&mut guard.writer.upstream).poll_write(cx, &buf[written..]) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(e)) => {
+                        guard.writer.poison(io::Error::new(e.kind(), e.to_string()));
+                        guard.armed = false;
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Ok(0)) => {
+                        let err = io::Error::new(
+                            ErrorKind::WriteZero,
+                            "upstream returned 0 bytes written",
+                        );
+                        guard
+                            .writer
+                            .poison(io::Error::new(err.kind(), err.to_string()));
+                        guard.armed = false;
+                        return Poll::Ready(Err(err));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        written = written.saturating_add(n).min(buf.len());
+                    }
+                }
+            }
+
+            guard.armed = false;
+            Poll::Ready(Ok(()))
+        })
+        .await
+    }
+}
+
 // ============= PassthroughStream =============
 
 /// Passthrough stream for fast mode - no encryption/decryption
@@ -1141,5 +1216,142 @@ mod tests {
         expected.extend_from_slice(&first);
         expected.extend_from_slice(&second);
         assert_eq!(decrypted, expected);
+    }
+
+    #[tokio::test]
+    async fn write_all_in_place_matches_write_all_with_zero_scratch() {
+        struct ChunkedSink {
+            bytes: Vec<u8>,
+            max_chunk: usize,
+            allowance: usize,
+        }
+
+        impl AsyncWrite for ChunkedSink {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize>> {
+                let this = self.get_mut();
+                if this.allowance == 0 {
+                    return Poll::Pending;
+                }
+                let n = buf.len().min(this.max_chunk).min(this.allowance);
+                this.bytes.extend_from_slice(&buf[..n]);
+                this.allowance -= n;
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut writer = CryptoWriter::new(
+            ChunkedSink {
+                bytes: Vec::new(),
+                max_chunk: 17,
+                allowance: usize::MAX,
+            },
+            test_ctr(),
+            64 * 1024,
+        );
+        let mut part1 = b"hello-in-place-first-frame-".to_vec();
+        let mut part2 = vec![0x5Au8; 1024];
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&part1);
+        expected.extend_from_slice(&part2);
+
+        writer.write_all_in_place(&mut part1).await.unwrap();
+        writer.write_all_in_place(&mut part2).await.unwrap();
+        assert_eq!(
+            writer.scratch.capacity(),
+            0,
+            "write_all_in_place must not allocate CryptoWriter.scratch"
+        );
+        assert!(!writer.has_pending());
+
+        let mut decrypted = writer.get_ref().bytes.clone();
+        test_ctr().apply(&mut decrypted);
+        assert_eq!(decrypted, expected);
+
+        // Verify ordering when preceded by pending AsyncWrite ciphertext.
+        let mut writer2 = CryptoWriter::new(
+            ChunkedSink {
+                bytes: Vec::new(),
+                max_chunk: 64,
+                allowance: 8,
+            },
+            test_ctr(),
+            64 * 1024,
+        );
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let queued = b"pending-prefix-1234567890";
+        assert!(matches!(
+            Pin::new(&mut writer2).poll_write(&mut cx, queued),
+            Poll::Ready(Ok(n)) if n == queued.len()
+        ));
+        assert!(writer2.has_pending());
+
+        writer2.get_mut().allowance = usize::MAX;
+        let mut tail = b"-followed-by-in-place".to_vec();
+        writer2.write_all_in_place(&mut tail).await.unwrap();
+
+        let mut decrypted2 = writer2.get_ref().bytes.clone();
+        test_ctr().apply(&mut decrypted2);
+        let mut expected2 = queued.to_vec();
+        expected2.extend_from_slice(b"-followed-by-in-place");
+        assert_eq!(decrypted2, expected2);
+    }
+
+    #[test]
+    fn write_all_in_place_cancel_poisons_writer() {
+        struct PendingAfterFirst {
+            written: usize,
+        }
+
+        impl AsyncWrite for PendingAfterFirst {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize>> {
+                let this = self.get_mut();
+                if this.written == 0 {
+                    let n = buf.len().min(4);
+                    this.written += n;
+                    Poll::Ready(Ok(n))
+                } else {
+                    Poll::Pending
+                }
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut writer = CryptoWriter::new(PendingAfterFirst { written: 0 }, test_ctr(), 64 * 1024);
+        let mut payload = vec![0xAAu8; 32];
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        {
+            let mut fut = Box::pin(writer.write_all_in_place(&mut payload));
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        }
+
+        assert!(writer.is_poisoned());
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, b"next"),
+            Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted
+        ));
     }
 }
