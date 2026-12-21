@@ -29,6 +29,13 @@ where
     B: hyper::body::Body<Data = Bytes> + Send + 'static,
     B::Error: Error + Send + Sync + 'static,
 {
+    if !super::secrets::has_internal_credential(&request) {
+        let generation = runtime.active_generation();
+        let config = generation.config();
+        if let Some(web) = config.web.runtime.as_ref() {
+            super::secrets::mark_internal_credential(&mut request, web, runtime);
+        }
+    }
     if super::secrets::has_internal_credential(&request) {
         return super::response::private_not_found();
     }

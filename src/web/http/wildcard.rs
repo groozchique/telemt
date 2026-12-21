@@ -13,8 +13,12 @@ pub(super) fn prepare<B>(
     // A process-authentic credential can never reach the decoy. Established carriers
     // need no host-table lookup, HMAC derivation or host binding allocation.
     let suffix = request.uri().path().strip_prefix(&vhost.base);
-    if suffix
-        .is_some_and(|suffix| TRANSPORT_SUFFIXES.contains(&suffix) || suffix == WEBSOCKET_SUFFIX)
+    let is_carrier_route = suffix
+        .is_some_and(|suffix| TRANSPORT_SUFFIXES.contains(&suffix) || suffix == WEBSOCKET_SUFFIX);
+    if is_carrier_route && vhost.wildcard.is_none() {
+        return Ok(None);
+    }
+    if is_carrier_route
         && runtime.wildcard.is_some()
         && secrets::visit_metadata(request, |candidate| runtime.authentic_token(candidate))
     {

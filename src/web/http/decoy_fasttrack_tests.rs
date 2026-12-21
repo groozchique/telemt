@@ -369,3 +369,41 @@ async fn fasttrack_counters_remain_process_owned_across_generation_swap() {
     replacement.stop_sessions().await;
     replacement.stop_background_tasks().await;
 }
+
+#[tokio::test]
+async fn oversized_dummy_header_fails_closed_in_decoy() {
+    let capability = [80u8; 32];
+    let dummy = "A".repeat(15 * 1024);
+    let request_bytes = format!(
+        "GET /wrong HTTP/1.1\r\nHost: proxy.example.com\r\nX-Dummy: {dummy}\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes();
+
+    let observation = observe(WebDecoyFastTrackMode::Off, capability, request_bytes).await;
+    let (headers, body) = split_response(&observation.response);
+    assert!(headers.starts_with(b"HTTP/1.1 404"));
+    assert_eq!(response_header(headers, "cache-control"), "no-store");
+    assert_eq!(body, b"not found\n");
+}
+
+#[tokio::test]
+async fn real_credential_in_query_or_header_is_blocked_on_decoy() {
+    let capability = [81u8; 32];
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(capability);
+    for request_bytes in [
+        format!(
+            "GET /?bridge={encoded}&extra=1 HTTP/1.1\r\nHost: proxy.example.com\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes(),
+        format!(
+            "GET /wrong HTTP/1.1\r\nHost: proxy.example.com\r\nX-Leak: {encoded}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes(),
+    ] {
+        let observation = observe(WebDecoyFastTrackMode::Off, capability, request_bytes).await;
+        let (headers, body) = split_response(&observation.response);
+        assert!(headers.starts_with(b"HTTP/1.1 404"));
+        assert_eq!(response_header(headers, "cache-control"), "no-store");
+        assert_eq!(body, b"not found\n");
+    }
+}

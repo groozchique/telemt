@@ -363,4 +363,19 @@ test('upgraded websocket lane closure preserves sibling traffic',async page=>{
  assert.deepEqual(closes,[2]);env.close();await flush();
 });
 
+test('post-commit websocket lane stays open past websocketOpenMs without downlink frame',async page=>{
+ const {env,sockets,recoveries}=await laneSession(page);
+ env.send(frame(1,2));await flush();assert.equal(sockets.length,2);
+ const lane=sockets[1];lane.open();await flush();
+ assert.equal(lane.readyState,1);
+ await env.tick(15000+1000);
+ assert.equal(lane.readyState,1,'openTimer must be cleared on onopen');
+ assert.equal(recoveries().length,0);
+ const closes=binary(env).filter(value=>new Uint8Array(value)[0]===3).map(value=>new Uint8Array(value)[3]);
+ assert.deepEqual(closes,[]);
+ const upload=frame(2,2,[7]);env.send(upload);await flush();
+ assert.deepEqual(new Uint8Array(lane.sent.at(-1)),new Uint8Array(upload));
+ env.close();await flush();
+});
+
 (async()=>{const page=renderedPage();let failed=0;for(const {name,run} of tests){let timer;try{await Promise.race([run(page),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('test made no bounded progress')),5000)})]);console.log('ok - '+name)}catch(error){failed++;console.error('not ok - '+name+'\n'+error.stack)}finally{clearTimeout(timer)}}if(failed)process.exitCode=1})();

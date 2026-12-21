@@ -4,6 +4,9 @@ use super::capability::{canonical_credential, scan_capabilities};
 use crate::config::WebRuntimeConfig;
 use crate::web::manager::WebProcessRuntime;
 
+/// Caps candidate evaluations per request to bound CPU work on hostile headers.
+const MAX_CREDENTIAL_CANDIDATE_CHECKS: usize = 64;
+
 /// Request extension proving that metadata contains an authentic internal credential.
 #[derive(Clone, Copy)]
 struct InternalCredential;
@@ -33,19 +36,29 @@ pub(super) fn mark<B>(request: &mut Request<B>) {
 }
 
 /// Visits canonical raw or percent-decoded credential windows without allocating.
+/// Fails closed (returns `true`) once `MAX_CREDENTIAL_CANDIDATE_CHECKS` candidates
+/// have been evaluated so hostile headers cannot trigger unbounded HMAC/scan work.
 pub(super) fn visit_metadata<B>(
     request: &Request<B>,
     mut visit: impl FnMut(&[u8; 32]) -> bool,
 ) -> bool {
+    let mut checks = 0usize;
+    let mut bounded_visit = |candidate: &[u8; 32]| {
+        if checks >= MAX_CREDENTIAL_CANDIDATE_CHECKS {
+            return true;
+        }
+        checks += 1;
+        visit(candidate)
+    };
     let uri = request.uri();
     uri.authority()
-        .is_some_and(|value| visit_text(value.as_str().as_bytes(), &mut visit))
+        .is_some_and(|value| visit_text(value.as_str().as_bytes(), &mut bounded_visit))
         || uri
             .path_and_query()
-            .is_some_and(|value| visit_text(value.as_str().as_bytes(), &mut visit))
+            .is_some_and(|value| visit_text(value.as_str().as_bytes(), &mut bounded_visit))
         || request.headers().iter().any(|(name, value)| {
-            visit_text(name.as_str().as_bytes(), &mut visit)
-                || visit_text(value.as_bytes(), &mut visit)
+            visit_text(name.as_str().as_bytes(), &mut bounded_visit)
+                || visit_text(value.as_bytes(), &mut bounded_visit)
         })
 }
 
@@ -111,4 +124,48 @@ fn contains_secret(text: &[u8], config: &WebRuntimeConfig, runtime: &WebProcessR
         bool::from(scan_capabilities(&config.capabilities, candidate).matched)
             || runtime.authentic_token(candidate)
     })
+}
+
+#[cfg(test)]
+mod bounded_scan_tests {
+    use super::*;
+
+    #[test]
+    fn visit_metadata_caps_candidate_checks_and_fails_closed() {
+        let oversized = Request::builder()
+            .uri("/wrong")
+            .header("x-dummy", "A".repeat(15 * 1024))
+            .body(())
+            .unwrap();
+        let mut checks = 0usize;
+        assert!(visit_metadata(&oversized, |_| {
+            checks += 1;
+            false
+        }));
+        assert_eq!(checks, MAX_CREDENTIAL_CANDIDATE_CHECKS);
+
+        let exact_cap = Request::builder()
+            .uri("/wrong")
+            .header("x-dummy", "A".repeat(42 + MAX_CREDENTIAL_CANDIDATE_CHECKS))
+            .body(())
+            .unwrap();
+        let mut exact_checks = 0usize;
+        assert!(!visit_metadata(&exact_cap, |_| {
+            exact_checks += 1;
+            false
+        }));
+        assert_eq!(exact_checks, MAX_CREDENTIAL_CANDIDATE_CHECKS);
+
+        let over_cap = Request::builder()
+            .uri("/wrong")
+            .header("x-dummy", "A".repeat(43 + MAX_CREDENTIAL_CANDIDATE_CHECKS))
+            .body(())
+            .unwrap();
+        let mut over_checks = 0usize;
+        assert!(visit_metadata(&over_cap, |_| {
+            over_checks += 1;
+            false
+        }));
+        assert_eq!(over_checks, MAX_CREDENTIAL_CANDIDATE_CHECKS);
+    }
 }
