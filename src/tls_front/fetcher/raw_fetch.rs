@@ -39,9 +39,10 @@ pub(super) async fn fetch_via_raw_tls_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let overall_deadline = tokio::time::Instant::now() + connect_timeout;
     let rng = SecureRandom::new();
     let client_hello = build_client_hello(sni, &rng, profile, grease_enabled, deterministic);
-    timeout(connect_timeout, async {
+    tokio::time::timeout_at(overall_deadline, async {
         if let Some(header) = proxy_header.as_ref() {
             stream.write_all(&header).await?;
         }
@@ -52,18 +53,38 @@ where
     .await??;
 
     let mut records = Vec::new();
+    let mut saw_handshake = false;
     let mut app_records_seen = 0usize;
     // Read a bounded encrypted flight: ServerHello, CCS, certificate-like data,
     // and a small number of ticket-like tail records.
     for _ in 0..8 {
-        match timeout(connect_timeout, read_tls_record(&mut stream)).await {
+        let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let read_wait = if saw_handshake && app_records_seen >= 1 {
+            remaining.min(Duration::from_millis(150))
+        } else {
+            remaining
+        };
+        match timeout(read_wait, read_tls_record(&mut stream)).await {
             Ok(Ok(rec)) => {
-                if rec.0 == TLS_RECORD_APPLICATION {
+                if rec.0 == TLS_RECORD_HANDSHAKE {
+                    saw_handshake = true;
+                } else if rec.0 == TLS_RECORD_APPLICATION {
                     app_records_seen += 1;
                 }
                 records.push(rec);
             }
-            Ok(Err(e)) => return Err(e),
+            Ok(Err(e)) => {
+                if !records.is_empty()
+                    && e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
+                {
+                    break;
+                }
+                return Err(e);
+            }
             Err(_) => break,
         }
         if app_records_seen >= 4 {

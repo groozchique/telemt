@@ -5,8 +5,8 @@ use super::{
     MLKEM768_CLIENT_ENCAPSULATION_KEY_LEN, ProfileCacheValue, TLS_NAMED_GROUP_X25519,
     TLS_NAMED_GROUP_X25519MLKEM768, TlsFetchStrategy, X25519_KEY_SHARE_LEN, build_client_hello,
     build_tls_fetch_proxy_header, derive_behavior_profile, encode_tls13_certificate_message,
-    fetch_via_rustls_stream, order_profiles, profile_alpn, profile_cache, profile_cache_key,
-    remove_profile_if_unchanged,
+    fetch_via_raw_tls_stream, fetch_via_rustls, fetch_via_rustls_stream, order_profiles,
+    profile_alpn, profile_cache, profile_cache_key, remove_profile_if_unchanged,
 };
 use crate::config::TlsFetchProfile;
 use crate::crypto::SecureRandom;
@@ -14,7 +14,7 @@ use crate::protocol::constants::{
     TLS_RECORD_APPLICATION, TLS_RECORD_CHANGE_CIPHER, TLS_RECORD_HANDSHAKE,
 };
 use crate::tls_front::types::TlsProfileSource;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct ParsedClientHelloForTest {
     session_id: Vec<u8>,
@@ -522,4 +522,108 @@ fn test_build_tls_fetch_proxy_header_v1_with_tcp_addrs() {
         header,
         b"PROXY TCP4 198.51.100.10 203.0.113.20 42000 443\r\n"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rustls_fetch_times_out_on_stalled_tls_handshake() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.expect("accept");
+        let _ = done_rx.await;
+    });
+
+    let connect_timeout = Duration::from_millis(150);
+    let result = tokio::time::timeout(
+        connect_timeout * 2,
+        fetch_via_rustls(
+            "127.0.0.1",
+            addr.port(),
+            "example.com",
+            connect_timeout,
+            None,
+            None,
+            0,
+            None,
+            false,
+            &[],
+        ),
+    )
+    .await
+    .expect("rustls fetch must time out within 2 * timeout");
+    let _ = done_tx.send(());
+    let _ = server.await;
+
+    assert!(result.is_err(), "stalled TLS handshake must return Err");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn raw_fetch_returns_server_hello_on_eof_after_short_flight() {
+    let (client, mut server) = tokio::io::duplex(32 * 1024);
+    let server_task = tokio::spawn(async move {
+        let mut header = [0u8; 5];
+        server
+            .read_exact(&mut header)
+            .await
+            .expect("read ClientHello header");
+        let body_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let mut body = vec![0u8; body_len];
+        server
+            .read_exact(&mut body)
+            .await
+            .expect("read ClientHello body");
+
+        let mut server_hello = vec![0x02, 0x00, 0x00, 40];
+        server_hello.extend_from_slice(&[0x03, 0x03]);
+        server_hello.extend_from_slice(&[0x11; 32]);
+        server_hello.push(0x00);
+        server_hello.extend_from_slice(&[0x13, 0x01]);
+        server_hello.push(0x00);
+        server_hello.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(server_hello.len(), 44);
+
+        server
+            .write_all(&[TLS_RECORD_HANDSHAKE, 0x03, 0x03, 0x00, 44])
+            .await
+            .expect("write ServerHello header");
+        server
+            .write_all(&server_hello)
+            .await
+            .expect("write ServerHello body");
+        server
+            .write_all(&[TLS_RECORD_CHANGE_CIPHER, 0x03, 0x03, 0x00, 0x01, 0x01])
+            .await
+            .expect("write CCS record");
+        server
+            .write_all(&[TLS_RECORD_APPLICATION, 0x03, 0x03, 0x00, 16])
+            .await
+            .expect("write AppData header");
+        server
+            .write_all(&[0xaa; 16])
+            .await
+            .expect("write AppData body");
+        server.shutdown().await.expect("shutdown server stream");
+    });
+
+    let result = fetch_via_raw_tls_stream(
+        client,
+        "example.com",
+        Duration::from_secs(1),
+        None,
+        TlsFetchProfile::ModernChromeLike,
+        false,
+        true,
+    )
+    .await
+    .expect("short flight ending in EOF must succeed");
+    server_task.await.expect("server task must join");
+
+    assert_eq!(result.server_hello_parsed.version, [0x03, 0x03]);
+    assert_eq!(result.server_hello_parsed.cipher_suite, [0x13, 0x01]);
+    assert_eq!(result.behavior_profile.change_cipher_spec_count, 1);
+    assert_eq!(result.behavior_profile.source, TlsProfileSource::Raw);
+    assert_eq!(result.app_data_records_sizes, vec![16]);
 }

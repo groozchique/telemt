@@ -104,9 +104,10 @@ pub(super) async fn fetch_via_rustls(
     strict_route: bool,
     alpn_protocols: &[&[u8]],
 ) -> Result<TlsFetchResult> {
+    let deadline = tokio::time::Instant::now() + connect_timeout;
     #[cfg(unix)]
     if let Some(sock_path) = unix_sock {
-        match timeout(connect_timeout, UnixStream::connect(sock_path)).await {
+        match tokio::time::timeout_at(deadline, UnixStream::connect(sock_path)).await {
             Ok(Ok(stream)) => {
                 debug!(
                     sni = %sni,
@@ -114,8 +115,11 @@ pub(super) async fn fetch_via_rustls(
                     "Rustls fetch using mask unix socket"
                 );
                 let proxy_header = build_tls_fetch_proxy_header(proxy_protocol, None, None);
-                return fetch_via_rustls_stream(stream, host, sni, proxy_header, alpn_protocols)
-                    .await;
+                return tokio::time::timeout_at(
+                    deadline,
+                    fetch_via_rustls_stream(stream, host, sni, proxy_header, alpn_protocols),
+                )
+                .await?;
             }
             Ok(Err(e)) => {
                 warn!(
@@ -138,10 +142,16 @@ pub(super) async fn fetch_via_rustls(
     #[cfg(not(unix))]
     let _ = unix_sock;
 
-    let stream =
-        connect_tcp_with_upstream(host, port, connect_timeout, upstream, scope, strict_route)
-            .await?;
+    let stream = tokio::time::timeout_at(
+        deadline,
+        connect_tcp_with_upstream(host, port, connect_timeout, upstream, scope, strict_route),
+    )
+    .await??;
     let (src_addr, dst_addr) = socket_addrs_from_upstream_stream(&stream);
     let proxy_header = build_tls_fetch_proxy_header(proxy_protocol, src_addr, dst_addr);
-    fetch_via_rustls_stream(stream, host, sni, proxy_header, alpn_protocols).await
+    tokio::time::timeout_at(
+        deadline,
+        fetch_via_rustls_stream(stream, host, sni, proxy_header, alpn_protocols),
+    )
+    .await?
 }

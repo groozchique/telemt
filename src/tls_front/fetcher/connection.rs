@@ -16,33 +16,15 @@ pub(super) async fn connect_tcp_with_upstream(
     scope: Option<&str>,
     strict_route: bool,
 ) -> Result<UpstreamStream> {
-    if let Some(manager) = upstream {
-        let resolved = match manager.resolve_hostname(host, port).await {
-            Ok(addr) => Some(addr),
-            Err(e) => {
-                if strict_route {
-                    return Err(anyhow!(
-                        "upstream route DNS resolution failed for {host}:{port}: {e}"
-                    ));
-                }
-                warn!(
-                    host = %host,
-                    port = port,
-                    scope = ?scope,
-                    error = %e,
-                    "Upstream DNS resolution failed, using direct connect"
-                );
-                None
-            }
-        };
-
-        if let Some(addr) = resolved {
-            match manager.connect(addr, None, scope).await {
-                Ok(stream) => return Ok(stream),
+    let deadline = tokio::time::Instant::now() + connect_timeout;
+    tokio::time::timeout_at(deadline, async {
+        if let Some(manager) = upstream {
+            let resolved = match manager.resolve_hostname(host, port).await {
+                Ok(addr) => Some(addr),
                 Err(e) => {
                     if strict_route {
                         return Err(anyhow!(
-                            "upstream route connect failed for {host}:{port}: {e}"
+                            "upstream route DNS resolution failed for {host}:{port}: {e}"
                         ));
                     }
                     warn!(
@@ -50,22 +32,42 @@ pub(super) async fn connect_tcp_with_upstream(
                         port = port,
                         scope = ?scope,
                         error = %e,
-                        "Upstream connect failed, using direct connect"
+                        "Upstream DNS resolution failed, using direct connect"
                     );
-                    return Ok(UpstreamStream::Tcp(
-                        timeout(connect_timeout, TcpStream::connect(addr)).await??,
-                    ));
+                    None
                 }
+            };
+
+            if let Some(addr) = resolved {
+                match manager.connect(addr, None, scope).await {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) => {
+                        if strict_route {
+                            return Err(anyhow!(
+                                "upstream route connect failed for {host}:{port}: {e}"
+                            ));
+                        }
+                        warn!(
+                            host = %host,
+                            port = port,
+                            scope = ?scope,
+                            error = %e,
+                            "Upstream connect failed, using direct connect"
+                        );
+                        return Ok(UpstreamStream::Tcp(TcpStream::connect(addr).await?));
+                    }
+                }
+            } else if strict_route {
+                return Err(anyhow!(
+                    "upstream route resolution produced no usable address for {host}:{port}"
+                ));
             }
-        } else if strict_route {
-            return Err(anyhow!(
-                "upstream route resolution produced no usable address for {host}:{port}"
-            ));
         }
-    }
-    Ok(UpstreamStream::Tcp(
-        connect_with_dns_override(host, port, connect_timeout).await?,
-    ))
+        Ok(UpstreamStream::Tcp(
+            connect_with_dns_override(host, port, connect_timeout).await?,
+        ))
+    })
+    .await?
 }
 
 pub(super) fn socket_addrs_from_upstream_stream(
