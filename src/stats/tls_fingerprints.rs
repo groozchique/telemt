@@ -409,13 +409,12 @@ fn snapshot_row(key: &TlsFingerprintKey, entry: &TlsFingerprintEntry) -> TlsFing
 }
 
 fn sort_and_truncate(rows: &mut Vec<TlsFingerprintSnapshotRow>, limit: usize) {
-    rows.sort_by_key(|row| {
-        (
-            Reverse(row.total),
-            row.scope_key.clone(),
-            row.ja4.clone(),
-            row.ja3.clone(),
-        )
+    rows.sort_by(|a, b| {
+        Reverse(a.total)
+            .cmp(&Reverse(b.total))
+            .then_with(|| a.scope_key.cmp(&b.scope_key))
+            .then_with(|| a.ja4.cmp(&b.ja4))
+            .then_with(|| a.ja3.cmp(&b.ja3))
     });
     rows.truncate(limit);
 }

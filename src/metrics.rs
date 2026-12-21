@@ -310,7 +310,10 @@ fn tls_front_domains(config: &ProxyConfig) -> Vec<String> {
 }
 
 fn prometheus_label_value(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 async fn render_tls_front_profile_health(

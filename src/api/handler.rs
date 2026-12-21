@@ -40,7 +40,11 @@ pub(super) async fn handle(
         ));
     }
 
-    if !api_cfg.whitelist.is_empty() && !api_cfg.whitelist.iter().any(|net| net.contains(peer.ip()))
+    if !api_cfg.whitelist.is_empty()
+        && !api_cfg
+            .whitelist
+            .iter()
+            .any(|net| net.contains(peer.ip()) || net.contains(peer.ip().to_canonical()))
     {
         return match api_cfg.gray_action {
             ApiGrayAction::Api => Ok(error_response(

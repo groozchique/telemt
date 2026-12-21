@@ -296,7 +296,9 @@ impl WebDataBudget {
             .pending_bytes_global
             .saturating_sub(self.limits.control_bytes_global);
         let queue_data_bytes = state.queue_bytes.saturating_sub(state.queue_control_bytes);
-        if state.websocket_bytes > websocket_limit.saturating_sub(bytes)
+        if bytes > websocket_limit
+            || bytes > data_byte_limit
+            || state.websocket_bytes > websocket_limit.saturating_sub(bytes)
             || queue_data_bytes.saturating_add(state.websocket_bytes)
                 > data_byte_limit.saturating_sub(bytes)
         {

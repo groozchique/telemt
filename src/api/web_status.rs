@@ -61,7 +61,7 @@ pub(super) async fn render(
         0
     };
     let records = store.snapshot_matching(|record| record_matches(record, &query, since_millis));
-    let mut html = String::with_capacity(MAX_PAGE_BYTES);
+    let mut html = String::with_capacity(16 * 1024);
     push_page_start(&mut html);
     html.push_str("<h1>WEB status</h1>");
     push_filter_form(&mut html, &query);

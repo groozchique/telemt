@@ -192,6 +192,48 @@ async fn discovery_http_preserves_whitelist_gate() {
 }
 
 #[tokio::test]
+async fn discovery_http_allows_ipv4_mapped_ipv6_against_ipv4_whitelist() {
+    let fixture = Fixture::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let shared = fixture.shared.clone();
+    let server = tokio::spawn(async move {
+        let (stream, peer) = listener.accept().await.unwrap();
+        let mapped_peer = std::net::SocketAddr::new(
+            "::ffff:127.0.0.1".parse().unwrap(),
+            peer.port(),
+        );
+        http1::Builder::new()
+            .serve_connection(
+                hyper_util::rt::TokioIo::new(stream),
+                service_fn(move |request| handler::handle(request, mapped_peer, shared.clone())),
+            )
+            .await
+            .unwrap();
+    });
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let response = client
+        .get(format!("http://{address}/v1/capabilities"))
+        .header("Connection", "close")
+        .header("Authorization", "Bearer discovery-test")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert_eq!(body["ok"], true);
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn capabilities_http_does_not_wait_for_contended_me_pool() {
     let fixture = Fixture::new(false);
     // Keep the writer alive until after the HTTP response: a blocking sample

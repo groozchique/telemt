@@ -598,3 +598,33 @@ async fn test_render_config_watch_outcome_metrics() {
         output.contains("telemt_config_reload_rejected_total{reason=\"dns_overrides_rejected\"} 2")
     );
 }
+
+#[tokio::test]
+async fn test_render_user_metrics_escapes_label_values() {
+    let stats = Arc::new(Stats::new());
+    let shared_state = ProxySharedState::new();
+    let tracker = UserIpTracker::new();
+    let mut config = ProxyConfig::default();
+    let raw_user = "bob\"evil\nmetric 1";
+    config
+        .access
+        .user_max_unique_ips
+        .insert(raw_user.to_string(), 3);
+    stats.increment_user_connects(raw_user);
+
+    let output = render_metrics(
+        &stats,
+        shared_state.as_ref(),
+        &config,
+        &tracker,
+        None,
+        &TlsFullCertBudget::new(),
+        &test_web_publication(),
+        None,
+    )
+    .await;
+
+    assert!(output.contains(r#"telemt_user_connections_total{user="bob\"evil\nmetric 1"} 1"#));
+    assert!(output.contains(r#"telemt_user_unique_ips_limit{user="bob\"evil\nmetric 1"} 3"#));
+    assert!(!output.contains("user=\"bob\"evil\n"));
+}

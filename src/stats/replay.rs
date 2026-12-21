@@ -1,5 +1,5 @@
 use std::borrow::Borrow;
-use std::collections::hash_map::{DefaultHasher, RandomState};
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
@@ -68,6 +68,7 @@ pub struct ReplayChecker {
     handshake_shards: Vec<Mutex<ReplayShard>>,
     tls_shards: Vec<Mutex<ReplayShard>>,
     shard_mask: usize,
+    shard_hasher: RandomState,
     window: Duration,
     tls_window: Duration,
     checks: AtomicU64,
@@ -439,6 +440,7 @@ impl ReplayChecker {
             handshake_shards,
             tls_shards,
             shard_mask: num_shards - 1,
+            shard_hasher: RandomState::new(),
             window,
             tls_window: window.max(MIN_TLS_REPLAY_WINDOW),
             checks: AtomicU64::new(0),
@@ -469,9 +471,7 @@ impl ReplayChecker {
     }
 
     fn get_shard_idx(&self, key: &[u8]) -> usize {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        (hasher.finish() as usize) & self.shard_mask
+        (self.shard_hasher.hash_one(key) as usize) & self.shard_mask
     }
 
     fn check_and_add_internal(

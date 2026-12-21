@@ -174,3 +174,30 @@ fn combined_release_and_control_reserve_updates_accounting_and_wakes_waiter() {
     notify.notify_waiters();
     assert_eq!(counter.0.load(Ordering::Acquire), 2);
 }
+
+#[test]
+fn websocket_reservation_rejects_request_exceeding_limit_on_empty_budget() {
+    let limits = WebLimitsConfig::default();
+    let base_limit = watermark(
+        limits.websocket_bytes_global,
+        limits.websocket_admission_watermark_pct,
+    );
+    let data_limit = watermark(
+        limits.websocket_bytes_global,
+        limits.websocket_eviction_watermark_pct,
+    );
+    let budget = WebDataBudget::new(limits);
+
+    assert!(
+        budget
+            .try_reserve_websocket([1; 32], base_limit + 1, WebSocketBudgetClass::Base)
+            .is_none()
+    );
+    assert!(
+        budget
+            .try_reserve_websocket([1; 32], data_limit + 1, WebSocketBudgetClass::Data)
+            .is_none()
+    );
+    assert_eq!(budget.snapshot().websocket_bytes, 0);
+    assert!(budget.take_pressure());
+}

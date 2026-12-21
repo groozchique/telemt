@@ -141,45 +141,46 @@ pub(super) async fn render(
                 continue;
             }
             let user = entry.key();
+            let escaped_user = crate::metrics::prometheus_label_value(user.as_str());
             let s = entry.value();
             user_stats_emitted = user_stats_emitted.saturating_add(1);
             let _ = writeln!(
                 out,
                 "telemt_user_connections_total{{user=\"{}\"}} {}",
-                user,
+                escaped_user,
                 s.connects.load(std::sync::atomic::Ordering::Relaxed)
             );
             let _ = writeln!(
                 out,
                 "telemt_user_connections_current{{user=\"{}\"}} {}",
-                user,
+                escaped_user,
                 stats.get_process_user_curr_connects(user)
             );
             let _ = writeln!(
                 out,
                 "telemt_user_octets_from_client_total{{user=\"{}\"}} {}",
-                user,
+                escaped_user,
                 s.octets_from_client
                     .load(std::sync::atomic::Ordering::Relaxed)
             );
             let _ = writeln!(
                 out,
                 "telemt_user_octets_to_client_total{{user=\"{}\"}} {}",
-                user,
+                escaped_user,
                 s.octets_to_client
                     .load(std::sync::atomic::Ordering::Relaxed)
             );
             let _ = writeln!(
                 out,
                 "telemt_user_msgs_from_client_total{{user=\"{}\"}} {}",
-                user,
+                escaped_user,
                 s.msgs_from_client
                     .load(std::sync::atomic::Ordering::Relaxed)
             );
             let _ = writeln!(
                 out,
                 "telemt_user_msgs_to_client_total{{user=\"{}\"}} {}",
-                user,
+                escaped_user,
                 s.msgs_to_client.load(std::sync::atomic::Ordering::Relaxed)
             );
         }
@@ -241,26 +242,27 @@ pub(super) async fn render(
             } else {
                 0.0
             };
+            let escaped_user = crate::metrics::prometheus_label_value(user.as_str());
             let _ = writeln!(
                 out,
                 "telemt_user_unique_ips_current{{user=\"{}\"}} {}",
-                user, current
+                escaped_user, current
             );
             let _ = writeln!(
                 out,
                 "telemt_user_unique_ips_recent_window{{user=\"{}\"}} {}",
-                user,
+                escaped_user,
                 recent_counts.get(&user).copied().unwrap_or(0)
             );
             let _ = writeln!(
                 out,
                 "telemt_user_unique_ips_limit{{user=\"{}\"}} {}",
-                user, limit
+                escaped_user, limit
             );
             let _ = writeln!(
                 out,
                 "telemt_user_unique_ips_utilization{{user=\"{}\"}} {:.6}",
-                user, utilization
+                escaped_user, utilization
             );
         }
     }
