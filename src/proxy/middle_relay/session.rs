@@ -127,6 +127,28 @@ where
     }
 }
 
+async fn close_middle_session_for_cutover(
+    conn_id: u64,
+    session_id: u64,
+    cutover: RouteCutoverState,
+    stats: &Arc<Stats>,
+    me_pool: &Arc<MePool>,
+    cached_writer: &mut Option<BoundWriterHandle>,
+) -> ProxyError {
+    let delay = cutover_stagger_delay(session_id, cutover.generation);
+    warn!(
+        conn_id,
+        target_mode = cutover.mode.as_str(),
+        cutover_generation = cutover.generation,
+        delay_ms = delay.as_millis() as u64,
+        "Cutover affected middle session, closing client connection"
+    );
+    let _cutover_park_lease = stats.acquire_middle_cutover_park_lease();
+    tokio::time::sleep(delay).await;
+    let _ = me_pool.send_close_cached(conn_id, cached_writer).await;
+    ProxyError::RouteSwitched
+}
+
 /// Runs Middle-End relay with explicit kernel-conntrack close publication policy.
 pub(crate) async fn handle_via_middle_proxy_with_conntrack<R, W>(
     mut crypto_reader: CryptoReader<R>,
@@ -342,18 +364,15 @@ where
         if let Some(cutover) =
             affected_cutover_state(&route_rx, RelayRouteMode::Middle, route_snapshot.generation)
         {
-            let delay = cutover_stagger_delay(session_id, cutover.generation);
-            warn!(
+            main_result = Err(close_middle_session_for_cutover(
                 conn_id,
-                target_mode = cutover.mode.as_str(),
-                cutover_generation = cutover.generation,
-                delay_ms = delay.as_millis() as u64,
-                "Cutover affected middle session, closing client connection"
-            );
-            let _cutover_park_lease = stats.acquire_middle_cutover_park_lease();
-            tokio::time::sleep(delay).await;
-            let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
-            main_result = Err(ProxyError::RouteSwitched);
+                session_id,
+                cutover,
+                &stats,
+                &me_pool,
+                &mut cached_writer,
+            )
+            .await);
             break;
         }
 
@@ -395,18 +414,15 @@ where
                 break;
             }
             ClientReadSelectOutcome::Cutover(cutover) => {
-                let delay = cutover_stagger_delay(session_id, cutover.generation);
-                warn!(
+                main_result = Err(close_middle_session_for_cutover(
                     conn_id,
-                    target_mode = cutover.mode.as_str(),
-                    cutover_generation = cutover.generation,
-                    delay_ms = delay.as_millis() as u64,
-                    "Cutover affected middle session, closing client connection"
-                );
-                let _cutover_park_lease = stats.acquire_middle_cutover_park_lease();
-                tokio::time::sleep(delay).await;
-                let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
-                main_result = Err(ProxyError::RouteSwitched);
+                    session_id,
+                    cutover,
+                    &stats,
+                    &me_pool,
+                    &mut cached_writer,
+                )
+                .await);
                 break;
             }
             ClientReadSelectOutcome::Payload(payload_result) => payload_result,
