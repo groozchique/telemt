@@ -159,7 +159,7 @@ where
     let client_tls_version = tls::detect_client_hello_tls_version(handshake)
         .unwrap_or(tls::ClientHelloTlsVersion::Tls13);
 
-    if client_sni.is_some() && matched_tls_domain.is_none() && preferred_user_hint.is_none() {
+    if client_sni.is_some() && matched_tls_domain.is_none() {
         let sni = client_sni.as_deref().unwrap_or_default();
         match config.censorship.unknown_sni_action {
             UnknownSniAction::Accept => {

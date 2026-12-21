@@ -106,6 +106,7 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
                 if let Some(header) = proxy_header
                     && !write_proxy_header_with_timeout(&mut mask_write, &header).await
                 {
+                    drop(masking_permit);
                     wait_mask_outcome_budget(outcome_started, config).await;
                     return;
                 }
@@ -136,12 +137,14 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
                 wait_mask_outcome_budget(outcome_started, config).await;
             }
             Ok(Err(e)) => {
+                drop(masking_permit);
                 wait_mask_connect_budget_if_needed(connect_started, config).await;
                 debug!(error = %e, "Failed to connect to mask unix socket");
                 consume_mask_failure_path(reader, config, relay_timeout, idle_timeout).await;
                 wait_mask_outcome_budget(outcome_started, config).await;
             }
             Err(_) => {
+                drop(masking_permit);
                 debug!("Timeout connecting to mask unix socket");
                 consume_mask_failure_path(reader, config, relay_timeout, idle_timeout).await;
                 wait_mask_outcome_budget(outcome_started, config).await;
@@ -168,6 +171,7 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
                     error = %e,
                     "Failed to resolve mask target"
                 );
+                drop(masking_permit);
                 consume_mask_failure_path(reader, config, relay_timeout, idle_timeout).await;
                 wait_mask_outcome_budget(outcome_started, config).await;
                 return;
@@ -188,6 +192,7 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
             local = %local_addr,
             "Mask target resolves to local listener; refusing self-referential masking fallback"
         );
+        drop(masking_permit);
         consume_mask_failure_path(reader, config, relay_timeout, idle_timeout).await;
         wait_mask_outcome_budget(outcome_started, config).await;
         return;
@@ -219,6 +224,7 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
             if let Some(header) = proxy_header
                 && !write_proxy_header_with_timeout(&mut mask_write, &header).await
             {
+                drop(masking_permit);
                 wait_mask_outcome_budget(outcome_started, config).await;
                 return;
             }
@@ -249,12 +255,14 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
             wait_mask_outcome_budget(outcome_started, config).await;
         }
         Ok(Err(e)) => {
+            drop(masking_permit);
             wait_mask_connect_budget_if_needed(connect_started, config).await;
             debug!(error = %e, "Failed to connect to mask host");
             consume_mask_failure_path(reader, config, relay_timeout, idle_timeout).await;
             wait_mask_outcome_budget(outcome_started, config).await;
         }
         Err(_) => {
+            drop(masking_permit);
             debug!("Timeout connecting to mask host");
             consume_mask_failure_path(reader, config, relay_timeout, idle_timeout).await;
             wait_mask_outcome_budget(outcome_started, config).await;

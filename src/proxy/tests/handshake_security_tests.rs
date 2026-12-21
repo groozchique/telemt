@@ -894,6 +894,7 @@ async fn tls_sni_preferred_user_hint_selects_matching_identity_first() {
         "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b".to_string(),
     );
     config.access.ignore_time_skew = true;
+    config.censorship.unknown_sni_action = UnknownSniAction::Accept;
 
     let replay_checker = ReplayChecker::new(128, Duration::from_secs(60));
     let rng = SecureRandom::new();
@@ -971,6 +972,7 @@ async fn stress_tls_sni_preferred_user_hint_scales_to_large_user_set() {
     let mut config = ProxyConfig::default();
     config.access.users.clear();
     config.access.ignore_time_skew = true;
+    config.censorship.unknown_sni_action = UnknownSniAction::Accept;
 
     let preferred_user = "target-user.example".to_string();
     let secret_hex = "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f".to_string();
@@ -1123,6 +1125,49 @@ async fn tls_unknown_sni_reject_handshake_policy_emits_unrecognized_name_alert()
         buf,
         [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70],
         "reject_handshake must emit a fatal unrecognized_name TLS alert"
+    );
+}
+
+#[tokio::test]
+async fn unknown_sni_reject_handshake_does_not_exempt_username_sni() {
+    use tokio::io::{AsyncReadExt, duplex};
+
+    let secret = [0x4Au8; 16];
+    let mut config = test_config_with_secret_hex("4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a");
+    config.censorship.unknown_sni_action = UnknownSniAction::RejectHandshake;
+
+    let replay_checker = ReplayChecker::new(128, Duration::from_secs(60));
+    let rng = SecureRandom::new();
+    let peer: SocketAddr = "198.51.100.209:44326".parse().unwrap();
+    let handshake = make_valid_tls_client_hello_with_sni_and_alpn(&secret, 0, "user", &[b"h2"]);
+
+    let (server_side, mut peer_side) = duplex(1024);
+    let (server_read, server_write) = tokio::io::split(server_side);
+
+    let result = handle_tls_handshake(
+        &handshake,
+        server_read,
+        server_write,
+        peer,
+        &config,
+        &replay_checker,
+        &rng,
+        None,
+    )
+    .await;
+
+    assert!(
+        matches!(result, HandshakeResult::Error(ProxyError::UnknownTlsSni)),
+        "reject_handshake must not exempt SNI matching an existing username"
+    );
+
+    drop(result);
+    let mut buf = Vec::new();
+    peer_side.read_to_end(&mut buf).await.unwrap();
+    assert_eq!(
+        buf,
+        [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70],
+        "reject_handshake with username SNI must emit the same unrecognized_name alert"
     );
 }
 
@@ -1292,6 +1337,7 @@ async fn tls_missing_sni_skips_auth_scan_under_reject_handshake_and_mask() {
 async fn tls_runtime_snapshot_updates_sticky_and_recent_hints() {
     let secret = [0x5Au8; 16];
     let mut config = test_config_with_secret_hex("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a");
+    config.censorship.unknown_sni_action = UnknownSniAction::Accept;
     config.rebuild_runtime_user_auth().unwrap();
 
     let replay_checker = ReplayChecker::new(128, Duration::from_secs(60));
