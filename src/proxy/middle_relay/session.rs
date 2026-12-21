@@ -52,7 +52,7 @@ enum ClientReadSelectOutcome {
     Payload(Result<Option<(PooledBuffer, bool)>>),
     WriterCompleted(std::result::Result<Result<()>, tokio::task::JoinError>),
     Cancelled,
-    Cutover,
+    Cutover(RouteCutoverState),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -107,14 +107,12 @@ where
             changed = route_rx.changed(), if *route_watch_open => {
                 match changed {
                     Ok(()) => {
-                        if affected_cutover_state(
+                        if let Some(cutover) = affected_cutover_state(
                             route_rx,
                             RelayRouteMode::Middle,
                             route_generation,
-                        )
-                        .is_some()
-                        {
-                            return ClientReadSelectOutcome::Cutover;
+                        ) {
+                            return ClientReadSelectOutcome::Cutover(cutover);
                         }
                     }
                     Err(_) => {
@@ -396,7 +394,21 @@ where
                 });
                 break;
             }
-            ClientReadSelectOutcome::Cutover => continue,
+            ClientReadSelectOutcome::Cutover(cutover) => {
+                let delay = cutover_stagger_delay(session_id, cutover.generation);
+                warn!(
+                    conn_id,
+                    target_mode = cutover.mode.as_str(),
+                    cutover_generation = cutover.generation,
+                    delay_ms = delay.as_millis() as u64,
+                    "Cutover affected middle session, closing client connection"
+                );
+                let _cutover_park_lease = stats.acquire_middle_cutover_park_lease();
+                tokio::time::sleep(delay).await;
+                let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
+                main_result = Err(ProxyError::RouteSwitched);
+                break;
+            }
             ClientReadSelectOutcome::Payload(payload_result) => payload_result,
         };
 
@@ -452,6 +464,7 @@ where
                             break;
                         }
                         Err(MiddleQuotaReserveError::Cancelled) => {
+                            let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
                             main_result = Err(ProxyError::Proxy(
                                 "ME C->ME quota reservation cancelled".into(),
                             ));
