@@ -255,8 +255,6 @@ pub(super) async fn bootstrap(
                 std::process::exit(1);
             }
         };
-    let (filter_layer, filter_handle) =
-        tracing_reload::Layer::new(EnvFilter::new(initial_filter_spec.clone()));
     startup_tracker
         .start_component(
             COMPONENT_TRACING_INIT,
@@ -264,9 +262,10 @@ pub(super) async fn bootstrap(
         )
         .await;
 
-    let logging_guard: Option<crate::logging::LoggingGuard>;
-    match log_destination {
+    let (filter_handle, logging_guard) = match log_destination {
         crate::logging::LogDestination::Stderr => {
+            let (filter_layer, filter_handle) =
+                tracing_reload::Layer::new(EnvFilter::new(&initial_filter_spec));
             let fmt_layer = if config.general.disable_colors {
                 fmt::Layer::default().with_ansi(false)
             } else {
@@ -276,7 +275,7 @@ pub(super) async fn bootstrap(
                 .with(filter_layer)
                 .with(fmt_layer)
                 .init();
-            logging_guard = None;
+            (filter_handle, None)
         }
         #[cfg(unix)]
         crate::logging::LogDestination::Syslog => {
@@ -285,8 +284,9 @@ pub(super) async fn bootstrap(
                 disable_colors: true,
                 strict_runtime_paths,
             };
-            let (_, guard) = crate::logging::init_logging(&logging_opts, &initial_filter_spec);
-            logging_guard = Some(guard);
+            let (filter_handle, guard) =
+                crate::logging::init_logging(&logging_opts, &initial_filter_spec);
+            (filter_handle, Some(guard))
         }
         crate::logging::LogDestination::File { .. } => {
             let logging_opts = crate::logging::LoggingOptions {
@@ -294,10 +294,11 @@ pub(super) async fn bootstrap(
                 disable_colors: true,
                 strict_runtime_paths,
             };
-            let (_, guard) = crate::logging::init_logging(&logging_opts, &initial_filter_spec);
-            logging_guard = Some(guard);
+            let (filter_handle, guard) =
+                crate::logging::init_logging(&logging_opts, &initial_filter_spec);
+            (filter_handle, Some(guard))
         }
-    }
+    };
     let runtime_log_filter = runtime_tasks::RuntimeLogFilter::new(filter_handle);
 
     startup_tracker

@@ -340,3 +340,45 @@ async fn quiesce_joins_idle_supervisor_and_rejects_later_submissions() {
     assert_eq!(result, Err(ReloadSubmitError::MaestroUnavailable));
     runtime.stop_sessions().await;
 }
+
+#[tokio::test]
+async fn quiesce_exits_when_pending_reservation_is_dropped_without_commit() {
+    let runtime = test_runtime_generation(1, ProxyConfig::default());
+    let active_runtime = Arc::new(ArcSwap::from(runtime.clone()));
+    let (control, commands) = ReloadControl::channel(runtime.id);
+    let (detected_ips_tx, _detected_ips_rx) = watch::channel((None, None));
+    let (runtime_watch_tx, _runtime_watch_rx) = watch::channel(Some(runtime.watch_state()));
+    let listener_manager = ListenerManager::empty(active_runtime.clone());
+    let handle = ReloadSupervisor::spawn(
+        active_runtime,
+        control.clone(),
+        commands,
+        PathBuf::new(),
+        Arc::new(QuotaStore::default()),
+        Arc::new(crate::tls_front::cache::TlsFullCertBudget::new()),
+        detected_ips_tx,
+        runtime_log_filter(),
+        runtime_watch_tx,
+        listener_manager,
+        crate::web::trace::WebTraceStore::new(
+            runtime.config().web.debug.clone(),
+            &runtime.config().web.limits,
+        ),
+        None,
+    );
+
+    let reservation = control
+        .reserve("revision".to_string(), ReloadRequest::default())
+        .await
+        .unwrap();
+    let quiesce = tokio::spawn(handle.quiesce());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(reservation);
+
+    tokio::time::timeout(Duration::from_secs(1), quiesce)
+        .await
+        .expect("quiesce must not deadlock when reservation is dropped")
+        .unwrap();
+    assert_eq!(control.in_progress().await, None);
+    runtime.stop_sessions().await;
+}

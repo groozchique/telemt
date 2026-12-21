@@ -141,10 +141,20 @@ impl ReloadSupervisor {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => {
-                    if self.control.in_progress().await.is_some()
-                        && let Some(command) = self.commands.recv().await
-                    {
-                        self.reload(command).await;
+                    while self.control.in_progress().await.is_some() {
+                        match tokio::time::timeout(
+                            Duration::from_millis(25),
+                            self.commands.recv(),
+                        )
+                        .await
+                        {
+                            Ok(Some(command)) => {
+                                self.reload(command).await;
+                                break;
+                            }
+                            Ok(None) => break,
+                            Err(_) => continue,
+                        }
                     }
                     break;
                 }

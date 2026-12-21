@@ -361,7 +361,11 @@ fn normalize_details(details: Option<String>) -> Option<String> {
         if detail.len() <= 256 {
             detail
         } else {
-            detail[..256].to_string()
+            let mut end = 256;
+            while end > 0 && !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            detail[..end].to_string()
         }
     })
 }
@@ -378,4 +382,29 @@ fn now_epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_details;
+
+    #[test]
+    fn normalize_details_truncates_on_utf8_char_boundary() {
+        let mut detail = "a".repeat(255);
+        detail.push_str("абв");
+        assert_eq!(detail.len(), 261);
+        assert!(!detail.is_char_boundary(256));
+
+        let normalized = normalize_details(Some(detail)).unwrap();
+        assert_eq!(normalized.len(), 255);
+        assert!(normalized.is_char_boundary(normalized.len()));
+        assert!(normalized.bytes().all(|byte| byte == b'a'));
+    }
+
+    #[test]
+    fn normalize_details_preserves_short_and_none() {
+        assert_eq!(normalize_details(None), None);
+        let short = "привет".to_string();
+        assert_eq!(normalize_details(Some(short.clone())), Some(short));
+    }
 }

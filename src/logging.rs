@@ -106,7 +106,7 @@ pub fn init_logging(
     opts: &LoggingOptions,
     initial_filter: &str,
 ) -> (
-    reload::Handle<EnvFilter, impl tracing::Subscriber + Send + Sync>,
+    reload::Handle<EnvFilter, tracing_subscriber::Registry>,
     LoggingGuard,
 ) {
     let (filter_layer, filter_handle) = reload::Layer::new(EnvFilter::new(initial_filter));

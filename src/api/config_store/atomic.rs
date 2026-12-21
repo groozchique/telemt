@@ -382,14 +382,27 @@ fn write_and_publish(
 ) -> std::io::Result<Option<String>> {
     let mut file = File::from(descriptor);
     if let Some(existing) = existing {
-        use nix::unistd::{Gid, Uid, fchown};
+        use nix::errno::Errno;
+        use nix::unistd::{Gid, Uid, fchown, getgid, getuid};
 
-        fchown(
-            &file,
-            Some(Uid::from_raw(existing.metadata.uid())),
-            Some(Gid::from_raw(existing.metadata.gid())),
-        )
-        .map_err(errno_to_io)?;
+        let existing_uid = existing.metadata.uid();
+        let existing_gid = existing.metadata.gid();
+        if (existing_uid, existing_gid) != (getuid().as_raw(), getgid().as_raw()) {
+            match fchown(
+                &file,
+                Some(Uid::from_raw(existing_uid)),
+                Some(Gid::from_raw(existing_gid)),
+            ) {
+                Ok(()) => {}
+                Err(Errno::EPERM) => warn!(
+                    path = %path.display(),
+                    existing_uid,
+                    existing_gid,
+                    "Skipping config ownership preservation after EPERM"
+                ),
+                Err(error) => return Err(errno_to_io(error)),
+            }
+        }
         file.set_permissions(std::fs::Permissions::from_mode(
             existing.metadata.mode() & 0o7777,
         ))?;
