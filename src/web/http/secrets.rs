@@ -4,8 +4,10 @@ use super::capability::{canonical_credential, scan_capabilities};
 use crate::config::WebRuntimeConfig;
 use crate::web::manager::WebProcessRuntime;
 
-/// Caps candidate evaluations per request to bound CPU work on hostile headers.
-const MAX_CREDENTIAL_CANDIDATE_CHECKS: usize = 64;
+/// Caps canonical candidate evaluations per request to bound HMAC/scan work on hostile headers.
+const MAX_CREDENTIAL_CANDIDATE_CHECKS: usize = 256;
+/// Caps total 43-char sliding windows inspected per request (covers non-canonical runs too).
+const MAX_SLIDING_WINDOWS: usize = 1024;
 
 /// Request extension proving that metadata contains an authentic internal credential.
 #[derive(Clone, Copy)]
@@ -43,6 +45,7 @@ pub(super) fn visit_metadata<B>(
     mut visit: impl FnMut(&[u8; 32]) -> bool,
 ) -> bool {
     let mut checks = 0usize;
+    let mut windows = 0usize;
     let mut bounded_visit = |candidate: &[u8; 32]| {
         if checks >= MAX_CREDENTIAL_CANDIDATE_CHECKS {
             return true;
@@ -51,15 +54,22 @@ pub(super) fn visit_metadata<B>(
         visit(candidate)
     };
     let uri = request.uri();
-    uri.authority()
-        .is_some_and(|value| visit_text(value.as_str().as_bytes(), &mut bounded_visit))
-        || uri
-            .path_and_query()
-            .is_some_and(|value| visit_text(value.as_str().as_bytes(), &mut bounded_visit))
-        || request.headers().iter().any(|(name, value)| {
-            visit_text(name.as_str().as_bytes(), &mut bounded_visit)
-                || visit_text(value.as_bytes(), &mut bounded_visit)
-        })
+    uri.authority().is_some_and(|value| {
+        visit_text(
+            value.as_str().as_bytes(),
+            &mut windows,
+            &mut bounded_visit,
+        )
+    }) || uri.path_and_query().is_some_and(|value| {
+        visit_text(
+            value.as_str().as_bytes(),
+            &mut windows,
+            &mut bounded_visit,
+        )
+    }) || request.headers().iter().any(|(name, value)| {
+        visit_text(name.as_str().as_bytes(), &mut windows, &mut bounded_visit)
+            || visit_text(value.as_bytes(), &mut windows, &mut bounded_visit)
+    })
 }
 
 /// Returns whether request metadata was authenticated before routing.
@@ -67,7 +77,11 @@ pub(super) fn has_internal_credential<B>(request: &Request<B>) -> bool {
     request.extensions().get::<InternalCredential>().is_some()
 }
 
-fn visit_text(text: &[u8], visit: &mut impl FnMut(&[u8; 32]) -> bool) -> bool {
+fn visit_text(
+    text: &[u8],
+    windows: &mut usize,
+    visit: &mut impl FnMut(&[u8; 32]) -> bool,
+) -> bool {
     let mut window = [0; 43];
     let mut run_len = 0usize;
     let mut offset = 0usize;
@@ -89,10 +103,14 @@ fn visit_text(text: &[u8], visit: &mut impl FnMut(&[u8; 32]) -> bool) -> bool {
                 window.copy_within(1.., 0);
                 window[42] = byte;
             }
-            if run_len >= window.len()
-                && canonical_credential(&window).is_some_and(|candidate| visit(&candidate))
-            {
-                return true;
+            if run_len >= window.len() {
+                if *windows >= MAX_SLIDING_WINDOWS {
+                    return true;
+                }
+                *windows += 1;
+                if canonical_credential(&window).is_some_and(|candidate| visit(&candidate)) {
+                    return true;
+                }
             }
         } else {
             run_len = 0;
@@ -120,7 +138,8 @@ mod tests;
 
 #[cfg(test)]
 fn contains_secret(text: &[u8], config: &WebRuntimeConfig, runtime: &WebProcessRuntime) -> bool {
-    visit_text(text, &mut |candidate| {
+    let mut windows = 0usize;
+    visit_text(text, &mut windows, &mut |candidate| {
         bool::from(scan_capabilities(&config.capabilities, candidate).matched)
             || runtime.authentic_token(candidate)
     })
@@ -167,5 +186,18 @@ mod bounded_scan_tests {
             false
         }));
         assert_eq!(over_checks, MAX_CREDENTIAL_CANDIDATE_CHECKS);
+
+        // Non-canonical 'B' run fails canonical_credential but must still hit MAX_SLIDING_WINDOWS.
+        let non_canonical = Request::builder()
+            .uri("/wrong")
+            .header("x-dummy", "B".repeat(15 * 1024))
+            .body(())
+            .unwrap();
+        let mut non_canonical_checks = 0usize;
+        assert!(visit_metadata(&non_canonical, |_| {
+            non_canonical_checks += 1;
+            false
+        }));
+        assert_eq!(non_canonical_checks, 0);
     }
 }
