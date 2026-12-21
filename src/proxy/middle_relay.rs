@@ -68,7 +68,7 @@ use self::idle::{
 };
 use self::quota::{
     MiddleQuotaReserveError, quota_soft_cap, reserve_user_quota_with_yield,
-    wait_for_traffic_budget, wait_for_traffic_budget_or_cancel,
+    wait_for_traffic_budget_or_cancel,
 };
 
 #[cfg(test)]

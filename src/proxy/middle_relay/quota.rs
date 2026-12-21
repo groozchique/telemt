@@ -58,47 +58,6 @@ pub(super) async fn reserve_user_quota_with_yield(
     }
 }
 
-pub(super) async fn wait_for_traffic_budget(
-    lease: Option<&Arc<TrafficLease>>,
-    direction: RateDirection,
-    bytes: u64,
-    deadline: Option<Instant>,
-) -> Result<()> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    let Some(lease) = lease else {
-        return Ok(());
-    };
-
-    let mut remaining = bytes;
-    while remaining > 0 {
-        let consume = lease.try_consume(direction, remaining);
-        if consume.granted > 0 {
-            remaining = remaining.saturating_sub(consume.granted);
-            continue;
-        }
-
-        let wait_started_at = Instant::now();
-        if deadline.is_some_and(|deadline| wait_started_at >= deadline) {
-            return Err(ProxyError::TrafficBudgetWaitDeadlineExceeded);
-        }
-        tokio::time::sleep(next_refill_delay()).await;
-        let wait_ms = wait_started_at
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
-        lease.observe_wait_ms(
-            direction,
-            consume.blocked_user,
-            consume.blocked_cidr,
-            wait_ms,
-        );
-    }
-
-    Ok(())
-}
-
 pub(super) async fn wait_for_traffic_budget_or_cancel(
     lease: Option<&Arc<TrafficLease>>,
     direction: RateDirection,
