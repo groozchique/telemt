@@ -231,7 +231,9 @@ impl MePool {
             );
             stale_writer_ids.push(writer.id);
             if (attempt.hardswap && !preserve_fallback)
-                || (!attempt.hardswap && missing_dc.is_empty())
+                || (!attempt.hardswap
+                    && missing_dc.is_empty()
+                    && self.drain_runtime.me_instadrain.load(Ordering::Relaxed))
             {
                 force_close_writer_ids.push(writer.id);
             }

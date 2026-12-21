@@ -4,6 +4,23 @@ use super::scheduler::{
 };
 use super::*;
 
+/// Decides whether a recovery preflight recovers directly, transfers coverage, or defers.
+pub(super) fn resolve_recover_job_kind(
+    pool: &MePool,
+    entry: &DcFloorPlanEntry,
+    has_reservation: bool,
+) -> Option<JobKind> {
+    if has_reservation {
+        return Some(JobKind::Recover);
+    }
+    let base_required = pool.required_writers_for_dc_with_floor_mode(entry.endpoints.len(), false);
+    if entry.alive < base_required {
+        Some(JobKind::Transfer)
+    } else {
+        None
+    }
+}
+
 /// Observes family health independently of bounded, lifecycle-owned network operations.
 pub async fn me_health_monitor(pool: Arc<MePool>, rng: Arc<SecureRandom>, _min_connections: usize) {
     let mut scheduler = HealthScheduler::default();
@@ -227,10 +244,13 @@ pub async fn me_health_monitor(pool: Arc<MePool>, rng: Arc<SecureRandom>, _min_c
                         entry.endpoints[0],
                     )
                     .await;
-                if reservation.is_none() {
-                    kind = JobKind::Transfer;
-                }
+                let has_reservation = reservation.is_some();
                 drop(reservation);
+                let Some(next_kind) = resolve_recover_job_kind(&pool, &entry, has_reservation)
+                else {
+                    continue;
+                };
+                kind = next_kind;
                 if !state.round_active {
                     state.round = state.round.wrapping_add(1);
                     state.round_left = if state.outage {

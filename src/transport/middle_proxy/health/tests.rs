@@ -7,14 +7,18 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{ScheduledReconnects, maybe_refresh_idle_writer_for_dc, reap_draining_writers};
+use super::monitor::resolve_recover_job_kind;
+use super::scheduler::JobKind;
+use super::{
+    DcFloorPlanEntry, ScheduledReconnects, maybe_refresh_idle_writer_for_dc, reap_draining_writers,
+};
 use crate::config::{GeneralConfig, MeRouteNoWriterMode, MeSocksKdfPolicy, MeWriterPickMode};
 use crate::crypto::SecureRandom;
 use crate::network::IpFamily;
 use crate::network::probe::NetworkDecision;
 use crate::stats::Stats;
 use crate::transport::middle_proxy::codec::WriterCommand;
-use crate::transport::middle_proxy::pool::{MePool, MeWriter, WriterContour};
+use crate::transport::middle_proxy::pool::{MePool, MeWriter, WriterContour, WriterOpenIntent};
 use crate::transport::middle_proxy::registry::ConnMeta;
 
 #[test]
@@ -391,4 +395,57 @@ async fn reap_draining_writers_keeps_timeout_only_behavior_when_threshold_disabl
         pool.registry.get_writer(conn_c).await.unwrap().writer_id,
         30
     );
+}
+
+#[tokio::test]
+async fn demand_scaled_group_above_base_floor_skips_transfer_at_cap() {
+    let pool = make_pool(128).await;
+    pool.floor_runtime
+        .me_adaptive_floor_max_active_writers_global
+        .store(1, Ordering::Relaxed);
+    let endpoint = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 443);
+    let base_required = pool.required_writers_for_dc_with_floor_mode(1, false);
+    let extra = pool
+        .reconnect_runtime
+        .me_reconnect_max_concurrent_per_dc
+        .max(1) as usize;
+    let at_cap = base_required.saturating_add(extra);
+    for idx in 0..at_cap {
+        insert_active_writer_at(&pool, 9000 + idx as u64, 2, endpoint).await;
+    }
+
+    let reservation = pool
+        .reserve_writer_open(
+            WriterContour::Active,
+            WriterOpenIntent::Coverage,
+            2,
+            endpoint,
+        )
+        .await;
+    assert!(reservation.is_none());
+
+    let demand_scaled_entry = DcFloorPlanEntry {
+        dc: 2,
+        endpoints: vec![endpoint],
+        alive: base_required,
+        min_required: 1,
+        target_required: base_required.saturating_add(2),
+        max_required: base_required.saturating_add(4),
+        has_bound_clients: true,
+        floor_capped: false,
+    };
+    assert!(resolve_recover_job_kind(&pool, &demand_scaled_entry, false).is_none());
+    assert!(matches!(
+        resolve_recover_job_kind(&pool, &demand_scaled_entry, true),
+        Some(JobKind::Recover)
+    ));
+
+    let under_base_entry = DcFloorPlanEntry {
+        alive: base_required.saturating_sub(1),
+        ..demand_scaled_entry
+    };
+    assert!(matches!(
+        resolve_recover_job_kind(&pool, &under_base_entry, false),
+        Some(JobKind::Transfer)
+    ));
 }

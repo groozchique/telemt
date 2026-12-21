@@ -534,3 +534,125 @@ async fn generation_role_reconciliation_promotes_active_warm_and_drains_orphans(
         coverage.missing_groups.len()
     );
 }
+
+#[tokio::test]
+async fn soft_reinit_respects_me_instadrain_before_force_closing() {
+    let desired_by_dc = desired_two_dcs();
+    let map_hash = MePool::desired_map_hash(&desired_by_dc);
+
+    let pool = make_pool().await;
+    pool.drain_runtime
+        .me_instadrain
+        .store(false, Ordering::Relaxed);
+    let active_generation = pool.current_generation();
+    let fresh_dc1 = insert_writer(
+        &pool,
+        701,
+        1,
+        addr(1, 2001),
+        active_generation,
+        WriterContour::Active,
+    )
+    .await;
+    let fresh_dc2 = insert_writer(
+        &pool,
+        702,
+        2,
+        addr(2, 2002),
+        active_generation,
+        WriterContour::Active,
+    )
+    .await;
+    let old_dc1 = insert_writer(
+        &pool,
+        751,
+        1,
+        addr(9, 2991),
+        active_generation,
+        WriterContour::Active,
+    )
+    .await;
+    let old_dc2 = insert_writer(
+        &pool,
+        752,
+        2,
+        addr(9, 2992),
+        active_generation,
+        WriterContour::Active,
+    )
+    .await;
+    let endpoint_revision = pool.endpoint_snapshot.load().revision;
+    let reservation = pool
+        .reserve_reinit_attempt(false, map_hash, endpoint_revision, 100)
+        .expect("endpoint revision must remain current");
+
+    let outcome = pool
+        .commit_reinit_attempt(&reservation.attempt, &desired_by_dc, 1.0)
+        .await
+        .expect("fully covered soft reinit must commit");
+
+    assert!(outcome.missing_dc.is_empty());
+    assert_eq!(outcome.stale_writer_ids, vec![751, 752]);
+    assert!(outcome.force_close_writer_ids.is_empty());
+    assert!(old_dc1.draining.load(Ordering::Acquire));
+    assert!(old_dc2.draining.load(Ordering::Acquire));
+    assert!(!fresh_dc1.draining.load(Ordering::Acquire));
+    assert!(!fresh_dc2.draining.load(Ordering::Acquire));
+
+    let pool = make_pool().await;
+    pool.drain_runtime
+        .me_instadrain
+        .store(true, Ordering::Relaxed);
+    let active_generation = pool.current_generation();
+    insert_writer(
+        &pool,
+        801,
+        1,
+        addr(1, 2001),
+        active_generation,
+        WriterContour::Active,
+    )
+    .await;
+    insert_writer(
+        &pool,
+        802,
+        2,
+        addr(2, 2002),
+        active_generation,
+        WriterContour::Active,
+    )
+    .await;
+    let old_dc1 = insert_writer(
+        &pool,
+        851,
+        1,
+        addr(9, 2991),
+        active_generation,
+        WriterContour::Active,
+    )
+    .await;
+    let old_dc2 = insert_writer(
+        &pool,
+        852,
+        2,
+        addr(9, 2992),
+        active_generation,
+        WriterContour::Active,
+    )
+    .await;
+    let endpoint_revision = pool.endpoint_snapshot.load().revision;
+    let reservation = pool
+        .reserve_reinit_attempt(false, map_hash, endpoint_revision, 100)
+        .expect("endpoint revision must remain current");
+
+    let outcome = pool
+        .commit_reinit_attempt(&reservation.attempt, &desired_by_dc, 1.0)
+        .await
+        .expect("fully covered soft reinit with instadrain must commit");
+
+    assert!(outcome.missing_dc.is_empty());
+    assert_eq!(outcome.stale_writer_ids, vec![851, 852]);
+    assert_eq!(outcome.force_close_writer_ids, vec![851, 852]);
+    assert!(old_dc1.draining.load(Ordering::Acquire));
+    assert!(old_dc2.draining.load(Ordering::Acquire));
+}
