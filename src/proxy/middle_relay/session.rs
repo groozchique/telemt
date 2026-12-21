@@ -48,6 +48,87 @@ impl Drop for RelayConnLease {
     }
 }
 
+enum ClientReadSelectOutcome {
+    Payload(Result<Option<(PooledBuffer, bool)>>),
+    WriterCompleted(std::result::Result<Result<()>, tokio::task::JoinError>),
+    Cancelled,
+    Cutover,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_next_client_payload_cancel_safe<R>(
+    crypto_reader: &mut CryptoReader<R>,
+    proto_tag: ProtoTag,
+    frame_limit: usize,
+    buffer_pool: &Arc<BufferPool>,
+    forensics: &RelayForensicsState,
+    frame_counter: &mut u64,
+    stats: &Stats,
+    shared: &ProxySharedState,
+    relay_idle_policy: &RelayClientIdlePolicy,
+    relay_idle_state: &mut RelayClientIdleState,
+    last_downstream_activity_ms: &AtomicU64,
+    session_started_at: Instant,
+    me_writer: &mut AbortOnDropHandle<Result<()>>,
+    session_cancel: &CancellationToken,
+    route_rx: &mut watch::Receiver<RouteCutoverState>,
+    route_watch_open: &mut bool,
+    route_generation: u64,
+) -> ClientReadSelectOutcome
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    // Pin the frame read across non-terminating route watch wakeups so partial
+    // decrypted bytes are never dropped mid-frame.
+    let read_fut = read_client_payload_with_idle_policy_in(
+        crypto_reader,
+        proto_tag,
+        frame_limit,
+        buffer_pool,
+        forensics,
+        frame_counter,
+        stats,
+        shared,
+        relay_idle_policy,
+        relay_idle_state,
+        last_downstream_activity_ms,
+        session_started_at,
+    );
+    tokio::pin!(read_fut);
+    loop {
+        tokio::select! {
+            // A terminal child result must wake an otherwise idle client relay.
+            joined = &mut *me_writer => {
+                return ClientReadSelectOutcome::WriterCompleted(joined);
+            }
+            _ = session_cancel.cancelled() => {
+                return ClientReadSelectOutcome::Cancelled;
+            }
+            changed = route_rx.changed(), if *route_watch_open => {
+                match changed {
+                    Ok(()) => {
+                        if affected_cutover_state(
+                            route_rx,
+                            RelayRouteMode::Middle,
+                            route_generation,
+                        )
+                        .is_some()
+                        {
+                            return ClientReadSelectOutcome::Cutover;
+                        }
+                    }
+                    Err(_) => {
+                        *route_watch_open = false;
+                    }
+                }
+            }
+            payload_result = &mut read_fut => {
+                return ClientReadSelectOutcome::Payload(payload_result);
+            }
+        }
+    }
+}
+
 /// Runs Middle-End relay with explicit kernel-conntrack close publication policy.
 pub(crate) async fn handle_via_middle_proxy_with_conntrack<R, W>(
     mut crypto_reader: CryptoReader<R>,
@@ -278,13 +359,32 @@ where
             break;
         }
 
-        tokio::select! {
-            // A terminal child result must wake an otherwise idle client relay.
-            joined = &mut child_tasks.me_writer => {
+        let payload_result = match select_next_client_payload_cancel_safe(
+            &mut crypto_reader,
+            proto_tag,
+            frame_limit,
+            &buffer_pool,
+            &forensics,
+            &mut frame_counter,
+            &stats,
+            shared.as_ref(),
+            &relay_idle_policy,
+            &mut relay_idle_state,
+            last_downstream_activity_ms.as_ref(),
+            session_started_at,
+            &mut child_tasks.me_writer,
+            &session_cancel,
+            &mut route_rx,
+            &mut route_watch_open,
+            route_snapshot.generation,
+        )
+        .await
+        {
+            ClientReadSelectOutcome::WriterCompleted(joined) => {
                 writer_completed = Some(joined);
                 break;
             }
-            _ = session_cancel.cancelled() => {
+            ClientReadSelectOutcome::Cancelled => {
                 warn!(
                     user = %user,
                     conn_id,
@@ -296,165 +396,159 @@ where
                 });
                 break;
             }
-            changed = route_rx.changed(), if route_watch_open => {
-                if changed.is_err() {
-                    route_watch_open = false;
+            ClientReadSelectOutcome::Cutover => continue,
+            ClientReadSelectOutcome::Payload(payload_result) => payload_result,
+        };
+
+        match payload_result {
+            Ok(Some((payload, quickack))) => {
+                trace!(conn_id, bytes = payload.len(), "C->ME frame");
+                if let Err(err) = wait_for_traffic_budget_or_cancel(
+                    traffic_lease.as_ref(),
+                    RateDirection::Up,
+                    payload.len() as u64,
+                    &session_cancel,
+                    stats.as_ref(),
+                    None,
+                )
+                .await
+                {
+                    if matches!(err, ProxyError::TrafficBudgetWaitCancelled) {
+                        warn!(
+                            user = %user,
+                            conn_id,
+                            "Disabled user middle session cancelled"
+                        );
+                        let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
+                    }
+                    main_result = Err(err);
+                    break;
                 }
-            }
-            payload_result = read_client_payload_with_idle_policy_in(
-                &mut crypto_reader,
-                proto_tag,
-                frame_limit,
-                &buffer_pool,
-                &forensics,
-                &mut frame_counter,
-                &stats,
-                shared.as_ref(),
-                &relay_idle_policy,
-                &mut relay_idle_state,
-                last_downstream_activity_ms.as_ref(),
-                session_started_at,
-            ) => {
-                match payload_result {
-                    Ok(Some((payload, quickack))) => {
-                        trace!(conn_id, bytes = payload.len(), "C->ME frame");
-                        wait_for_traffic_budget(
-                            traffic_lease.as_ref(),
-                            RateDirection::Up,
-                            payload.len() as u64,
-                            None,
-                        )
-                        .await?;
-                        forensics.bytes_c2me = forensics
-                            .bytes_c2me
-                            .saturating_add(payload.len() as u64);
-                        if let (Some(limit), Some(quota_handle)) =
-                            (quota_limit, quota_handle.as_ref())
-                        {
-                            match reserve_user_quota_with_yield(
-                                quota_handle,
-                                payload.len() as u64,
-                                limit,
-                                stats.as_ref(),
-                                &flow_cancel,
-                                None,
-                            )
-                            .await
-                            {
-                                Ok(_) => {}
-                                Err(MiddleQuotaReserveError::LimitExceeded) => {
-                                    main_result = Err(ProxyError::DataQuotaExceeded {
-                                        user: user.clone(),
-                                    });
-                                    break;
-                                }
-                                Err(MiddleQuotaReserveError::Contended) => {
-                                    main_result = Err(ProxyError::Proxy(
-                                        "ME C->ME quota reservation contended".into(),
-                                    ));
-                                    break;
-                                }
-                                Err(MiddleQuotaReserveError::Cancelled) => {
-                                    main_result = Err(ProxyError::Proxy(
-                                        "ME C->ME quota reservation cancelled".into(),
-                                    ));
-                                    break;
-                                }
-                                Err(MiddleQuotaReserveError::DeadlineExceeded) => {
-                                    main_result = Err(ProxyError::Proxy(
-                                        "ME C->ME quota reservation deadline exceeded".into(),
-                                    ));
-                                    break;
-                                }
-                            }
-                        }
-                        c2me_octets_batch.record(payload.len() as u64);
-                        let mut flags = proto_flags;
-                        if quickack {
-                            flags |= RPC_FLAG_QUICKACK;
-                        }
-                        if payload.len() >= 8 && payload[..8].iter().all(|b| *b == 0) {
-                            flags |= RPC_FLAG_NOT_ENCRYPTED;
-                        }
-                        // Send directly into the ME writer using the session-cached handle
-                        // while staying responsive to downstream exit, cancellation, and send timeout.
-                        let full_before = stats.get_me_c2me_send_full_total();
-                        let mut cancelled_during_send = false;
-                        let mut send_failed: Option<ProxyError> = None;
-                        {
-                            let send_fut = async {
-                                let direct = me_pool.send_proxy_req_pooled_cached(
-                                    conn_id,
-                                    success.dc_idx,
-                                    peer,
-                                    translated_local_addr,
-                                    payload,
-                                    flags,
-                                    effective_tag_array,
-                                    &mut cached_writer,
-                                );
-                                match c2me_send_timeout {
-                                    Some(send_timeout) => match timeout(send_timeout, direct).await
-                                    {
-                                        Ok(res) => res,
-                                        Err(_) => {
-                                            stats.increment_me_c2me_send_full_total();
-                                            stats.increment_me_c2me_send_timeout_total();
-                                            Err(ProxyError::Proxy("ME sender send timeout".into()))
-                                        }
-                                    },
-                                    None => direct.await,
-                                }
-                            };
-                            tokio::select! {
-                                biased;
-                                joined = &mut child_tasks.me_writer => {
-                                    writer_completed = Some(joined);
-                                }
-                                _ = session_cancel.cancelled() => {
-                                    cancelled_during_send = true;
-                                }
-                                send_res = send_fut => {
-                                    if let Err(e) = send_res {
-                                        send_failed = Some(e);
-                                    }
-                                }
-                            }
-                        }
-                        if stats.get_me_c2me_send_full_total() > full_before {
-                            note_relay_pressure_event_in(shared.as_ref());
-                        }
-                        if writer_completed.is_some() {
-                            break;
-                        }
-                        if cancelled_during_send {
-                            warn!(
-                                user = %user,
-                                conn_id,
-                                "Disabled user middle session cancelled"
-                            );
-                            let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
-                            main_result = Err(ProxyError::UserDisabled {
+                forensics.bytes_c2me = forensics
+                    .bytes_c2me
+                    .saturating_add(payload.len() as u64);
+                if let (Some(limit), Some(quota_handle)) = (quota_limit, quota_handle.as_ref()) {
+                    match reserve_user_quota_with_yield(
+                        quota_handle,
+                        payload.len() as u64,
+                        limit,
+                        stats.as_ref(),
+                        &session_cancel,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(MiddleQuotaReserveError::LimitExceeded) => {
+                            main_result = Err(ProxyError::DataQuotaExceeded {
                                 user: user.clone(),
                             });
                             break;
                         }
-                        if let Some(e) = send_failed {
-                            main_result = Err(e);
+                        Err(MiddleQuotaReserveError::Contended) => {
+                            main_result = Err(ProxyError::Proxy(
+                                "ME C->ME quota reservation contended".into(),
+                            ));
+                            break;
+                        }
+                        Err(MiddleQuotaReserveError::Cancelled) => {
+                            main_result = Err(ProxyError::Proxy(
+                                "ME C->ME quota reservation cancelled".into(),
+                            ));
+                            break;
+                        }
+                        Err(MiddleQuotaReserveError::DeadlineExceeded) => {
+                            main_result = Err(ProxyError::Proxy(
+                                "ME C->ME quota reservation deadline exceeded".into(),
+                            ));
                             break;
                         }
                     }
-                    Ok(None) => {
-                        debug!(conn_id, "Client EOF");
-                        client_closed = true;
-                        let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
-                        break;
-                    }
-                    Err(e) => {
-                        main_result = Err(e);
-                        break;
+                }
+                c2me_octets_batch.record(payload.len() as u64);
+                let mut flags = proto_flags;
+                if quickack {
+                    flags |= RPC_FLAG_QUICKACK;
+                }
+                if payload.len() >= 8 && payload[..8].iter().all(|b| *b == 0) {
+                    flags |= RPC_FLAG_NOT_ENCRYPTED;
+                }
+                // Send directly into the ME writer using the session-cached handle
+                // while staying responsive to downstream exit, cancellation, and send timeout.
+                let full_before = stats.get_me_c2me_send_full_total();
+                let mut cancelled_during_send = false;
+                let mut send_failed: Option<ProxyError> = None;
+                {
+                    let send_fut = async {
+                        let direct = me_pool.send_proxy_req_pooled_cached(
+                            conn_id,
+                            success.dc_idx,
+                            peer,
+                            translated_local_addr,
+                            payload,
+                            flags,
+                            effective_tag_array,
+                            &mut cached_writer,
+                        );
+                        match c2me_send_timeout {
+                            Some(send_timeout) => match timeout(send_timeout, direct).await {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    stats.increment_me_c2me_send_full_total();
+                                    stats.increment_me_c2me_send_timeout_total();
+                                    Err(ProxyError::Proxy("ME sender send timeout".into()))
+                                }
+                            },
+                            None => direct.await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        joined = &mut child_tasks.me_writer => {
+                            writer_completed = Some(joined);
+                        }
+                        _ = session_cancel.cancelled() => {
+                            cancelled_during_send = true;
+                        }
+                        send_res = send_fut => {
+                            if let Err(e) = send_res {
+                                send_failed = Some(e);
+                            }
+                        }
                     }
                 }
+                if stats.get_me_c2me_send_full_total() > full_before {
+                    note_relay_pressure_event_in(shared.as_ref());
+                }
+                if writer_completed.is_some() {
+                    break;
+                }
+                if cancelled_during_send {
+                    warn!(
+                        user = %user,
+                        conn_id,
+                        "Disabled user middle session cancelled"
+                    );
+                    let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
+                    main_result = Err(ProxyError::UserDisabled {
+                        user: user.clone(),
+                    });
+                    break;
+                }
+                if let Some(e) = send_failed {
+                    main_result = Err(e);
+                    break;
+                }
+            }
+            Ok(None) => {
+                debug!(conn_id, "Client EOF");
+                client_closed = true;
+                let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
+                break;
+            }
+            Err(e) => {
+                main_result = Err(e);
+                break;
             }
         }
     }
@@ -508,4 +602,194 @@ where
         pool_snapshot.allocated.saturating_sub(pool_snapshot.pooled),
     );
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::RateLimitBps;
+    use crate::crypto::AesCtr;
+    use crate::proxy::traffic_limiter::TrafficLimiter;
+    use std::collections::HashMap;
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{ReadBuf, duplex};
+    use tokio::sync::Notify;
+
+    struct NotifyAfterFirstRead<R> {
+        inner: R,
+        first_read: Option<Arc<Notify>>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for NotifyAfterFirstRead<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if matches!(poll, Poll::Ready(Ok(())))
+                && buf.filled().len() > before
+                && let Some(notify) = self.first_read.take()
+            {
+                notify.notify_one();
+            }
+            poll
+        }
+    }
+
+    #[tokio::test]
+    async fn c2me_read_is_cancel_safe_across_route_sender_drop_mid_frame() {
+        let key = [0x42u8; 32];
+        let iv = 7u128;
+        let payload = b"hello-world!";
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        let encrypted = AesCtr::new(&key, iv).encrypt(&frame);
+
+        let (mut client_tx, server_rx) = duplex(1024);
+        let first_read = Arc::new(Notify::new());
+        let wrapped_rx = NotifyAfterFirstRead {
+            inner: server_rx,
+            first_read: Some(Arc::clone(&first_read)),
+        };
+        let mut crypto_reader = CryptoReader::new(wrapped_rx, AesCtr::new(&key, iv));
+
+        let initial_route = RouteCutoverState {
+            mode: RelayRouteMode::Middle,
+            generation: 1,
+            direct_since_epoch_secs: None,
+        };
+        let (route_tx, mut route_rx) = watch::channel(initial_route);
+        let mut route_watch_open = true;
+
+        client_tx
+            .write_all(&encrypted[..2])
+            .await
+            .expect("first 2 bytes write must succeed");
+        client_tx.flush().await.expect("first flush must succeed");
+
+        tokio::spawn(async move {
+            first_read.notified().await;
+            drop(route_tx);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            client_tx
+                .write_all(&encrypted[2..])
+                .await
+                .expect("remaining frame bytes write must succeed");
+            client_tx.flush().await.expect("second flush must succeed");
+        });
+
+        let buffer_pool = Arc::new(BufferPool::new());
+        let stats = Stats::new();
+        let shared = ProxySharedState::new();
+        let session_started_at = Instant::now();
+        let forensics = RelayForensicsState {
+            trace_id: 0xC200_0001,
+            conn_id: 1,
+            user: "cancel-safe-user".to_string(),
+            peer: "127.0.0.1:50001".parse().expect("peer parse must succeed"),
+            peer_hash: hash_ip_in(shared.as_ref(), "127.0.0.1".parse().expect("ip parse")),
+            started_at: session_started_at,
+            bytes_c2me: 0,
+            bytes_me2c: Arc::new(AtomicU64::new(0)),
+            desync_all_full: false,
+        };
+        let mut frame_counter = 0u64;
+        let idle_policy = RelayClientIdlePolicy::disabled(Duration::from_secs(5));
+        let mut idle_state = RelayClientIdleState::new(session_started_at);
+        let last_downstream_activity_ms = AtomicU64::new(0);
+        let mut me_writer = AbortOnDropHandle::new(tokio::spawn(async {
+            std::future::pending::<()>().await;
+            Ok(())
+        }));
+        let session_cancel = CancellationToken::new();
+
+        let outcome = timeout(
+            Duration::from_secs(2),
+            select_next_client_payload_cancel_safe(
+                &mut crypto_reader,
+                ProtoTag::Intermediate,
+                1024,
+                &buffer_pool,
+                &forensics,
+                &mut frame_counter,
+                &stats,
+                shared.as_ref(),
+                &idle_policy,
+                &mut idle_state,
+                &last_downstream_activity_ms,
+                session_started_at,
+                &mut me_writer,
+                &session_cancel,
+                &mut route_rx,
+                &mut route_watch_open,
+                initial_route.generation,
+            ),
+        )
+        .await
+        .expect("cancel-safe read must complete within timeout");
+
+        assert!(
+            !route_watch_open,
+            "route_rx sender drop must close route watch branch"
+        );
+        match outcome {
+            ClientReadSelectOutcome::Payload(Ok(Some((buf, quickack)))) => {
+                assert!(!quickack);
+                assert_eq!(buf.as_ref(), payload);
+            }
+            _ => panic!("expected intact frame payload after route sender drop"),
+        }
+        assert_eq!(frame_counter, 1);
+        assert_eq!(stats.get_relay_protocol_desync_close_total(), 0);
+    }
+
+    #[tokio::test]
+    async fn session_cancel_interrupts_upload_traffic_budget_wait_promptly() {
+        let limiter = TrafficLimiter::new();
+        let mut user_limits = HashMap::new();
+        user_limits.insert(
+            "upload-cancel-user".to_string(),
+            RateLimitBps {
+                up_bps: 8,
+                down_bps: 0,
+            },
+        );
+        limiter.apply_policy(user_limits, HashMap::new());
+        let lease = limiter
+            .acquire_lease("upload-cancel-user", "203.0.113.10".parse().unwrap())
+            .expect("traffic lease must be acquired");
+        let stats = Stats::new();
+        let session_cancel = CancellationToken::new();
+        let cancel_trigger = session_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started_at = Instant::now();
+        let result = wait_for_traffic_budget_or_cancel(
+            Some(&lease),
+            RateDirection::Up,
+            1024,
+            &session_cancel,
+            &stats,
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(ProxyError::TrafficBudgetWaitCancelled)),
+            "expected TrafficBudgetWaitCancelled, got {result:?}"
+        );
+        assert!(
+            started_at.elapsed() < Duration::from_millis(500),
+            "upload traffic budget wait must cancel promptly"
+        );
+        assert_eq!(stats.get_flow_wait_middle_rate_limit_cancelled_total(), 1);
+    }
 }
