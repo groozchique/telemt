@@ -171,11 +171,20 @@ async fn writer_command_loop(
                     flush_socket = true;
                 }
                 WriterCommand::ProxyReq(mut command) => {
-                    command.writer_permit.mark_inflight();
-                    rpc_writer.append_proxy_req(&command);
-                    inflight_permits.push(command.writer_permit);
-                    if let Some(permit) = command._permit {
-                        inflight_c2me_permits.push(permit);
+                    if command.payload.len() % 4 != 0 {
+                        warn!(
+                            conn_id = command.conn_id,
+                            payload_len = command.payload.len(),
+                            "Dropping unaligned RPC_PROXY_REQ payload before ME batch append"
+                        );
+                        drop(command);
+                    } else {
+                        command.writer_permit.mark_inflight();
+                        rpc_writer.append_proxy_req(&command);
+                        inflight_permits.push(command.writer_permit);
+                        if let Some(permit) = command._permit {
+                            inflight_c2me_permits.push(permit);
+                        }
                     }
                 }
                 WriterCommand::ControlAndFlush(payload) => {
@@ -682,5 +691,106 @@ mod tests {
         assert_eq!(stats.get_me_writer_byte_budget_inflight_bytes_gauge(), 0);
         assert_eq!(writer_budget.available_permits(), 4);
         assert_eq!(c2me_budget.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn writer_command_loop_drops_unaligned_proxy_req_without_closing_writer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap().0 });
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut peer = accept_task.await.unwrap();
+        let (_rd, wr) = client.into_split();
+
+        let key = [0x55u8; 32];
+        let iv = [0x99u8; 16];
+        let crc_mode = RpcChecksumMode::Crc32c;
+        let rpc_writer = RpcWriter {
+            writer: wr,
+            cipher: AesCbcEncryptor::new(&key, &iv),
+            seq_no: 0,
+            crc_mode,
+            frame_buf: Vec::new(),
+        };
+
+        let stats = Arc::new(Stats::default());
+        let writer_budget = Arc::new(Semaphore::new(4));
+        let c2me_budget = Arc::new(Semaphore::new(4));
+        let buf_pool = Arc::new(BufferPool::with_config(256, 4));
+        let (tx, rx) = mpsc::channel(8);
+
+        let conn_id = 0xAABB_CCDD_EEFF_0011u64;
+        let client_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 34567);
+        let our_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let proto_flags = RPC_FLAG_MAGIC | RPC_FLAG_EXTMODE2 | RPC_FLAG_INTERMEDIATE;
+
+        let mut bad_payload = buf_pool.get();
+        bad_payload.extend_from_slice(b"12345");
+        let mut good_payload = buf_pool.get();
+        good_payload.extend_from_slice(b"ABCDEFGH");
+
+        tx.send(WriterCommand::ProxyReq(ProxyReqCommand {
+            conn_id: 1,
+            client_addr,
+            our_addr,
+            proto_flags,
+            proxy_tag: None,
+            payload: bad_payload,
+            _permit: Some(c2me_budget.clone().try_acquire_owned().unwrap()),
+            writer_permit: WriterBytePermit::new(
+                writer_budget.clone().try_acquire_owned().unwrap(),
+                16 * 1024,
+                stats.clone(),
+            ),
+        }))
+        .await
+        .unwrap();
+        tx.send(WriterCommand::ProxyReq(ProxyReqCommand {
+            conn_id,
+            client_addr,
+            our_addr,
+            proto_flags,
+            proxy_tag: None,
+            payload: good_payload,
+            _permit: Some(c2me_budget.clone().try_acquire_owned().unwrap()),
+            writer_permit: WriterBytePermit::new(
+                writer_budget.clone().try_acquire_owned().unwrap(),
+                16 * 1024,
+                stats.clone(),
+            ),
+        }))
+        .await
+        .unwrap();
+        tx.send(WriterCommand::Close).await.unwrap();
+
+        writer_command_loop(rx, rpc_writer, CancellationToken::new())
+            .await
+            .expect("unaligned ProxyReq must be dropped without failing writer loop");
+
+        assert_eq!(stats.get_me_writer_byte_budget_queued_bytes_gauge(), 0);
+        assert_eq!(stats.get_me_writer_byte_budget_inflight_bytes_gauge(), 0);
+        assert_eq!(writer_budget.available_permits(), 4);
+        assert_eq!(c2me_budget.available_permits(), 4);
+
+        // Single valid ProxyReq: 4 (len) + 4 (seq) + 64 (56 base + 8 payload) + 4 (crc) = 76B -> padded to 80B.
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.unwrap();
+        assert_eq!(wire.len(), 80);
+
+        AesCbcDecryptor::new(&key, &iv)
+            .decrypt_in_place(&mut wire)
+            .unwrap();
+
+        let expected_proxy_payload =
+            build_proxy_req_payload(conn_id, client_addr, our_addr, b"ABCDEFGH", None, proto_flags);
+        let fl = u32::from_le_bytes(wire[0..4].try_into().unwrap()) as usize;
+        assert_eq!(fl, 76);
+        let seq = i32::from_le_bytes(wire[4..8].try_into().unwrap());
+        assert_eq!(seq, 0);
+        let crc_offset = fl - 4;
+        let wire_crc = u32::from_le_bytes(wire[crc_offset..fl].try_into().unwrap());
+        assert_eq!(wire_crc, rpc_crc(crc_mode, &wire[..crc_offset]));
+        assert_eq!(&wire[8..crc_offset], expected_proxy_payload.as_ref());
+        assert_eq!(&wire[76..80], &[0x04, 0x00, 0x00, 0x00]);
     }
 }

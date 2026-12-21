@@ -57,6 +57,12 @@ impl MePool {
         tag_override: Option<&[u8]>,
         mut payload_permit: Option<OwnedSemaphorePermit>,
     ) -> Result<()> {
+        if data.len() % 4 != 0 {
+            return Err(ProxyError::Proxy(format!(
+                "ME RPC_PROXY_REQ payload length not 4-byte aligned: {}",
+                data.len()
+            )));
+        }
         let tag = tag_override.or(self.proxy_tag.as_deref());
         let Some(source_capacity) = data
             .len()

@@ -65,6 +65,12 @@ impl MePool {
         tag_override: Option<[u8; 16]>,
         cached_writer: &mut Option<BoundWriterHandle>,
     ) -> Result<()> {
+        if payload.len() % 4 != 0 {
+            return Err(ProxyError::Proxy(format!(
+                "ME RPC_PROXY_REQ payload length not 4-byte aligned: {}",
+                payload.len()
+            )));
+        }
         let tag = tag_override.or_else(|| proxy_tag_array(self.proxy_tag.as_deref()));
         let Some((writer_byte_permits, writer_reserved_bytes)) = proxy_req_resident_permits(
             payload.capacity(),

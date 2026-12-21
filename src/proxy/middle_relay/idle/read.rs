@@ -381,6 +381,20 @@ where
             stats.increment_relay_protocol_desync_close_total();
             return Err(ProxyError::Proxy(format!("Frame too small: {len}")));
         }
+        if proto_tag == ProtoTag::Intermediate && len % 4 != 0 {
+            warn!(
+                trace_id = format_args!("0x{:016x}", forensics.trace_id),
+                conn_id = forensics.conn_id,
+                user = %forensics.user,
+                len,
+                proto = ?proto_tag,
+                "Intermediate frame length not 4-byte aligned"
+            );
+            stats.increment_relay_protocol_desync_close_total();
+            return Err(ProxyError::Proxy(format!(
+                "Invalid intermediate frame alignment: {len}"
+            )));
+        }
 
         if len > max_frame {
             return Err(report_desync_frame_too_large_in(
@@ -745,5 +759,41 @@ mod tests {
         assert!(
             matches!(res, Err(ProxyError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
         );
+    }
+
+    #[tokio::test]
+    async fn intermediate_rejects_non_4byte_aligned_frame() {
+        let (reader, mut writer) = duplex(1024);
+        let key = [0x33u8; 32];
+        let mut crypto_reader = CryptoReader::new(reader, AesCtr::new(&key, 0));
+        let mut enc = AesCtr::new(&key, 0);
+
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&5u32.to_le_bytes());
+        wire.extend_from_slice(&[0x11; 5]);
+        writer.write_all(&enc.encrypt(&wire)).await.unwrap();
+        drop(writer);
+
+        let buffer_pool = Arc::new(BufferPool::new());
+        let stats = Stats::new();
+        let forensics = make_forensics(80, Instant::now());
+        let mut frame_counter = 0u64;
+
+        let res = read_client_payload(
+            &mut crypto_reader,
+            ProtoTag::Intermediate,
+            1024,
+            Duration::from_secs(2),
+            &buffer_pool,
+            &forensics,
+            &mut frame_counter,
+            &stats,
+        )
+        .await;
+        assert!(matches!(
+            res,
+            Err(ProxyError::Proxy(ref msg)) if msg.contains("alignment")
+        ));
+        assert_eq!(stats.get_relay_protocol_desync_close_total(), 1);
     }
 }
