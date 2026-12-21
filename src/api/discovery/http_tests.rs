@@ -109,6 +109,7 @@ impl Fixture {
                 .await
                 .unwrap();
         });
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(5))
