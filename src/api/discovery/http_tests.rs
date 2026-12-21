@@ -199,10 +199,8 @@ async fn discovery_http_allows_ipv4_mapped_ipv6_against_ipv4_whitelist() {
     let shared = fixture.shared.clone();
     let server = tokio::spawn(async move {
         let (stream, peer) = listener.accept().await.unwrap();
-        let mapped_peer = std::net::SocketAddr::new(
-            "::ffff:127.0.0.1".parse().unwrap(),
-            peer.port(),
-        );
+        let mapped_peer =
+            std::net::SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), peer.port());
         http1::Builder::new()
             .serve_connection(
                 hyper_util::rt::TokioIo::new(stream),

@@ -55,17 +55,9 @@ pub(super) fn visit_metadata<B>(
     };
     let uri = request.uri();
     uri.authority().is_some_and(|value| {
-        visit_text(
-            value.as_str().as_bytes(),
-            &mut windows,
-            &mut bounded_visit,
-        )
+        visit_text(value.as_str().as_bytes(), &mut windows, &mut bounded_visit)
     }) || uri.path_and_query().is_some_and(|value| {
-        visit_text(
-            value.as_str().as_bytes(),
-            &mut windows,
-            &mut bounded_visit,
-        )
+        visit_text(value.as_str().as_bytes(), &mut windows, &mut bounded_visit)
     }) || request.headers().iter().any(|(name, value)| {
         visit_text(name.as_str().as_bytes(), &mut windows, &mut bounded_visit)
             || visit_text(value.as_bytes(), &mut windows, &mut bounded_visit)
@@ -77,11 +69,7 @@ pub(super) fn has_internal_credential<B>(request: &Request<B>) -> bool {
     request.extensions().get::<InternalCredential>().is_some()
 }
 
-fn visit_text(
-    text: &[u8],
-    windows: &mut usize,
-    visit: &mut impl FnMut(&[u8; 32]) -> bool,
-) -> bool {
+fn visit_text(text: &[u8], windows: &mut usize, visit: &mut impl FnMut(&[u8; 32]) -> bool) -> bool {
     let mut window = [0; 43];
     let mut run_len = 0usize;
     let mut offset = 0usize;

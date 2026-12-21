@@ -408,9 +408,7 @@ where
                     "Disabled user middle session cancelled"
                 );
                 let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
-                main_result = Err(ProxyError::UserDisabled {
-                    user: user.clone(),
-                });
+                main_result = Err(ProxyError::UserDisabled { user: user.clone() });
                 break;
             }
             ClientReadSelectOutcome::Cutover(cutover) => {
@@ -452,9 +450,7 @@ where
                     main_result = Err(err);
                     break;
                 }
-                forensics.bytes_c2me = forensics
-                    .bytes_c2me
-                    .saturating_add(payload.len() as u64);
+                forensics.bytes_c2me = forensics.bytes_c2me.saturating_add(payload.len() as u64);
                 if let (Some(limit), Some(quota_handle)) = (quota_limit, quota_handle.as_ref()) {
                     match reserve_user_quota_with_yield(
                         quota_handle,
@@ -468,9 +464,7 @@ where
                     {
                         Ok(_) => {}
                         Err(MiddleQuotaReserveError::LimitExceeded) => {
-                            main_result = Err(ProxyError::DataQuotaExceeded {
-                                user: user.clone(),
-                            });
+                            main_result = Err(ProxyError::DataQuotaExceeded { user: user.clone() });
                             break;
                         }
                         Err(MiddleQuotaReserveError::Contended) => {
@@ -559,9 +553,7 @@ where
                         "Disabled user middle session cancelled"
                     );
                     let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
-                    main_result = Err(ProxyError::UserDisabled {
-                        user: user.clone(),
-                    });
+                    main_result = Err(ProxyError::UserDisabled { user: user.clone() });
                     break;
                 }
                 if let Some(e) = send_failed {

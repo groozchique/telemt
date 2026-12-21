@@ -781,8 +781,14 @@ mod tests {
             .decrypt_in_place(&mut wire)
             .unwrap();
 
-        let expected_proxy_payload =
-            build_proxy_req_payload(conn_id, client_addr, our_addr, b"ABCDEFGH", None, proto_flags);
+        let expected_proxy_payload = build_proxy_req_payload(
+            conn_id,
+            client_addr,
+            our_addr,
+            b"ABCDEFGH",
+            None,
+            proto_flags,
+        );
         let fl = u32::from_le_bytes(wire[0..4].try_into().unwrap()) as usize;
         assert_eq!(fl, 76);
         let seq = i32::from_le_bytes(wire[4..8].try_into().unwrap());

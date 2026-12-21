@@ -22,6 +22,9 @@ pub struct TimeSyncResult {
 /// Check time synchronization with Telegram servers
 #[allow(dead_code)]
 pub async fn check_time_sync() -> Option<TimeSyncResult> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()

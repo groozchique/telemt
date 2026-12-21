@@ -141,6 +141,9 @@ fn is_private_ip(ip: IpAddr) -> bool {
 /// Fetch IP from URL
 #[allow(dead_code)]
 async fn fetch_ip(url: &str) -> Option<IpAddr> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
