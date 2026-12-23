@@ -1,5 +1,20 @@
 use super::*;
 
+fn assert_no_unreplaced_placeholders(page: &BridgePage) {
+    let nonce = page
+        .content_security_policy
+        .split_once("script-src 'nonce-")
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map(|(nonce, _)| nonce)
+        .expect("bridge CSP must carry script nonce");
+    assert!(!nonce.is_empty());
+    let body_without_nonce = page.body.replace(nonce, "NONCE");
+    assert!(
+        !body_without_nonce.contains("__"),
+        "unreplaced placeholder remained in rendered bridge page"
+    );
+}
+
 #[test]
 fn carrier_method_is_page_owned_and_used_by_every_https_request() {
     for method in [WebCarrierMethod::Post, WebCarrierMethod::Put] {
@@ -26,7 +41,7 @@ fn carrier_method_is_page_owned_and_used_by_every_https_request() {
             &crate::config::WebRetryJitterConfig::default(),
             &SecureRandom::new(),
         );
-        assert!(!page.body.contains("__"));
+        assert_no_unreplaced_placeholders(&page);
         assert!(
             page.body
                 .contains(&format!("const carrierMethod='{}';", method.as_str()))
@@ -115,7 +130,7 @@ fn render_diagnostic_page(bootstrap: &str) -> BridgePage {
 #[test]
 fn rendered_page_contains_bounded_negotiation_contract() {
     let page = render_page("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 4);
-    assert!(!page.body.contains("__"));
+    assert_no_unreplaced_placeholders(&page);
     assert!(!page.body.contains("bridge="));
     assert!(page.body.contains("X-Carrier-Capabilities"));
     assert!(page.body.contains("X-Carrier-Attempt"));
@@ -401,7 +416,7 @@ fn bridge_diagnostic_sideband_is_absent_by_default() {
 fn enabled_bridge_diagnostics_use_the_https_sideband_only() {
     let page = render_diagnostic_page("JJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJ");
 
-    assert!(!page.body.contains("__"));
+    assert_no_unreplaced_placeholders(&page);
     assert!(page.body.contains("fetch(relayBase+'/api/v1/diagnostic'"));
     assert!(page.body.contains("JSON.stringify({v:1,event})"));
     assert!(page.body.contains("'Content-Type':'application/json'"));
