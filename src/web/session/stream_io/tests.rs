@@ -181,6 +181,7 @@ fn insert_stream(session: &WebSession, stream: StreamIdentity, send_credit: u64)
             inbound: VecDeque::new(),
             receive_window: frame::INITIAL_STREAM_WINDOW,
             send_credit,
+            down_queued_bytes: 0,
             read_waker: None,
             write_waker: None,
         },

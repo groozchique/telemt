@@ -273,6 +273,7 @@ impl WebSession {
                             inbound: VecDeque::new(),
                             receive_window: frame::INITIAL_STREAM_WINDOW,
                             send_credit: u64::from(frame::INITIAL_STREAM_WINDOW),
+                            down_queued_bytes: 0,
                             read_waker: None,
                             write_waker: None,
                         },

@@ -14,6 +14,18 @@ use crate::web::telemetry::WebSessionLifecycleObservation;
 // Batch staging owns transient permits and detached response leases.
 mod batch;
 
+const INTERACTIVE_DOWNLINK_BYTES: usize = 16 * 1024;
+
+fn is_bulk_data(state: &SessionState, stream_id: u32, payload_len: usize) -> bool {
+    state.bulk_stream_frames.contains_key(&stream_id)
+        || state
+            .streams
+            .get(&stream_id)
+            .map_or(0, |stream| stream.down_queued_bytes)
+            .saturating_add(payload_len)
+            >= INTERACTIVE_DOWNLINK_BYTES
+}
+
 impl WebSession {
     /// Polls pending downlink frames with cursor replay and newest-poll-wins semantics.
     pub(crate) async fn poll_down(&self, cursor: u64) -> Result<PollResult, ManagerError> {
@@ -115,7 +127,7 @@ impl WebSession {
                             lane_closed: false,
                         });
                     }
-                    if !state.pending_frames.is_empty() {
+                    if state.has_pending_frames() {
                         let batch =
                             match self.take_down_batch_locked(&mut state, &mut effects, cursor) {
                                 Ok(batch) => batch,
@@ -365,7 +377,7 @@ impl WebSession {
                 }
             }
         } else if let Some(&index) = state.pending_windows.get(&stream_id)
-            && let Some(queued) = state.pending_frames.get_mut(index)
+            && let Some(queued) = state.pending_urgent_frames.get_mut(index)
         {
             let previous = u32::from_be_bytes(
                 queued.encoded[frame::HEADER_BYTES..frame::HEADER_BYTES + 4]
@@ -452,8 +464,8 @@ impl WebSession {
             lane.pending_windows.insert(stream_id, index);
             effects.notify(Arc::clone(&lane.notify));
         } else {
-            let index = state.pending_frames.len();
-            state.pending_frames.push_back(QueuedFrame {
+            let index = state.pending_urgent_frames.len();
+            state.pending_urgent_frames.push_back(QueuedFrame {
                 encoded,
                 frame_type: FrameType::Window,
                 stream_id,
@@ -496,7 +508,13 @@ impl WebSession {
                 false,
             );
         }
-        let can_coalesce = state.pending_frames.back().is_some_and(|last| {
+        let is_bulk = is_bulk_data(state, stream_id, payload.len());
+        let queue = if is_bulk {
+            &state.pending_bulk_frames
+        } else {
+            &state.pending_urgent_frames
+        };
+        let can_coalesce = queue.back().is_some_and(|last| {
             last.frame_type == FrameType::Data
                 && last.stream_id == stream_id
                 && last.encoded.len() - frame::HEADER_BYTES + payload.len()
@@ -506,13 +524,21 @@ impl WebSession {
             if !self.reserve_locked(state, payload.len(), 0, PendingClass::Downlink) {
                 return false;
             }
-            let Some(last) = state.pending_frames.back_mut() else {
+            let queue = if is_bulk {
+                &mut state.pending_bulk_frames
+            } else {
+                &mut state.pending_urgent_frames
+            };
+            let Some(last) = queue.back_mut() else {
                 return false;
             };
             last.encoded.extend_from_slice(payload);
             last.cost += payload.len();
             let payload_len = (last.encoded.len() - frame::HEADER_BYTES) as u32;
             last.encoded[4..8].copy_from_slice(&payload_len.to_be_bytes());
+            if let Some(stream) = state.streams.get_mut(&stream_id) {
+                stream.down_queued_bytes = stream.down_queued_bytes.saturating_add(payload.len());
+            }
             return true;
         }
         self.queue_frame_locked(state, effects, FrameType::Data, stream_id, payload, false)
@@ -540,6 +566,11 @@ impl WebSession {
         if !self.reserve_locked(state, cost, 1, class) {
             return false;
         }
+        let to_bulk = match frame_type {
+            FrameType::Data => is_bulk_data(state, stream_id, payload.len()),
+            FrameType::Close => state.bulk_stream_frames.contains_key(&stream_id),
+            _ => false,
+        };
         let mut encoded = BytesMut::with_capacity(frame::HEADER_BYTES + payload.len());
         encoded.put_u8(frame_type as u8);
         encoded.put_u8((stream_id >> 16) as u8);
@@ -547,16 +578,27 @@ impl WebSession {
         encoded.put_u8(stream_id as u8);
         encoded.put_u32(payload.len() as u32);
         encoded.extend_from_slice(payload);
-        let index = state.pending_frames.len();
-        state.pending_frames.push_back(QueuedFrame {
+        let frame = QueuedFrame {
             encoded,
             frame_type,
             stream_id,
             control,
             cost,
-        });
-        if frame_type == FrameType::Window {
-            state.pending_windows.insert(stream_id, index);
+        };
+        if to_bulk {
+            state.pending_bulk_frames.push_back(frame);
+            *state.bulk_stream_frames.entry(stream_id).or_default() += 1;
+        } else {
+            let index = state.pending_urgent_frames.len();
+            state.pending_urgent_frames.push_back(frame);
+            if frame_type == FrameType::Window {
+                state.pending_windows.insert(stream_id, index);
+            }
+        }
+        if frame_type == FrameType::Data
+            && let Some(stream) = state.streams.get_mut(&stream_id)
+        {
+            stream.down_queued_bytes = stream.down_queued_bytes.saturating_add(payload.len());
         }
         effects.notify(Arc::clone(&self.down_notify));
         true

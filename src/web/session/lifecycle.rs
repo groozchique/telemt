@@ -294,7 +294,10 @@ impl WebSession {
             }
         }
         state.streams.clear();
-        state.pending_frames.clear();
+        state.pending_urgent_frames.clear();
+        state.pending_bulk_frames.clear();
+        state.bulk_stream_frames.clear();
+        state.urgent_only_batches = 0;
         state.pending_windows.clear();
         if let Some(batch) = state.unacked.take() {
             batch.lease.detach();

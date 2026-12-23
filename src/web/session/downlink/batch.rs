@@ -4,8 +4,10 @@ use bytes::{Bytes, BytesMut};
 
 use super::super::resident::{OwnedBatchBody, PendingCounts, PendingResponseLease};
 use super::super::{DeferredSessionEffects, DownBatch, SessionState, WebSession};
-use crate::web::frame::FrameType;
+use crate::web::frame::{self, FrameType};
 use crate::web::manager::ManagerError;
+
+const MAX_CONSECUTIVE_URGENT_ONLY_BATCHES: u8 = 3;
 
 impl WebSession {
     /// Stages one multiplexed batch while retaining its transient permit.
@@ -19,18 +21,45 @@ impl WebSession {
             .down_cursor
             .checked_add(1)
             .ok_or(ManagerError::Protocol)?;
-        let mut count = 0usize;
+        let mut bulk_front_count = 0usize;
         let mut body_len = 0usize;
-        for queued in &state.pending_frames {
-            if count >= self.limits.max_frames_per_body
-                || (count != 0
+        if state.urgent_only_batches >= MAX_CONSECUTIVE_URGENT_ONLY_BATCHES
+            && let Some(front_bulk) = state.pending_bulk_frames.front()
+            && !state
+                .pending_urgent_frames
+                .iter()
+                .any(|queued| queued.stream_id == front_bulk.stream_id)
+        {
+            body_len = front_bulk.encoded.len();
+            bulk_front_count = 1;
+        }
+        let mut urgent_count = 0usize;
+        for queued in &state.pending_urgent_frames {
+            let total_count = bulk_front_count + urgent_count;
+            if total_count >= self.limits.max_frames_per_body
+                || (total_count != 0
                     && body_len.saturating_add(queued.encoded.len())
                         > self.limits.carrier_batch_bytes)
             {
                 break;
             }
             body_len += queued.encoded.len();
-            count += 1;
+            urgent_count += 1;
+        }
+        let mut bulk_tail_count = 0usize;
+        if urgent_count == state.pending_urgent_frames.len() {
+            for queued in state.pending_bulk_frames.iter().skip(bulk_front_count) {
+                let total_count = bulk_front_count + urgent_count + bulk_tail_count;
+                if total_count >= self.limits.max_frames_per_body
+                    || (total_count != 0
+                        && body_len.saturating_add(queued.encoded.len())
+                            > self.limits.carrier_batch_bytes)
+                {
+                    break;
+                }
+                body_len += queued.encoded.len();
+                bulk_tail_count += 1;
+            }
         }
         let Some(manager) = self.manager.upgrade() else {
             return Err(ManagerError::Closed);
@@ -44,8 +73,39 @@ impl WebSession {
         let mut data_items = 0usize;
         let mut control_bytes = 0usize;
         let mut control_items = 0usize;
-        for index in 0..count {
-            let Some(queued) = state.pending_frames.get(index) else {
+        let mut account_popped =
+            |queued: super::super::QueuedFrame,
+             streams: &mut std::collections::HashMap<u32, super::super::StreamState>| {
+                body.extend_from_slice(&queued.encoded);
+                if queued.control {
+                    control_bytes += queued.cost;
+                    control_items += 1;
+                } else {
+                    data_bytes += queued.cost;
+                    data_items += 1;
+                    if queued.frame_type == FrameType::Data
+                        && let Some(stream) = streams.get_mut(&queued.stream_id)
+                    {
+                        stream.down_queued_bytes = stream.down_queued_bytes.saturating_sub(
+                            queued.encoded.len().saturating_sub(frame::HEADER_BYTES),
+                        );
+                    }
+                }
+            };
+        for _ in 0..bulk_front_count {
+            let Some(queued) = state.pending_bulk_frames.pop_front() else {
+                break;
+            };
+            if let Some(remaining) = state.bulk_stream_frames.get_mut(&queued.stream_id) {
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0 {
+                    state.bulk_stream_frames.remove(&queued.stream_id);
+                }
+            }
+            account_popped(queued, &mut state.streams);
+        }
+        for index in 0..urgent_count {
+            let Some(queued) = state.pending_urgent_frames.get(index) else {
                 break;
             };
             if queued.frame_type == FrameType::Window
@@ -54,21 +114,34 @@ impl WebSession {
                 state.pending_windows.remove(&queued.stream_id);
             }
         }
-        for _ in 0..count {
-            let Some(queued) = state.pending_frames.pop_front() else {
+        for _ in 0..urgent_count {
+            let Some(queued) = state.pending_urgent_frames.pop_front() else {
                 break;
             };
-            body.extend_from_slice(&queued.encoded);
-            if queued.control {
-                control_bytes += queued.cost;
-                control_items += 1;
-            } else {
-                data_bytes += queued.cost;
-                data_items += 1;
-            }
+            account_popped(queued, &mut state.streams);
         }
         for index in state.pending_windows.values_mut() {
-            *index = index.saturating_sub(count);
+            *index = index.saturating_sub(urgent_count);
+        }
+        for _ in 0..bulk_tail_count {
+            let Some(queued) = state.pending_bulk_frames.pop_front() else {
+                break;
+            };
+            if let Some(remaining) = state.bulk_stream_frames.get_mut(&queued.stream_id) {
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0 {
+                    state.bulk_stream_frames.remove(&queued.stream_id);
+                }
+            }
+            account_popped(queued, &mut state.streams);
+        }
+        if bulk_front_count + bulk_tail_count > 0 || state.pending_bulk_frames.is_empty() {
+            state.urgent_only_batches = 0;
+        } else {
+            state.urgent_only_batches = state
+                .urgent_only_batches
+                .saturating_add(1)
+                .min(MAX_CONSECUTIVE_URGENT_ONLY_BATCHES);
         }
         state.down_cursor = next_cursor;
         let counts = PendingCounts {

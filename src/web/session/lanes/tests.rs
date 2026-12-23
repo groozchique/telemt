@@ -266,6 +266,7 @@ async fn lane_ack_wakes_writer_only_after_releasing_session_lock() {
                 inbound: VecDeque::new(),
                 receive_window: frame::INITIAL_STREAM_WINDOW,
                 send_credit: 0,
+                down_queued_bytes: 0,
                 read_waker: None,
                 write_waker: None,
             },

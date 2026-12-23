@@ -102,6 +102,7 @@ struct StreamState {
     inbound: VecDeque<InboundChunk>,
     receive_window: u32,
     send_credit: u64,
+    down_queued_bytes: usize,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
 }
@@ -170,7 +171,10 @@ struct SessionState {
     active_peer_ports: HashSet<u16>,
     closed_streams: HashSet<u32>,
     closed_order: VecDeque<u32>,
-    pending_frames: VecDeque<QueuedFrame>,
+    pending_urgent_frames: VecDeque<QueuedFrame>,
+    pending_bulk_frames: VecDeque<QueuedFrame>,
+    bulk_stream_frames: HashMap<u32, usize>,
+    urgent_only_batches: u8,
     pending_windows: HashMap<u32, usize>,
     unacked: Option<DownBatch>,
     down_cursor: u64,
@@ -200,6 +204,12 @@ struct SessionState {
     websocket_probe_claimed: bool,
     close_requested: Option<SessionCloseReason>,
     closed: bool,
+}
+
+impl SessionState {
+    pub(super) fn has_pending_frames(&self) -> bool {
+        !self.pending_urgent_frames.is_empty() || !self.pending_bulk_frames.is_empty()
+    }
 }
 
 /// One bounded WEB carrier session containing logical MTProxy streams.
@@ -306,7 +316,10 @@ impl WebSession {
                 active_peer_ports: HashSet::new(),
                 closed_streams: HashSet::new(),
                 closed_order: VecDeque::new(),
-                pending_frames: VecDeque::new(),
+                pending_urgent_frames: VecDeque::new(),
+                pending_bulk_frames: VecDeque::new(),
+                bulk_stream_frames: HashMap::new(),
+                urgent_only_batches: 0,
                 pending_windows: HashMap::new(),
                 unacked: None,
                 down_cursor: 0,
