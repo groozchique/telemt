@@ -96,6 +96,7 @@ pub(crate) async fn serve_connection(
     cancellation: CancellationToken,
     connection_permit: tokio::sync::OwnedSemaphorePermit,
 ) {
+    let _ = stream.set_nodelay(true);
     let config = runtime.active_generation().config();
     let max_header_bytes = config.web.limits.max_header_bytes;
     let header_timeout = Duration::from_secs(config.web.timeouts.header_secs);

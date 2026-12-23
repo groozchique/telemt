@@ -280,7 +280,10 @@ async fn connect_upstream(
     timeout: Duration,
 ) -> Result<TcpStream, WebDecoyUpstreamOutcome> {
     match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => Ok(stream),
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        }
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
             Err(WebDecoyUpstreamOutcome::ConnectRefused)
         }
@@ -380,5 +383,19 @@ mod tests {
             connect_upstream(addr, Duration::from_secs(1)).await.err(),
             Some(WebDecoyUpstreamOutcome::ConnectRefused)
         );
+    }
+
+    #[tokio::test]
+    async fn connect_upstream_enables_tcp_nodelay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (connected, accepted) = tokio::join!(
+            connect_upstream(addr, Duration::from_secs(1)),
+            listener.accept(),
+        );
+        let _accepted = accepted.unwrap();
+        let stream = connected.unwrap();
+
+        assert!(stream.nodelay().unwrap());
     }
 }

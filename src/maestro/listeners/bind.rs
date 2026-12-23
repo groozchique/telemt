@@ -134,6 +134,15 @@ pub(super) fn prepare_listener(
                         None
                     }
                 }
+            } else if spec.transport == ListenerTransport::Web {
+                if let Err(error_value) = socket.set_tcp_nodelay(true) {
+                    warn!(
+                        addr = %spec.addr,
+                        error = %error_value,
+                        "Failed to enable TCP_NODELAY on WEB listener; falling back to per-connection configuration"
+                    );
+                }
+                None
             } else {
                 None
             };
@@ -456,5 +465,33 @@ mod tests {
 
         assert_eq!(error.kind(), ErrorKind::AddrInUse);
         assert!(path.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn web_listener_accepted_stream_inherits_tcp_nodelay() {
+        let spec = ListenerBindSpec {
+            addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            transport: ListenerTransport::Web,
+            options: crate::transport::ListenOptions {
+                reuse_port: false,
+                ..Default::default()
+            },
+            proxy_protocol: false,
+            tls_response_fragmentation: None,
+            web_client_ip_source: crate::config::WebClientIpSource::XForwardedFor,
+            web_trusted_proxy_cidrs: Arc::from([]),
+        };
+
+        let bound = prepare_listener(spec, None).unwrap().activate().unwrap();
+        let addr = bound.listener.local_addr().unwrap();
+        let (accepted, client) = tokio::join!(
+            bound.listener.accept(),
+            tokio::net::TcpStream::connect(addr),
+        );
+        let _client = client.unwrap();
+        let (stream, _) = accepted.unwrap();
+
+        assert!(stream.nodelay().unwrap());
     }
 }
