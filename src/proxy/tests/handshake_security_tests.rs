@@ -1268,7 +1268,7 @@ async fn tls_missing_sni_skips_auth_scan_under_reject_handshake_and_mask() {
             !config.censorship.tls_domain.is_empty(),
             "test requires non-empty tls_domain"
         );
-        for idx in 0..80u8 {
+        for idx in 0..272u32 {
             config.access.users.insert(
                 format!("user-{idx}"),
                 format!("{:032x}", u128::from(idx) + 1),
@@ -1392,7 +1392,7 @@ async fn tls_overload_budget_limits_candidate_scan_depth() {
     let mut config = ProxyConfig::default();
     config.access.users.clear();
     config.access.ignore_time_skew = true;
-    for idx in 0..32u8 {
+    for idx in 0..48u8 {
         config.access.users.insert(
             format!("user-{idx}"),
             format!("{:032x}", u128::from(idx) + 1),
@@ -1454,7 +1454,8 @@ async fn tls_expensive_invalid_scan_activates_saturation_budget() {
     let mut config = ProxyConfig::default();
     config.access.users.clear();
     config.access.ignore_time_skew = true;
-    for idx in 0..80u8 {
+    let user_count = 272u32;
+    for idx in 0..user_count {
         config.access.users.insert(
             format!("user-{idx}"),
             format!("{:032x}", u128::from(idx) + 1),
@@ -1496,12 +1497,12 @@ async fn tls_expensive_invalid_scan_activates_saturation_budget() {
             .handshake
             .auth_expensive_checks_total
             .load(Ordering::Relaxed),
-        80,
+        u64::from(user_count),
         "first invalid probe preserves full scan depth before burst threshold"
     );
 
     // A legitimate user on a new IP/prefix must still authenticate with zero budget exhaustion.
-    let legit_secret = 80u128.to_be_bytes();
+    let legit_secret = u128::from(user_count).to_be_bytes();
     let legit_handshake = make_valid_tls_handshake(&legit_secret, 0);
     let legit_peer: SocketAddr = "203.0.113.10:44326".parse().unwrap();
     let legit = handle_tls_handshake_with_shared(
@@ -1610,6 +1611,246 @@ async fn tls_expensive_invalid_scan_activates_saturation_budget() {
     );
 }
 
+#[tokio::test]
+async fn tls_non_overload_hints_with_many_users_record_failures_and_reach_tail() {
+    let mut config = ProxyConfig::default();
+    config.access.users.clear();
+    config.access.ignore_time_skew = true;
+    config.censorship.tls_domain = "a.example.com".to_string();
+    config.censorship.unknown_sni_action = UnknownSniAction::Accept;
+
+    let hinted_count = 70u32;
+    let tail_count = 10u32;
+    let user_count = hinted_count + tail_count;
+    for idx in 0..hinted_count {
+        config.access.users.insert(
+            format!("a-{idx:02}"),
+            format!("{:032x}", u128::from(idx) + 1),
+        );
+    }
+    for idx in 0..tail_count {
+        config.access.users.insert(
+            format!("z-{idx:02}"),
+            format!("{:032x}", u128::from(hinted_count + idx) + 1),
+        );
+    }
+    config.rebuild_runtime_user_auth().unwrap();
+
+    let snapshot = config.runtime_user_auth().unwrap();
+    assert_eq!(
+        snapshot
+            .sni_initial_candidates("a.example.com")
+            .map(<[u32]>::len),
+        Some(hinted_count as usize),
+        "test must exercise >64 SNI-hinted candidates"
+    );
+    let tail_id = snapshot.user_id_by_name("z-09").unwrap();
+    let tail_entry = snapshot.entry_by_id(tail_id).unwrap();
+
+    let replay_checker = ReplayChecker::new(128, Duration::from_secs(60));
+    let rng = SecureRandom::new();
+    let shared = ProxySharedState::new();
+    let attacker_peer: SocketAddr = "198.51.100.240:44326".parse().unwrap();
+
+    let invalid_handshake =
+        make_valid_tls_client_hello_with_sni_and_alpn(&[0xEFu8; 16], 0, "a.example.com", &[b"h2"]);
+    for attempt in 0..AUTH_PROBE_BACKOFF_START_FAILS {
+        let checks_before = shared
+            .handshake
+            .auth_expensive_checks_total
+            .load(Ordering::Relaxed);
+        let result = handle_tls_handshake_with_shared(
+            &invalid_handshake,
+            tokio::io::empty(),
+            tokio::io::sink(),
+            attacker_peer,
+            &config,
+            &replay_checker,
+            &rng,
+            None,
+            shared.as_ref(),
+        )
+        .await;
+        assert!(matches!(result, HandshakeResult::BadClient { .. }));
+        assert_eq!(
+            shared
+                .handshake
+                .auth_expensive_checks_total
+                .load(Ordering::Relaxed)
+                - checks_before,
+            u64::from(user_count),
+            "attempt {attempt} must check every distinct user exactly once"
+        );
+    }
+
+    assert_eq!(
+        shared
+            .handshake
+            .auth_budget_exhausted_total
+            .load(Ordering::Relaxed),
+        0,
+        "non-overload TLS scan with >64 SNI-hinted users must not falsely exhaust budget"
+    );
+    let state = auth_probe_state_for_testing_in_shared(shared.as_ref())
+        .get(&attacker_peer.ip())
+        .expect("invalid TLS handshakes must record peer failure state");
+    assert_eq!(state.fail_streak, AUTH_PROBE_BACKOFF_START_FAILS);
+    let last_seen = state.last_seen;
+    drop(state);
+    assert!(
+        auth_probe_is_throttled_in(shared.as_ref(), attacker_peer.ip(), last_seen),
+        "repeated invalid TLS handshakes must trigger per-IP backoff"
+    );
+
+    // Valid handshake for tail user z-09 succeeds even after >64 SNI-hinted candidates miss.
+    let legit_peer: SocketAddr = "203.0.113.40:44326".parse().unwrap();
+    let legit_handshake = make_valid_tls_client_hello_with_sni_and_alpn(
+        &tail_entry.secret,
+        0,
+        "a.example.com",
+        &[b"h2"],
+    );
+    let legit = handle_tls_handshake_with_shared(
+        &legit_handshake,
+        tokio::io::empty(),
+        tokio::io::sink(),
+        legit_peer,
+        &config,
+        &replay_checker,
+        &rng,
+        None,
+        shared.as_ref(),
+    )
+    .await;
+    match legit {
+        HandshakeResult::Success((_, _, user)) => {
+            assert_eq!(user, tail_entry.user);
+        }
+        _ => panic!("valid TLS handshake for tail user must succeed when not overloaded"),
+    }
+    assert_eq!(
+        shared
+            .handshake
+            .auth_budget_exhausted_total
+            .load(Ordering::Relaxed),
+        0
+    );
+}
+
+#[tokio::test]
+async fn mtproto_non_overload_hints_with_many_users_record_failures_and_reach_tail() {
+    let mut config = ProxyConfig::default();
+    config.general.modes.secure = true;
+    config.access.users.clear();
+    config.access.ignore_time_skew = true;
+    let user_count = 80u32;
+    for idx in 0..user_count {
+        config.access.users.insert(
+            format!("user-{idx}"),
+            format!("{:032x}", u128::from(idx) + 1),
+        );
+    }
+    config.rebuild_runtime_user_auth().unwrap();
+
+    let snapshot = config.runtime_user_auth().unwrap();
+    let tail_entry = &snapshot.entries()[(user_count - 1) as usize];
+    let second_last_entry = &snapshot.entries()[(user_count - 2) as usize];
+
+    let replay_checker = ReplayChecker::new(128, Duration::from_secs(60));
+    let shared = ProxySharedState::new();
+    let attacker_peer: SocketAddr = "198.51.100.241:44326".parse().unwrap();
+
+    // Seed both sticky IP hint and recent_user_ring with the last user (id = 79).
+    sticky_hint_record_success_in(
+        shared.as_ref(),
+        attacker_peer.ip(),
+        tail_entry.hint_key,
+        None,
+    );
+    record_recent_user_success_in(shared.as_ref(), tail_entry.hint_key);
+
+    let invalid_handshake =
+        make_valid_mtproto_handshake("efefefefefefefefefefefefefefefef", ProtoTag::Secure, 2);
+    for attempt in 0..AUTH_PROBE_BACKOFF_START_FAILS {
+        let checks_before = shared
+            .handshake
+            .auth_expensive_checks_total
+            .load(Ordering::Relaxed);
+        let result = handle_mtproto_handshake_with_shared(
+            &invalid_handshake,
+            tokio::io::empty(),
+            tokio::io::sink(),
+            attacker_peer,
+            &config,
+            &replay_checker,
+            false,
+            None,
+            shared.as_ref(),
+        )
+        .await;
+        assert!(matches!(result, HandshakeResult::BadClient { .. }));
+        assert_eq!(
+            shared
+                .handshake
+                .auth_expensive_checks_total
+                .load(Ordering::Relaxed)
+                - checks_before,
+            u64::from(user_count),
+            "attempt {attempt} must check every distinct user exactly once"
+        );
+    }
+
+    assert_eq!(
+        shared
+            .handshake
+            .auth_budget_exhausted_total
+            .load(Ordering::Relaxed),
+        0,
+        "non-overload MTProto scan with hinted tail user must not falsely exhaust budget"
+    );
+    let state = auth_probe_state_for_testing_in_shared(shared.as_ref())
+        .get(&attacker_peer.ip())
+        .expect("invalid MTProto handshakes must record peer failure state");
+    assert_eq!(state.fail_streak, AUTH_PROBE_BACKOFF_START_FAILS);
+    let last_seen = state.last_seen;
+    drop(state);
+    assert!(
+        auth_probe_is_throttled_in(shared.as_ref(), attacker_peer.ip(), last_seen),
+        "repeated invalid MTProto handshakes must trigger per-IP backoff"
+    );
+
+    // Valid handshake for tail user (id = 78, unhinted) succeeds with populated hints.
+    let legit_peer: SocketAddr = "203.0.113.41:44326".parse().unwrap();
+    sticky_hint_record_success_in(shared.as_ref(), legit_peer.ip(), tail_entry.hint_key, None);
+    let second_last_hex = hex::encode(second_last_entry.secret);
+    let legit_handshake = make_valid_mtproto_handshake(&second_last_hex, ProtoTag::Secure, 2);
+    let legit = handle_mtproto_handshake_with_shared(
+        &legit_handshake,
+        tokio::io::empty(),
+        tokio::io::sink(),
+        legit_peer,
+        &config,
+        &replay_checker,
+        false,
+        None,
+        shared.as_ref(),
+    )
+    .await;
+    match legit {
+        HandshakeResult::Success((_, _, success)) => {
+            assert_eq!(success.user, second_last_entry.user);
+        }
+        _ => panic!("valid MTProto handshake for tail user must succeed when not overloaded"),
+    }
+    assert_eq!(
+        shared
+            .handshake
+            .auth_budget_exhausted_total
+            .load(Ordering::Relaxed),
+        0
+    );
+}
+
 #[test]
 fn auth_probe_saturation_streak_resets_after_quiet_interval() {
     let shared = ProxySharedState::new();
@@ -1691,6 +1932,40 @@ fn auth_probe_expensive_invalid_scan_burst_window_resets() {
     assert!(
         auth_probe_saturation_state_lock_for_testing_in_shared(shared.as_ref()).is_some(),
         "reaching burst threshold within fresh window must activate saturation"
+    );
+}
+
+#[test]
+fn auth_probe_invalid_scan_burst_below_saturation_threshold_does_not_saturate() {
+    let shared = ProxySharedState::new();
+    clear_auth_probe_state_for_testing_in_shared(shared.as_ref());
+
+    let base = Instant::now();
+    for step in 0..EXPENSIVE_INVALID_SCAN_BURST_THRESHOLD {
+        auth_probe_note_expensive_invalid_scan_in(
+            shared.as_ref(),
+            base + Duration::from_millis(u64::from(step) * 100),
+            80,
+            false,
+        );
+    }
+    assert!(
+        auth_probe_saturation_state_lock_for_testing_in_shared(shared.as_ref()).is_none(),
+        "invalid scan burst with 80 checks (< 256 threshold) must not activate saturation"
+    );
+
+    let trigger_window = base + Duration::from_secs(EXPENSIVE_INVALID_SCAN_BURST_WINDOW_SECS);
+    for step in 0..EXPENSIVE_INVALID_SCAN_BURST_THRESHOLD {
+        auth_probe_note_expensive_invalid_scan_in(
+            shared.as_ref(),
+            trigger_window + Duration::from_millis(u64::from(step) * 100),
+            EXPENSIVE_INVALID_SCAN_SATURATION_THRESHOLD,
+            false,
+        );
+    }
+    assert!(
+        auth_probe_saturation_state_lock_for_testing_in_shared(shared.as_ref()).is_some(),
+        "invalid scan burst at EXPENSIVE_INVALID_SCAN_SATURATION_THRESHOLD must activate saturation"
     );
 }
 

@@ -217,7 +217,7 @@ pub(super) fn auth_probe_note_expensive_invalid_scan_in(
     }
 
     // Require a burst within a short window so a single stray scan cannot
-    // trip global saturation when >=64 users are configured.
+    // trip global saturation when >=256 users are configured.
     let window = Duration::from_secs(EXPENSIVE_INVALID_SCAN_BURST_WINDOW_SECS);
     let triggered = {
         let mut guard = shared

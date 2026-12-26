@@ -164,8 +164,7 @@ where
         let overload = auth_probe_saturation_is_throttled_in(shared, Instant::now());
         let candidate_budget = budget_for_validation(snapshot.entries().len(), overload, has_hint);
 
-        let mut tried_user_ids = [u32::MAX; CANDIDATE_HINT_TRACK_CAP];
-        let mut tried_len = 0usize;
+        let mut tried_candidates = TriedCandidates::new();
         let mut validation_checks = 0usize;
         let mut budget_exhausted = false;
 
@@ -175,10 +174,10 @@ where
 
         macro_rules! try_user_id {
             ($user_id:expr) => {{
-                if validation_checks >= candidate_budget {
-                    budget_exhausted = true;
+                if tried_candidates.contains($user_id) {
                     false
-                } else if !mark_candidate_if_new(&mut tried_user_ids, &mut tried_len, $user_id) {
+                } else if validation_checks >= candidate_budget {
+                    budget_exhausted = true;
                     false
                 } else if let Some(entry) = snapshot.entry_by_id($user_id) {
                     validation_checks = validation_checks.saturating_add(1);
@@ -198,6 +197,7 @@ where
                         matched_validation = Some(validation);
                         true
                     } else {
+                        tried_candidates.insert($user_id);
                         false
                     }
                 } else {
@@ -307,7 +307,7 @@ where
                 overload,
             );
             // Do not penalize a peer's fail streak when overload budget stopped validation early.
-            if !budget_exhausted {
+            if !(overload && budget_exhausted) {
                 auth_probe_record_failure_in(shared, peer.ip(), failure_now);
             }
             maybe_apply_server_hello_delay(config).await;

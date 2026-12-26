@@ -155,19 +155,48 @@ pub(super) fn record_recent_user_success_in(shared: &ProxySharedState, hint_key:
     ring[idx].store(hint_key, Ordering::Relaxed);
 }
 
-pub(super) fn mark_candidate_if_new(
-    tried_user_ids: &mut [u32],
-    tried_len: &mut usize,
-    user_id: u32,
-) -> bool {
-    if tried_user_ids[..*tried_len].contains(&user_id) {
-        return false;
+const TRIED_INLINE_WORDS: usize = 8; // Covers user IDs 0..512 without heap allocation.
+
+pub(super) struct TriedCandidates {
+    inline: [u64; TRIED_INLINE_WORDS],
+    overflow: Option<Vec<u64>>,
+}
+
+impl TriedCandidates {
+    pub(super) fn new() -> Self {
+        Self {
+            inline: [0; TRIED_INLINE_WORDS],
+            overflow: None,
+        }
     }
-    if *tried_len < tried_user_ids.len() {
-        tried_user_ids[*tried_len] = user_id;
-        *tried_len += 1;
+
+    pub(super) fn contains(&self, user_id: u32) -> bool {
+        let word_idx = (user_id / 64) as usize;
+        let bit = 1u64 << (user_id % 64);
+        if word_idx < TRIED_INLINE_WORDS {
+            (self.inline[word_idx] & bit) != 0
+        } else {
+            self.overflow
+                .as_ref()
+                .and_then(|words| words.get(word_idx - TRIED_INLINE_WORDS))
+                .is_some_and(|word| (word & bit) != 0)
+        }
     }
-    true
+
+    pub(super) fn insert(&mut self, user_id: u32) {
+        let word_idx = (user_id / 64) as usize;
+        let bit = 1u64 << (user_id % 64);
+        if word_idx < TRIED_INLINE_WORDS {
+            self.inline[word_idx] |= bit;
+        } else {
+            let overflow_idx = word_idx - TRIED_INLINE_WORDS;
+            let words = self.overflow.get_or_insert_with(Vec::new);
+            if words.len() <= overflow_idx {
+                words.resize(overflow_idx + 1, 0);
+            }
+            words[overflow_idx] |= bit;
+        }
+    }
 }
 
 pub(super) fn budget_for_validation(total_users: usize, overload: bool, has_hint: bool) -> usize {
@@ -344,6 +373,49 @@ fn mode_enabled_for_proto_with_policy(
             }
         }
         ProtoTag::Intermediate | ProtoTag::Abridged => config.general.modes.classic,
+    }
+}
+
+#[cfg(test)]
+mod tried_candidates_tests {
+    use super::*;
+
+    #[test]
+    fn tracks_inline_duplicates_and_overflow_ids() {
+        let mut tried = TriedCandidates::new();
+        assert!(!tried.contains(0));
+        assert!(!tried.contains(511));
+        assert!(!tried.contains(512));
+        assert!(!tried.contains(1000));
+
+        tried.insert(0);
+        tried.insert(64);
+        tried.insert(511);
+        assert!(tried.overflow.is_none());
+        assert!(tried.contains(0));
+        assert!(tried.contains(64));
+        assert!(tried.contains(511));
+        assert!(!tried.contains(1));
+
+        // Duplicate insert stays idempotent.
+        tried.insert(511);
+        assert!(tried.contains(511));
+        assert!(tried.overflow.is_none());
+
+        tried.insert(512);
+        tried.insert(1000);
+        assert!(tried.overflow.is_some());
+        assert!(tried.contains(512));
+        assert!(tried.contains(1000));
+        assert!(!tried.contains(513));
+        assert!(!tried.contains(999));
+        assert!(!tried.contains(2000));
+
+        // Lower-index overflow insert after a higher ID preserves existing bits.
+        assert!(!tried.contains(600));
+        tried.insert(600);
+        assert!(tried.contains(600));
+        assert!(tried.contains(1000));
     }
 }
 
