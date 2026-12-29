@@ -208,6 +208,8 @@ const SERVER_CONFIG_KEYS: &[&str] = &[
     "listeners",
     "listen_backlog",
     "max_connections",
+    "max_pending_handshakes_per_ip",
+    "pending_handshakes_dry_run",
     "accept_permit_timeout_ms",
     "conntrack_control",
 ];

@@ -123,6 +123,48 @@ pub(super) fn render(
 
     let _ = writeln!(
         out,
+        "# HELP telemt_pending_handshakes_rejected_total Incoming handshakes rejected by per-IP pending handshake limit"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE telemt_pending_handshakes_rejected_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "telemt_pending_handshakes_rejected_total {}",
+        if core_enabled {
+            shared_state
+                .handshake
+                .pending_handshakes_rejected_total
+                .load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        }
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP telemt_pending_handshakes_observed_total Incoming handshakes exceeding per-IP pending handshake limit in dry-run mode"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE telemt_pending_handshakes_observed_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "telemt_pending_handshakes_observed_total {}",
+        if core_enabled {
+            shared_state
+                .handshake
+                .pending_handshakes_observed_total
+                .load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            0
+        }
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP telemt_accept_permit_timeout_total Accepted connections dropped due to permit wait timeout"
     );
     let _ = writeln!(out, "# TYPE telemt_accept_permit_timeout_total counter");

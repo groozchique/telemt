@@ -55,6 +55,14 @@ async fn test_render_metrics_format() {
         .handshake
         .auth_budget_exhausted_total
         .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+    shared_state
+        .handshake
+        .pending_handshakes_rejected_total
+        .fetch_add(3, std::sync::atomic::Ordering::Relaxed);
+    shared_state
+        .handshake
+        .pending_handshakes_observed_total
+        .fetch_add(5, std::sync::atomic::Ordering::Relaxed);
     stats.increment_upstream_connect_attempt_total();
     stats.increment_upstream_connect_attempt_total();
     stats.increment_upstream_connect_success_total();
@@ -133,6 +141,8 @@ async fn test_render_metrics_format() {
     assert!(output.contains("telemt_conntrack_rule_rollback_total{result=\"error\"} 1"));
     assert!(output.contains("telemt_auth_expensive_checks_total 9"));
     assert!(output.contains("telemt_auth_budget_exhausted_total 2"));
+    assert!(output.contains("telemt_pending_handshakes_rejected_total 3"));
+    assert!(output.contains("telemt_pending_handshakes_observed_total 5"));
     assert!(output.contains("telemt_upstream_connect_attempt_total 2"));
     assert!(output.contains("telemt_upstream_connect_success_total 1"));
     assert!(output.contains("telemt_upstream_connect_fail_total 1"));
@@ -433,6 +443,8 @@ async fn test_render_has_type_annotations() {
     assert!(output.contains("# TYPE telemt_handshake_failures_by_class_total counter"));
     assert!(output.contains("# TYPE telemt_auth_expensive_checks_total counter"));
     assert!(output.contains("# TYPE telemt_auth_budget_exhausted_total counter"));
+    assert!(output.contains("# TYPE telemt_pending_handshakes_rejected_total counter"));
+    assert!(output.contains("# TYPE telemt_pending_handshakes_observed_total counter"));
     assert!(output.contains("# TYPE telemt_upstream_connect_attempt_total counter"));
     assert!(output.contains("# TYPE telemt_me_rpc_proxy_req_signal_sent_total counter"));
     assert!(output.contains("# TYPE telemt_me_idle_close_by_peer_total counter"));

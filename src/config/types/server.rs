@@ -312,6 +312,15 @@ pub struct ServerConfig {
     #[serde(default = "default_accept_permit_timeout_ms")]
     pub accept_permit_timeout_ms: u64,
 
+    /// Maximum concurrent pending (pre-auth) handshakes per client IP (IPv6 bucketed by /64).
+    /// `0` disables the per-IP pending handshake limiter.
+    #[serde(default)]
+    pub max_pending_handshakes_per_ip: u32,
+
+    /// Observe-only mode for `max_pending_handshakes_per_ip`: log and count limit hits without rejecting.
+    #[serde(default)]
+    pub pending_handshakes_dry_run: bool,
+
     /// Runtime conntrack control and pressure policy.
     #[serde(default)]
     pub conntrack_control: ConntrackControlConfig,
@@ -340,6 +349,8 @@ impl Default for ServerConfig {
             listen_backlog: default_listen_backlog(),
             max_connections: default_server_max_connections(),
             accept_permit_timeout_ms: default_accept_permit_timeout_ms(),
+            max_pending_handshakes_per_ip: 0,
+            pending_handshakes_dry_run: false,
             conntrack_control: ConntrackControlConfig::default(),
         }
     }

@@ -1,12 +1,14 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tracing::warn;
 
 use crate::proxy::direct_buffer_budget::DirectBufferBudget;
 #[cfg(test)]
@@ -22,6 +24,43 @@ use crate::slot_budget::SlotBudget;
 
 const HANDSHAKE_RECENT_USER_RING_LEN: usize = 64;
 const MASKING_FALLBACK_MAX_CONCURRENT: usize = 512;
+const PENDING_HANDSHAKES_WARN_COOLDOWN_SECS: u64 = 5;
+
+pub(crate) fn pending_handshake_bucket_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(v4)
+            } else {
+                let [a, b, c, d, _, _, _, _] = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
+            }
+        }
+    }
+}
+
+pub(crate) struct PendingHandshakeGuard {
+    shared: Arc<ProxySharedState>,
+    bucket_ip: IpAddr,
+}
+
+impl Drop for PendingHandshakeGuard {
+    fn drop(&mut self) {
+        if let Entry::Occupied(mut entry) = self
+            .shared
+            .handshake
+            .pending_handshakes_per_ip
+            .entry(self.bucket_ip)
+        {
+            if *entry.get() <= 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConntrackCloseReason {
@@ -82,6 +121,10 @@ pub(crate) struct HandshakeSharedState {
     pub(crate) recent_user_ring_seq: AtomicU64,
     pub(crate) auth_expensive_checks_total: AtomicU64,
     pub(crate) auth_budget_exhausted_total: AtomicU64,
+    pub(crate) pending_handshakes_per_ip: DashMap<IpAddr, u32>,
+    pub(crate) pending_handshakes_warn_next_allowed: Mutex<Option<Instant>>,
+    pub(crate) pending_handshakes_rejected_total: AtomicU64,
+    pub(crate) pending_handshakes_observed_total: AtomicU64,
 }
 
 pub(crate) struct MiddleRelaySharedState {
@@ -175,6 +218,10 @@ impl ProxySharedState {
                 recent_user_ring_seq: AtomicU64::new(0),
                 auth_expensive_checks_total: AtomicU64::new(0),
                 auth_budget_exhausted_total: AtomicU64::new(0),
+                pending_handshakes_per_ip: DashMap::new(),
+                pending_handshakes_warn_next_allowed: Mutex::new(None),
+                pending_handshakes_rejected_total: AtomicU64::new(0),
+                pending_handshakes_observed_total: AtomicU64::new(0),
             },
             middle_relay: MiddleRelaySharedState {
                 desync_dedup: DashMap::new(),
@@ -201,6 +248,83 @@ impl ProxySharedState {
             .clone()
             .try_acquire_owned()
             .ok()
+    }
+
+    fn should_emit_pending_handshakes_warn(&self, now: Instant) -> bool {
+        let mut guard = self
+            .handshake
+            .pending_handshakes_warn_next_allowed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(next_allowed) = *guard
+            && now < next_allowed
+        {
+            return false;
+        }
+        *guard = Some(now + Duration::from_secs(PENDING_HANDSHAKES_WARN_COOLDOWN_SECS));
+        true
+    }
+
+    pub(crate) fn try_acquire_pending_handshake(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        limit: u32,
+        dry_run: bool,
+    ) -> std::result::Result<Option<PendingHandshakeGuard>, u32> {
+        if limit == 0 {
+            return Ok(None);
+        }
+
+        let bucket_ip = pending_handshake_bucket_ip(peer_ip);
+        let mut exceeded_count = None;
+
+        match self.handshake.pending_handshakes_per_ip.entry(bucket_ip) {
+            Entry::Occupied(mut entry) => {
+                let count = *entry.get();
+                if count >= limit {
+                    exceeded_count = Some(count);
+                    if dry_run {
+                        *entry.get_mut() = count.saturating_add(1);
+                    }
+                } else {
+                    *entry.get_mut() = count + 1;
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(1);
+            }
+        }
+
+        if let Some(count) = exceeded_count {
+            if self.should_emit_pending_handshakes_warn(Instant::now()) {
+                warn!(
+                    peer_ip = %peer_ip,
+                    bucket_ip = %bucket_ip,
+                    pending = count,
+                    limit = limit,
+                    dry_run = dry_run,
+                    "Per-IP pending handshake limit reached"
+                );
+            }
+            if dry_run {
+                self.handshake
+                    .pending_handshakes_observed_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(Some(PendingHandshakeGuard {
+                    shared: Arc::clone(self),
+                    bucket_ip,
+                }));
+            }
+            self.handshake
+                .pending_handshakes_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(count);
+        }
+
+        Ok(Some(PendingHandshakeGuard {
+            shared: Arc::clone(self),
+            bucket_ip,
+        }))
     }
 
     pub(crate) fn is_user_enabled(&self, user: &str) -> bool {
@@ -563,5 +687,160 @@ mod tests {
             shared.publish_conntrack_close_event(event),
             ConntrackClosePublishResult::Disabled
         );
+    }
+
+    #[test]
+    fn pending_handshake_disabled_when_limit_zero() {
+        let shared = ProxySharedState::new();
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+
+        let guard = shared.try_acquire_pending_handshake(ip, 0, false).unwrap();
+        assert!(guard.is_none());
+        assert!(shared.handshake.pending_handshakes_per_ip.is_empty());
+        assert_eq!(
+            shared
+                .handshake
+                .pending_handshakes_rejected_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            shared
+                .handshake
+                .pending_handshakes_observed_total
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn pending_handshake_enforces_cap_and_releases_on_drop() {
+        let shared = ProxySharedState::new();
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+
+        let g1 = shared
+            .try_acquire_pending_handshake(ip, 2, false)
+            .unwrap()
+            .unwrap();
+        let g2 = shared
+            .try_acquire_pending_handshake(ip, 2, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shared.try_acquire_pending_handshake(ip, 2, false).err(),
+            Some(2)
+        );
+        assert_eq!(
+            shared
+                .handshake
+                .pending_handshakes_rejected_total
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            shared
+                .handshake
+                .pending_handshakes_observed_total
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        drop(g1);
+        let g3 = shared
+            .try_acquire_pending_handshake(ip, 2, false)
+            .unwrap()
+            .unwrap();
+
+        drop(g2);
+        drop(g3);
+        assert!(shared.handshake.pending_handshakes_per_ip.is_empty());
+    }
+
+    #[test]
+    fn pending_handshake_dry_run_observes_and_cleans_up() {
+        let shared = ProxySharedState::new();
+        let ip: IpAddr = "198.51.100.7".parse().unwrap();
+
+        let g1 = shared
+            .try_acquire_pending_handshake(ip, 1, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shared
+                .handshake
+                .pending_handshakes_observed_total
+                .load(Ordering::Relaxed),
+            0
+        );
+
+        let g2 = shared
+            .try_acquire_pending_handshake(ip, 1, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shared
+                .handshake
+                .pending_handshakes_observed_total
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            shared
+                .handshake
+                .pending_handshakes_rejected_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            shared
+                .handshake
+                .pending_handshakes_per_ip
+                .get(&ip)
+                .map(|v| *v),
+            Some(2)
+        );
+
+        drop(g1);
+        drop(g2);
+        assert!(shared.handshake.pending_handshakes_per_ip.is_empty());
+    }
+
+    #[test]
+    fn pending_handshake_buckets_ipv6_slash64_and_unmaps_ipv4_mapped() {
+        let v4: IpAddr = "1.2.3.4".parse().unwrap();
+        let v4_mapped: IpAddr = "::ffff:1.2.3.4".parse().unwrap();
+        assert_eq!(pending_handshake_bucket_ip(v4_mapped), v4);
+
+        let v6_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:abcd:1234:ffff::2".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+        let v6_prefix: IpAddr = "2001:db8:abcd:1234::".parse().unwrap();
+        assert_eq!(pending_handshake_bucket_ip(v6_a), v6_prefix);
+        assert_eq!(pending_handshake_bucket_ip(v6_b), v6_prefix);
+
+        let shared = ProxySharedState::new();
+        let _g_v4 = shared
+            .try_acquire_pending_handshake(v4, 1, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shared
+                .try_acquire_pending_handshake(v4_mapped, 1, false)
+                .err(),
+            Some(1)
+        );
+
+        let _g_v6 = shared
+            .try_acquire_pending_handshake(v6_a, 1, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            shared.try_acquire_pending_handshake(v6_b, 1, false).err(),
+            Some(1)
+        );
+        let _g_v6_other = shared
+            .try_acquire_pending_handshake(v6_other, 1, false)
+            .unwrap()
+            .unwrap();
     }
 }

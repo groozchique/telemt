@@ -159,6 +159,18 @@ where
         }
     }
 
+    let pending_handshake_guard = match shared.try_acquire_pending_handshake(
+        real_peer.ip(),
+        config.server.max_pending_handshakes_per_ip,
+        config.server.pending_handshakes_dry_run,
+    ) {
+        Ok(guard) => guard,
+        Err(_) => {
+            stats.increment_connects_bad_with_class("pending_handshake_limit");
+            return Ok(());
+        }
+    };
+
     debug!(peer = %real_peer, "New connection (generic stream)");
 
     let first_byte_idle_secs = effective_client_first_byte_idle_secs(&config, shared.as_ref());
@@ -494,6 +506,8 @@ where
             return Err(ProxyError::TgHandshakeTimeout);
         }
     };
+
+    drop(pending_handshake_guard);
 
     // Phase 2: relay (WITHOUT handshake timeout — relay has its own activity timeouts)
     match outcome {

@@ -112,6 +112,19 @@ impl RunningClientHandler {
             }
         }
 
+        let _pending_handshake_guard = match self.shared.try_acquire_pending_handshake(
+            self.peer.ip(),
+            self.config.server.max_pending_handshakes_per_ip,
+            self.config.server.pending_handshakes_dry_run,
+        ) {
+            Ok(guard) => guard,
+            Err(_) => {
+                self.stats
+                    .increment_connects_bad_with_class("pending_handshake_limit");
+                return Ok(None);
+            }
+        };
+
         let first_byte_idle_secs =
             effective_client_first_byte_idle_secs(&self.config, self.shared.as_ref());
         let first_byte = if first_byte_idle_secs == 0 {
