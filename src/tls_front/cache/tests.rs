@@ -292,3 +292,85 @@ async fn disk_loader_does_not_follow_a_configured_name_symlink() {
 
     assert_eq!(cache.get("example.com").await.domain, "default");
 }
+
+#[test]
+fn cert_info_domain_match_for_wildcard_cache_entry() {
+    assert!(cert_info_matches_domain(&cached_with_cert_info(
+        "*.example.com",
+        None,
+        vec!["*.example.com"],
+    )));
+    assert!(cert_info_matches_domain(&cached_with_cert_info(
+        "*.example.com",
+        None,
+        vec!["example.com"],
+    )));
+    assert!(cert_info_matches_domain(&cached_with_cert_info(
+        "*.example.com",
+        Some("www.example.com"),
+        Vec::new(),
+    )));
+    assert!(!cert_info_matches_domain(&cached_with_cert_info(
+        "*.example.com",
+        None,
+        vec!["a.b.example.com"],
+    )));
+    assert!(!cert_info_matches_domain(&cached_with_cert_info(
+        "*.example.com",
+        None,
+        vec!["other.com"],
+    )));
+    assert!(!cert_info_matches_domain(&cached_with_cert_info(
+        "*.example.com",
+        None,
+        vec!["*.other.com"],
+    )));
+}
+
+#[tokio::test]
+async fn wildcard_cache_get_prefers_exact_and_matches_single_label() {
+    let domains = vec!["*.example.com".to_string(), "api.example.com".to_string()];
+    let cache = TlsFrontCache::new(&domains, 1024, "tlsfront-test-cache");
+    cache
+        .set(
+            "*.example.com",
+            cached_with_cert_info("*.example.com", None, vec!["*.example.com"]),
+        )
+        .await;
+    cache
+        .set(
+            "api.example.com",
+            cached_with_cert_info("api.example.com", None, vec!["api.example.com"]),
+        )
+        .await;
+
+    assert_eq!(cache.get("api.example.com").await.domain, "api.example.com");
+    assert_eq!(cache.get("API.EXAMPLE.COM").await.domain, "api.example.com");
+    assert_eq!(cache.get("cdn.example.com").await.domain, "*.example.com");
+    assert_eq!(cache.get("CDN.EXAMPLE.COM").await.domain, "*.example.com");
+    assert_eq!(cache.get("a.b.example.com").await.domain, "default");
+    assert_eq!(cache.get("example.com").await.domain, "default");
+    assert_eq!(cache.get("-bad.example.com").await.domain, "default");
+}
+
+#[tokio::test]
+async fn wildcard_cache_round_trips_via_underscored_disk_filename() {
+    let directory = tempfile::tempdir().unwrap();
+    let domains = vec!["*.example.com".to_string()];
+    let writer = TlsFrontCache::new(&domains, 1024, directory.path());
+    let data = cached_with_cert_info("*.example.com", None, vec!["*.example.com"]);
+    writer.persist("*.example.com", &data).await;
+
+    assert!(
+        directory
+            .path()
+            .join("_wildcard_.example.com.json")
+            .exists()
+    );
+
+    let reader = TlsFrontCache::new(&domains, 1024, directory.path());
+    reader.load_from_disk().await;
+
+    assert_eq!(reader.get("www.example.com").await.domain, "*.example.com");
+    assert_eq!(reader.get("*.example.com").await.domain, "*.example.com");
+}

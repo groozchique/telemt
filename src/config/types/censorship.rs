@@ -255,6 +255,190 @@ pub struct AntiCensorshipConfig {
     pub mask_timing_normalization_ceiling_ms: u64,
 }
 
+pub(crate) fn is_valid_wildcard_sni_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+pub(crate) fn wildcard_tls_domain_matches_sni(pattern: &str, sni: &str) -> bool {
+    let Some(base) = pattern.strip_prefix("*.") else {
+        return false;
+    };
+    if base.is_empty() {
+        return false;
+    }
+    let Some((label, rest)) = sni.split_once('.') else {
+        return false;
+    };
+    is_valid_wildcard_sni_label(label) && rest.eq_ignore_ascii_case(base)
+}
+
+impl AntiCensorshipConfig {
+    pub(crate) fn is_valid_wildcard_sni_label(label: &str) -> bool {
+        is_valid_wildcard_sni_label(label)
+    }
+
+    pub(crate) fn parse_exclusive_mask_target(target: &str) -> Option<(&str, u16)> {
+        let target = target.trim();
+        if target.is_empty() {
+            return None;
+        }
+
+        if target.starts_with('[') {
+            let end = target.find(']')?;
+            if target.get(end + 1..end + 2)? != ":" {
+                return None;
+            }
+            let host = &target[..=end];
+            let port = target[end + 2..].parse::<u16>().ok()?;
+            return (port > 0).then_some((host, port));
+        }
+
+        let (host, port) = target.rsplit_once(':')?;
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port.parse::<u16>().ok()?;
+        (port > 0).then_some((host, port))
+    }
+
+    pub(crate) fn ascii_lowercase_into<'a>(input: &str, buf: &'a mut [u8; 255]) -> Option<&'a str> {
+        if input.len() > buf.len() {
+            return None;
+        }
+        for (dst, src) in buf[..input.len()].iter_mut().zip(input.bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&buf[..input.len()]).ok()
+    }
+
+    pub(crate) fn wildcard_lookup_key_into<'a>(
+        normalized: &str,
+        buf: &'a mut [u8; 255],
+    ) -> Option<&'a str> {
+        if normalized.starts_with("*.") {
+            return None;
+        }
+        let (label, rest) = normalized.split_once('.')?;
+        if !is_valid_wildcard_sni_label(label) || rest.is_empty() {
+            return None;
+        }
+        let wild_len = 2 + rest.len();
+        if wild_len > buf.len() {
+            return None;
+        }
+        buf[0] = b'*';
+        buf[1] = b'.';
+        buf[2..wild_len].copy_from_slice(rest.as_bytes());
+        std::str::from_utf8(&buf[..wild_len]).ok()
+    }
+
+    pub(crate) fn concrete_tls_domains(&self) -> Vec<&str> {
+        let mut domains = Vec::with_capacity(1 + self.tls_domains.len());
+        let primary = self.tls_domain.as_str();
+        if !primary.is_empty() && !primary.starts_with("*.") {
+            domains.push(primary);
+        }
+        for domain in &self.tls_domains {
+            let value = domain.as_str();
+            if value.is_empty() || value.starts_with("*.") || domains.contains(&value) {
+                continue;
+            }
+            domains.push(value);
+        }
+        domains
+    }
+
+    pub(crate) fn matching_tls_domain(&self, sni: &str) -> Option<&str> {
+        let primary = self.tls_domain.as_str();
+        if !primary.starts_with("*.") && primary.eq_ignore_ascii_case(sni) {
+            return Some(primary);
+        }
+        for domain in &self.tls_domains {
+            let domain = domain.as_str();
+            if !domain.starts_with("*.") && domain.eq_ignore_ascii_case(sni) {
+                return Some(domain);
+            }
+        }
+
+        if wildcard_tls_domain_matches_sni(primary, sni) {
+            return Some(primary);
+        }
+        for domain in &self.tls_domains {
+            let domain = domain.as_str();
+            if wildcard_tls_domain_matches_sni(domain, sni) {
+                return Some(domain);
+            }
+        }
+
+        None
+    }
+
+    fn lookup_exclusive_mask_key<'a>(
+        exclusive_mask_targets: &'a HashMap<String, ExclusiveMaskTarget>,
+        exclusive_mask: &'a HashMap<String, String>,
+        key: &str,
+    ) -> Option<(&'a str, u16)> {
+        if let Some(target) = exclusive_mask_targets.get(key) {
+            return Some((target.host.as_str(), target.port));
+        }
+        exclusive_mask
+            .get(key)
+            .and_then(|target| Self::parse_exclusive_mask_target(target))
+    }
+
+    pub(crate) fn lookup_exclusive_mask_target_for_domain<'a>(
+        exclusive_mask_targets: &'a HashMap<String, ExclusiveMaskTarget>,
+        exclusive_mask: &'a HashMap<String, String>,
+        domain: &str,
+    ) -> Option<(&'a str, u16)> {
+        if exclusive_mask_targets.is_empty() && exclusive_mask.is_empty() {
+            return None;
+        }
+        if let Some(target) =
+            Self::lookup_exclusive_mask_key(exclusive_mask_targets, exclusive_mask, domain)
+        {
+            return Some(target);
+        }
+
+        let mut lower_buf = [0u8; 255];
+        let normalized = if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = Self::ascii_lowercase_into(domain, &mut lower_buf)?;
+            if let Some(target) =
+                Self::lookup_exclusive_mask_key(exclusive_mask_targets, exclusive_mask, lower)
+            {
+                return Some(target);
+            }
+            lower
+        } else {
+            domain
+        };
+
+        let mut wild_buf = [0u8; 255];
+        let wildcard_key = Self::wildcard_lookup_key_into(normalized, &mut wild_buf)?;
+        Self::lookup_exclusive_mask_key(exclusive_mask_targets, exclusive_mask, wildcard_key)
+    }
+
+    pub(crate) fn exclusive_mask_target_for_sni(&self, sni: &str) -> Option<(&str, u16)> {
+        if sni.starts_with("*.") {
+            return None;
+        }
+        Self::lookup_exclusive_mask_target_for_domain(
+            &self.exclusive_mask_targets,
+            &self.exclusive_mask,
+            sni,
+        )
+    }
+}
+
 impl Default for AntiCensorshipConfig {
     fn default() -> Self {
         Self {

@@ -1,10 +1,11 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rand::RngExt;
 use tracing::warn;
 
-use crate::config::ProxyConfig;
+use crate::config::{AntiCensorshipConfig, ExclusiveMaskTarget, ProxyConfig};
 use crate::error::{ProxyError, Result};
 use crate::startup::{COMPONENT_TLS_FRONT_BOOTSTRAP, StartupTracker};
 use crate::tls_front::TlsFrontCache;
@@ -26,6 +27,14 @@ pub(crate) enum TlsBootstrapPolicy {
     RequireReady,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TlsFetchTarget {
+    host: String,
+    port: u16,
+    sni: String,
+    unix_sock: Option<String>,
+}
+
 #[derive(Clone)]
 struct TlsFetchContext {
     cache: Arc<TlsFrontCache>,
@@ -33,6 +42,8 @@ struct TlsFetchContext {
     mask_host: String,
     primary_domain: String,
     mask_unix_sock: Option<String>,
+    exclusive_mask_targets: HashMap<String, ExclusiveMaskTarget>,
+    exclusive_mask: HashMap<String, String>,
     tls_fetch_scope: Option<String>,
     upstream_manager: Arc<UpstreamManager>,
     strategy: TlsFetchStrategy,
@@ -46,28 +57,75 @@ impl TlsFetchContext {
         for domain in domains {
             let domain = domain.clone();
             let cache = self.cache.clone();
-            let host = tls_fetch_host_for_domain(&self.mask_host, &self.primary_domain, &domain);
-            let unix_sock = self.mask_unix_sock.clone();
+            let target = tls_fetch_target_for_domain(
+                &self.mask_host,
+                &self.primary_domain,
+                self.port,
+                self.mask_unix_sock.as_deref(),
+                &self.exclusive_mask_targets,
+                &self.exclusive_mask,
+                &domain,
+            );
             let scope = self.tls_fetch_scope.clone();
             let upstream = self.upstream_manager.clone();
             let strategy = self.strategy.clone();
-            let port = self.port;
             let proxy_protocol = self.proxy_protocol;
+            let apex_fallback_eligible =
+                domain.starts_with("*.") && target.unix_sock.is_none() && target.host == target.sni;
+            let primary_strategy = if apex_fallback_eligible {
+                let mut half = strategy.clone();
+                half.total_budget = strategy.total_budget / 2;
+                half
+            } else {
+                strategy.clone()
+            };
             join.spawn(async move {
                 match crate::tls_front::fetcher::fetch_real_tls_with_strategy(
-                    &host,
-                    port,
-                    &domain,
-                    &strategy,
-                    Some(upstream),
+                    &target.host,
+                    target.port,
+                    &target.sni,
+                    &primary_strategy,
+                    Some(upstream.clone()),
                     scope.as_deref(),
                     proxy_protocol,
-                    unix_sock.as_deref(),
+                    target.unix_sock.as_deref(),
                 )
                 .await
                 {
                     Ok(result) => cache.update_from_fetch(&domain, result).await,
-                    Err(error) => warn!(domain = %domain, error = %error, failure_message),
+                    Err(error) => {
+                        if let Some(base) = domain.strip_prefix("*.")
+                            && apex_fallback_eligible
+                        {
+                            match crate::tls_front::fetcher::fetch_real_tls_with_strategy(
+                                base,
+                                target.port,
+                                base,
+                                &strategy,
+                                Some(upstream),
+                                scope.as_deref(),
+                                proxy_protocol,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(result) => {
+                                    cache.update_from_fetch(&domain, result).await;
+                                    return;
+                                }
+                                Err(retry_error) => {
+                                    warn!(
+                                        domain = %domain,
+                                        error = %error,
+                                        retry_error = %retry_error,
+                                        failure_message
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        warn!(domain = %domain, error = %error, failure_message);
+                    }
                 }
             });
         }
@@ -162,11 +220,55 @@ async fn run_refresh_loop(context: TlsFetchContext) {
     }
 }
 
-fn tls_fetch_host_for_domain(mask_host: &str, primary_tls_domain: &str, domain: &str) -> String {
-    if mask_host.eq_ignore_ascii_case(primary_tls_domain) {
-        domain.to_string()
-    } else {
-        mask_host.to_string()
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn tls_fetch_target_for_domain(
+    mask_host: &str,
+    primary_tls_domain: &str,
+    default_port: u16,
+    mask_unix_sock: Option<&str>,
+    exclusive_mask_targets: &HashMap<String, ExclusiveMaskTarget>,
+    exclusive_mask: &HashMap<String, String>,
+    domain: &str,
+) -> TlsFetchTarget {
+    let sni = domain
+        .strip_prefix("*.")
+        .map(|base| format!("www.{base}"))
+        .unwrap_or_else(|| domain.to_string());
+
+    if let Some((target_host, target_port)) =
+        AntiCensorshipConfig::lookup_exclusive_mask_target_for_domain(
+            exclusive_mask_targets,
+            exclusive_mask,
+            domain,
+        )
+    {
+        return TlsFetchTarget {
+            host: strip_ipv6_brackets(target_host).to_string(),
+            port: target_port,
+            sni,
+            unix_sock: None,
+        };
+    }
+
+    if !mask_host.eq_ignore_ascii_case(primary_tls_domain) {
+        return TlsFetchTarget {
+            host: strip_ipv6_brackets(mask_host).to_string(),
+            port: default_port,
+            sni,
+            unix_sock: mask_unix_sock.map(str::to_string),
+        };
+    }
+
+    TlsFetchTarget {
+        host: sni.clone(),
+        port: default_port,
+        sni,
+        unix_sock: mask_unix_sock.map(str::to_string),
     }
 }
 
@@ -225,6 +327,8 @@ pub(crate) async fn bootstrap_tls_front(
             .unwrap_or_else(|| config.censorship.tls_domain.clone()),
         primary_domain: config.censorship.tls_domain.clone(),
         mask_unix_sock: config.censorship.mask_unix_sock.clone(),
+        exclusive_mask_targets: config.censorship.exclusive_mask_targets.clone(),
+        exclusive_mask: config.censorship.exclusive_mask.clone(),
         tls_fetch_scope: (!config.censorship.tls_fetch_scope.is_empty())
             .then(|| config.censorship.tls_fetch_scope.clone()),
         upstream_manager,
@@ -336,18 +440,144 @@ mod tests {
     }
 
     #[test]
-    fn tls_fetch_host_uses_each_domain_when_mask_host_is_primary_default() {
+    fn tls_fetch_target_uses_each_domain_when_mask_host_is_primary_default() {
+        let targets = HashMap::new();
+        let raw = HashMap::new();
         assert_eq!(
-            tls_fetch_host_for_domain("a.com", "a.com", "b.com"),
-            "b.com"
+            tls_fetch_target_for_domain("a.com", "a.com", 443, None, &targets, &raw, "b.com"),
+            TlsFetchTarget {
+                host: "b.com".to_string(),
+                port: 443,
+                sni: "b.com".to_string(),
+                unix_sock: None,
+            }
         );
     }
 
     #[test]
-    fn tls_fetch_host_preserves_explicit_non_primary_mask_host() {
+    fn tls_fetch_target_preserves_explicit_non_primary_mask_host_and_strips_ipv6_brackets() {
+        let targets = HashMap::new();
+        let raw = HashMap::new();
         assert_eq!(
-            tls_fetch_host_for_domain("origin.example", "a.com", "b.com"),
-            "origin.example"
+            tls_fetch_target_for_domain(
+                "origin.example",
+                "a.com",
+                443,
+                Some("/run/mask.sock"),
+                &targets,
+                &raw,
+                "b.com"
+            ),
+            TlsFetchTarget {
+                host: "origin.example".to_string(),
+                port: 443,
+                sni: "b.com".to_string(),
+                unix_sock: Some("/run/mask.sock".to_string()),
+            }
+        );
+        assert_eq!(
+            tls_fetch_target_for_domain("[::1]", "a.com", 8443, None, &targets, &raw, "b.com"),
+            TlsFetchTarget {
+                host: "::1".to_string(),
+                port: 8443,
+                sni: "b.com".to_string(),
+                unix_sock: None,
+            }
+        );
+    }
+
+    #[test]
+    fn tls_fetch_target_honors_exclusive_mask_override_and_clears_unix_sock() {
+        let mut targets = HashMap::new();
+        targets.insert(
+            "b.com".to_string(),
+            ExclusiveMaskTarget {
+                host: "[::1]".to_string(),
+                port: 9443,
+            },
+        );
+        let raw = HashMap::new();
+        assert_eq!(
+            tls_fetch_target_for_domain(
+                "origin.example",
+                "a.com",
+                443,
+                Some("/run/mask.sock"),
+                &targets,
+                &raw,
+                "b.com"
+            ),
+            TlsFetchTarget {
+                host: "::1".to_string(),
+                port: 9443,
+                sni: "b.com".to_string(),
+                unix_sock: None,
+            }
+        );
+    }
+
+    #[test]
+    fn tls_fetch_target_probes_wildcard_with_www_sni_and_inherits_exclusive_mask() {
+        let mut targets = HashMap::new();
+        let raw = HashMap::new();
+        assert_eq!(
+            tls_fetch_target_for_domain(
+                "*.example.com",
+                "*.example.com",
+                443,
+                None,
+                &targets,
+                &raw,
+                "*.example.com"
+            ),
+            TlsFetchTarget {
+                host: "www.example.com".to_string(),
+                port: 443,
+                sni: "www.example.com".to_string(),
+                unix_sock: None,
+            }
+        );
+
+        targets.insert(
+            "*.example.com".to_string(),
+            ExclusiveMaskTarget {
+                host: "wild-origin.example".to_string(),
+                port: 8443,
+            },
+        );
+        assert_eq!(
+            tls_fetch_target_for_domain(
+                "*.example.com",
+                "*.example.com",
+                443,
+                Some("/run/mask.sock"),
+                &targets,
+                &raw,
+                "*.example.com"
+            ),
+            TlsFetchTarget {
+                host: "wild-origin.example".to_string(),
+                port: 8443,
+                sni: "www.example.com".to_string(),
+                unix_sock: None,
+            }
+        );
+        assert_eq!(
+            tls_fetch_target_for_domain(
+                "a.com",
+                "a.com",
+                443,
+                None,
+                &targets,
+                &raw,
+                "api.example.com"
+            ),
+            TlsFetchTarget {
+                host: "wild-origin.example".to_string(),
+                port: 8443,
+                sni: "api.example.com".to_string(),
+                unix_sock: None,
+            }
         );
     }
 

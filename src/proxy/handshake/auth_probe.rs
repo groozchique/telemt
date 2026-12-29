@@ -470,17 +470,7 @@ pub(crate) use testing::*;
 
 #[inline]
 pub(super) fn find_matching_tls_domain<'a>(config: &'a ProxyConfig, sni: &str) -> Option<&'a str> {
-    if config.censorship.tls_domain.eq_ignore_ascii_case(sni) {
-        return Some(config.censorship.tls_domain.as_str());
-    }
-
-    for domain in &config.censorship.tls_domains {
-        if domain.eq_ignore_ascii_case(sni) {
-            return Some(domain.as_str());
-        }
-    }
-
-    None
+    config.censorship.matching_tls_domain(sni)
 }
 
 pub(super) async fn maybe_apply_server_hello_delay(config: &ProxyConfig) {

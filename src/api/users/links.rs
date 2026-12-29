@@ -21,8 +21,13 @@ pub(in crate::api::users) fn build_user_links(
         .links
         .public_port
         .unwrap_or(resolve_default_link_port(cfg));
-    let tls_domains = resolve_tls_domains(cfg);
-    let extra_tls_domains = resolve_extra_tls_domains(cfg);
+    let tls_domains = cfg.censorship.concrete_tls_domains();
+    let primary = cfg.censorship.tls_domain.as_str();
+    let extra_tls_domains: Vec<&str> = tls_domains
+        .iter()
+        .copied()
+        .filter(|domain| *domain != primary)
+        .collect();
 
     let mut classic = Vec::new();
     let mut secure = Vec::new();
@@ -167,33 +172,4 @@ fn push_unique_host(hosts: &mut Vec<String>, candidate: &str) {
     if !hosts.iter().any(|existing| existing == candidate) {
         hosts.push(candidate.to_string());
     }
-}
-
-fn resolve_tls_domains(cfg: &ProxyConfig) -> Vec<&str> {
-    let mut domains = Vec::with_capacity(1 + cfg.censorship.tls_domains.len());
-    let primary = cfg.censorship.tls_domain.as_str();
-    if !primary.is_empty() {
-        domains.push(primary);
-    }
-    for domain in &cfg.censorship.tls_domains {
-        let value = domain.as_str();
-        if value.is_empty() || domains.contains(&value) {
-            continue;
-        }
-        domains.push(value);
-    }
-    domains
-}
-
-fn resolve_extra_tls_domains(cfg: &ProxyConfig) -> Vec<&str> {
-    let mut domains = Vec::with_capacity(cfg.censorship.tls_domains.len());
-    let primary = cfg.censorship.tls_domain.as_str();
-    for domain in &cfg.censorship.tls_domains {
-        let value = domain.as_str();
-        if value.is_empty() || value == primary || domains.contains(&value) {
-            continue;
-        }
-        domains.push(value);
-    }
-    domains
 }

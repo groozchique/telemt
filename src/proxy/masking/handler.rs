@@ -156,7 +156,7 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
     let mask_target = exclusive_tcp_target.unwrap_or_else(|| {
         default_mask_tcp_target_for_initial_data(config, initial_data, client_sni.as_deref())
     });
-    let mask_host = mask_target.host;
+    let mask_host = mask_target.host.as_ref();
     let mask_port = mask_target.port;
 
     let resolved_mask_addrs =

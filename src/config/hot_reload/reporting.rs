@@ -46,13 +46,7 @@ fn print_user_links(user: &str, secret: &str, host: &str, port: u16, cfg: &Proxy
         );
     }
     if cfg.general.modes.tls {
-        let mut domains = vec![cfg.censorship.tls_domain.clone()];
-        for d in &cfg.censorship.tls_domains {
-            if !domains.contains(d) {
-                domains.push(d.clone());
-            }
-        }
-        for domain in &domains {
+        for domain in cfg.censorship.concrete_tls_domains() {
             let domain_hex = hex::encode(domain.as_bytes());
             info!(
                 target: "telemt::links",

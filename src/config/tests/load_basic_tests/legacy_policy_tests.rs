@@ -176,6 +176,145 @@ fn exclusive_mask_parses_domain_target_map() {
     );
 }
 
+fn try_load_config_from_temp_toml(toml_content: &str) -> Result<ProxyConfig> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "telemt_wildcard_test_{}_{nonce}.toml",
+        std::process::id()
+    ));
+    std::fs::write(&path, toml_content).unwrap();
+    let result = ProxyConfig::load(&path);
+    let _ = std::fs::remove_file(path);
+    result
+}
+
+#[test]
+fn wildcard_tls_domains_and_exclusive_mask_normalize_and_validate() {
+    let cfg = try_load_config_from_temp_toml(
+        r#"
+        [general]
+        [network]
+        [server]
+        [access.users]
+        user = "00000000000000000000000000000000"
+        [censorship]
+        tls_domain = "*.Example.COM"
+        tls_domains = ["*.bürgeramt.de", "api.example.com"]
+        [censorship.exclusive_mask]
+        "*.Example.COM" = "[::1]:8443"
+        "*.bürgeramt.de" = "origin.example:9443"
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(cfg.censorship.tls_domain, "*.example.com");
+    assert_eq!(cfg.censorship.tls_domains.len(), 2);
+    let idna_wildcard = &cfg.censorship.tls_domains[0];
+    assert!(idna_wildcard.starts_with("*.xn--"));
+    assert!(idna_wildcard.is_ascii());
+    assert_eq!(cfg.censorship.tls_domains[1], "api.example.com");
+
+    assert_eq!(
+        cfg.censorship.exclusive_mask.get("*.example.com"),
+        Some(&"[::1]:8443".to_string())
+    );
+    let target = cfg
+        .censorship
+        .exclusive_mask_targets
+        .get("*.example.com")
+        .unwrap();
+    assert_eq!(target.host, "[::1]");
+    assert_eq!(target.port, 8443);
+
+    assert_eq!(
+        cfg.censorship.exclusive_mask.get(idna_wildcard),
+        Some(&"origin.example:9443".to_string())
+    );
+}
+
+#[test]
+fn invalid_wildcard_tls_domains_are_rejected() {
+    for bad in [
+        "*.com",
+        "*.*.example.com",
+        "sub.*.example.com",
+        "foo*.example.com",
+        "*.1.2.3.4",
+        "*.[::1]",
+        "*.example.com.",
+        "*.a..b.com",
+        "*.example.com:8443",
+        "*.user@example.com",
+        "*.example.com?x=1",
+        "*.a_b.example.com",
+        "*.-bad.example.com",
+    ] {
+        let toml = format!(
+            r#"
+            [general]
+            [network]
+            [server]
+            [access.users]
+            user = "00000000000000000000000000000000"
+            [censorship]
+            tls_domain = "{bad}"
+            "#
+        );
+        assert!(
+            try_load_config_from_temp_toml(&toml).is_err(),
+            "expected wildcard tls_domain '{bad}' to be rejected"
+        );
+
+        let toml_extra = format!(
+            r#"
+            [general]
+            [network]
+            [server]
+            [access.users]
+            user = "00000000000000000000000000000000"
+            [censorship]
+            tls_domain = "example.com"
+            tls_domains = ["{bad}"]
+            "#
+        );
+        assert!(
+            try_load_config_from_temp_toml(&toml_extra).is_err(),
+            "expected wildcard tls_domains entry '{bad}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn wildcards_are_rejected_in_mask_host_and_exclusive_mask_target() {
+    let bad_mask_host = r#"
+        [general]
+        [network]
+        [server]
+        [access.users]
+        user = "00000000000000000000000000000000"
+        [censorship]
+        tls_domain = "example.com"
+        mask_host = "*.example.com"
+    "#;
+    assert!(try_load_config_from_temp_toml(bad_mask_host).is_err());
+
+    let bad_exclusive_target = r#"
+        [general]
+        [network]
+        [server]
+        [access.users]
+        user = "00000000000000000000000000000000"
+        [censorship]
+        tls_domain = "example.com"
+        [censorship.exclusive_mask]
+        "example.com" = "*.origin.example:443"
+    "#;
+    assert!(try_load_config_from_temp_toml(bad_exclusive_target).is_err());
+}
+
 #[test]
 fn api_gray_action_parses_and_defaults_to_drop() {
     let cfg_default: ProxyConfig = toml::from_str(

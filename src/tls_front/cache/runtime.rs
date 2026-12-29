@@ -4,6 +4,14 @@ use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 use super::*;
+fn cache_disk_filename(domain: &str) -> String {
+    if let Some(base) = domain.strip_prefix("*.") {
+        format!("_wildcard_.{}.json", base.replace(['/', '\\', '*'], "_"))
+    } else {
+        format!("{}.json", domain.replace(['/', '\\', '*'], "_"))
+    }
+}
+
 #[allow(dead_code)]
 impl TlsFrontCache {
     pub fn new(domains: &[String], default_len: usize, disk_path: impl AsRef<Path>) -> Self {
@@ -47,7 +55,7 @@ impl TlsFrontCache {
         let mut disk_entry_names = HashSet::new();
         for d in domains {
             map.insert(d.clone(), default.clone());
-            disk_entry_names.insert(format!("{}.json", d.replace(['/', '\\'], "_")));
+            disk_entry_names.insert(cache_disk_filename(d));
             let canonical: Arc<str> = Arc::from(normalize_dns_name(d));
             full_cert_domain_keys.insert(d.clone(), canonical.clone());
             full_cert_domain_keys
@@ -67,10 +75,31 @@ impl TlsFrontCache {
 
     pub async fn get(&self, sni: &str) -> Arc<CachedTlsData> {
         let guard = self.memory.read().await;
-        guard
-            .get(sni)
-            .cloned()
-            .unwrap_or_else(|| self.default.clone())
+        if let Some(entry) = guard.get(sni) {
+            return entry.clone();
+        }
+        let mut lower_buf = [0u8; 255];
+        let normalized = if sni.bytes().any(|b| b.is_ascii_uppercase()) {
+            let Some(lower) =
+                crate::config::AntiCensorshipConfig::ascii_lowercase_into(sni, &mut lower_buf)
+            else {
+                return self.default.clone();
+            };
+            if let Some(entry) = guard.get(lower) {
+                return entry.clone();
+            }
+            lower
+        } else {
+            sni
+        };
+        let mut wild_buf = [0u8; 255];
+        if let Some(wildcard_key) =
+            crate::config::AntiCensorshipConfig::wildcard_lookup_key_into(normalized, &mut wild_buf)
+            && let Some(entry) = guard.get(wildcard_key)
+        {
+            return entry.clone();
+        }
+        self.default.clone()
     }
 
     pub async fn contains_domain(&self, domain: &str) -> bool {
@@ -243,10 +272,14 @@ impl TlsFrontCache {
             if let Ok(data) = read_disk_entry_bounded(&entry_path).await
                 && let Ok(mut cached) = serde_json::from_slice::<CachedTlsData>(&data)
             {
+                let check_domain = cached
+                    .domain
+                    .strip_prefix("*.")
+                    .unwrap_or(cached.domain.as_str());
                 if cached.domain.is_empty()
                     || cached.domain.len() > 255
-                    || !cached
-                        .domain
+                    || check_domain.is_empty()
+                    || !check_domain
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
                 {
@@ -293,8 +326,8 @@ impl TlsFrontCache {
         }
     }
 
-    async fn persist(&self, domain: &str, data: &CachedTlsData) {
-        let fname = format!("{}.json", domain.replace(['/', '\\'], "_"));
+    pub(super) async fn persist(&self, domain: &str, data: &CachedTlsData) {
+        let fname = cache_disk_filename(domain);
         let path = self.disk_path.join(fname);
         if let Ok(json) = serde_json::to_vec_pretty(data) {
             if json.len() as u64 > TLS_FRONT_DISK_ENTRY_MAX_BYTES {

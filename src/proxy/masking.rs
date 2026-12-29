@@ -52,9 +52,9 @@ struct CopyOutcome {
     ended_by_eof: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct MaskTcpTarget<'a> {
-    host: &'a str,
+    host: std::borrow::Cow<'a, str>,
     port: u16,
 }
 

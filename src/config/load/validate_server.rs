@@ -179,7 +179,7 @@ pub(super) fn validate(config: &mut ProxyConfig) -> Result<()> {
     }
 
     config.censorship.tls_domain =
-        normalize_domain_to_ascii(&config.censorship.tls_domain, "censorship.tls_domain")?;
+        normalize_tls_domain_to_ascii(&config.censorship.tls_domain, "censorship.tls_domain")?;
 
     // Validate mask_unix_sock.
     if let Some(ref sock_path) = config.censorship.mask_unix_sock {

@@ -46,6 +46,17 @@ pub(super) fn dns_name_matches_domain(pattern: &str, domain: &str) -> bool {
         return true;
     }
 
+    if let Some(base) = domain.strip_prefix("*.") {
+        if pattern == base {
+            return true;
+        }
+        if let Some((label, rest)) = pattern.split_once('.') {
+            return crate::config::AntiCensorshipConfig::is_valid_wildcard_sni_label(label)
+                && rest == base;
+        }
+        return false;
+    }
+
     let Some(suffix) = pattern.strip_prefix("*.") else {
         return false;
     };

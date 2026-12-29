@@ -227,6 +227,58 @@ async fn users_from_config_returns_tls_link_for_each_tls_domain() {
     );
 }
 
+#[tokio::test]
+async fn users_from_config_omits_wildcard_tls_domains_from_links() {
+    let mut cfg = ProxyConfig::default();
+    cfg.access.users.insert(
+        "alice".to_string(),
+        "0123456789abcdef0123456789abcdef".to_string(),
+    );
+    cfg.general.modes.classic = false;
+    cfg.general.modes.secure = false;
+    cfg.general.modes.tls = true;
+    cfg.general.links.public_host = Some("proxy.example.net".to_string());
+    cfg.general.links.public_port = Some(443);
+    cfg.censorship.tls_domain = "*.example.com".to_string();
+    cfg.censorship.tls_domains = vec![
+        "api.example.com".to_string(),
+        "*.other.org".to_string(),
+        "web.example.com".to_string(),
+    ];
+
+    let stats = Stats::new();
+    let tracker = UserIpTracker::new();
+    let users = users_from_config(&cfg, &stats, &tracker, None, None, None).await;
+    let alice = users
+        .iter()
+        .find(|entry| entry.username == "alice")
+        .expect("alice must be present");
+
+    assert_eq!(alice.links.tls.len(), 2);
+    assert!(
+        alice
+            .links
+            .tls
+            .iter()
+            .any(|link| link.ends_with(&hex::encode("api.example.com")))
+    );
+    assert!(
+        alice
+            .links
+            .tls
+            .iter()
+            .any(|link| link.ends_with(&hex::encode("web.example.com")))
+    );
+    assert_eq!(alice.links.tls_domains.len(), 2);
+    assert!(
+        alice
+            .links
+            .tls_domains
+            .iter()
+            .all(|entry| !entry.domain.starts_with("*."))
+    );
+}
+
 #[test]
 fn build_user_quota_list_skips_users_without_positive_quota_and_sorts_by_username() {
     let mut cfg = ProxyConfig::default();

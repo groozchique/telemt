@@ -183,4 +183,88 @@ mod tls_domain_mask_host_tests {
         assert_eq!(c_target.host, "c.com");
         assert_eq!(c_target.port, config.censorship.mask_port);
     }
+
+    #[test]
+    fn wildcard_tls_domain_matches_single_label_and_exact_wins() {
+        let mut config = ProxyConfig::default();
+        config.censorship.tls_domain = "*.example.com".to_string();
+        config.censorship.tls_domains = vec!["api.example.com".to_string()];
+
+        assert_eq!(
+            matching_tls_domain_for_sni(&config, "api.example.com"),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            matching_tls_domain_for_sni(&config, "API.EXAMPLE.COM"),
+            Some("api.example.com")
+        );
+        assert_eq!(
+            matching_tls_domain_for_sni(&config, "cdn.example.com"),
+            Some("*.example.com")
+        );
+        assert_eq!(
+            matching_tls_domain_for_sni(&config, "a.b.example.com"),
+            None
+        );
+        assert_eq!(matching_tls_domain_for_sni(&config, "example.com"), None);
+        assert_eq!(
+            matching_tls_domain_for_sni(&config, "-bad.example.com"),
+            None
+        );
+    }
+
+    #[test]
+    fn wildcard_dynamic_masking_uses_concrete_sni_and_apex_fallback() {
+        let mut config = ProxyConfig::default();
+        config.censorship.tls_domain = "*.example.com".to_string();
+        config.censorship.mask_host = None;
+        config.censorship.mask_dynamic = true;
+
+        let sub_hello = client_hello_with_sni("CDN.EXAMPLE.COM");
+        assert_eq!(
+            mask_host_for_initial_data(&config, &sub_hello),
+            "example.com"
+        );
+
+        let unknown_hello = client_hello_with_sni("other.net");
+        assert_eq!(
+            mask_host_for_initial_data(&config, &unknown_hello),
+            "example.com"
+        );
+
+        config.censorship.mask_dynamic = false;
+        assert_eq!(
+            mask_host_for_initial_data(&config, &sub_hello),
+            "example.com"
+        );
+    }
+
+    #[test]
+    fn wildcard_exclusive_mask_inherits_and_exact_wins() {
+        let mut config = ProxyConfig::default();
+        config.censorship.tls_domain = "*.example.com".to_string();
+        config
+            .censorship
+            .exclusive_mask
+            .insert("*.example.com".to_string(), "wild.origin:8443".to_string());
+        config
+            .censorship
+            .exclusive_mask
+            .insert("api.example.com".to_string(), "api.origin:9443".to_string());
+
+        let api_target =
+            mask_tcp_target_for_initial_data(&config, &client_hello_with_sni("API.EXAMPLE.COM"));
+        assert_eq!(api_target.host, "api.origin");
+        assert_eq!(api_target.port, 9443);
+
+        let cdn_target =
+            mask_tcp_target_for_initial_data(&config, &client_hello_with_sni("cdn.example.com"));
+        assert_eq!(cdn_target.host, "wild.origin");
+        assert_eq!(cdn_target.port, 8443);
+
+        let deep_target =
+            mask_tcp_target_for_initial_data(&config, &client_hello_with_sni("a.b.example.com"));
+        assert_eq!(deep_target.host, "example.com");
+        assert_eq!(deep_target.port, config.censorship.mask_port);
+    }
 }
