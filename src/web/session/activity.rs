@@ -64,6 +64,16 @@ impl SessionActivity {
         self.last_progress = now;
     }
 
+    /// Returns the timestamp of the latest validated peer operation.
+    pub(super) fn last_peer(&self) -> Instant {
+        self.last_peer
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_last_peer(&mut self, at: Instant) {
+        self.last_peer = at;
+    }
+
     /// Returns elapsed time since the latest validated peer operation.
     pub(super) fn peer_idle(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.last_peer)

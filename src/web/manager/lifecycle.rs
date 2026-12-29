@@ -1,4 +1,3 @@
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,11 +5,8 @@ use parking_lot::Mutex;
 use tokio::time::Instant as TokioInstant;
 use tracing::{info, warn};
 
-use super::state::{
-    decrement_map, remember_closed_session_locked, remember_closed_token_locked,
-    remove_bootstrap_locked, remove_expired_locked,
-};
-use super::{ProfileKey, TokenHash, WebProcessRuntime};
+use super::state::{detach_session_locked, remove_bootstrap_locked, remove_expired_locked};
+use super::{TokenHash, WebProcessRuntime};
 use crate::maestro::generation::RuntimeGeneration;
 use crate::web::session::SessionCloseReason;
 
@@ -95,77 +91,15 @@ impl WebProcessRuntime {
     }
 
     /// Removes one closed session and retains a bounded host-bound replay marker.
-    pub(crate) fn session_finished(
-        &self,
-        hash: TokenHash,
-        client_ip: IpAddr,
-        profile_key: ProfileKey,
-        profile_host: &str,
-        closed_token_lifetime: Duration,
-        reason: SessionCloseReason,
-    ) {
+    pub(crate) fn session_finished(&self, hash: TokenHash, reason: SessionCloseReason) {
         let mut state = self.state.lock();
-        let Some(session) = state.sessions.remove(&hash) else {
-            return;
-        };
-        decrement_map(&mut state.sessions_per_ip, &client_ip);
-        decrement_map(&mut state.sessions_per_profile, &profile_key);
-        remember_closed_token_locked(
-            &mut state,
-            hash,
-            profile_host,
-            session.carrier(),
-            closed_token_lifetime,
-            self.limits.max_sessions_global.saturating_mul(16),
-        );
-        let trace_session_id = session.trace_session_id();
-        let indexed_bootstrap = state
-            .session_index
-            .get(&trace_session_id)
-            .filter(|index| index.session_hash == hash)
-            .map(|index| index.bootstrap_hash);
-        if indexed_bootstrap.is_some() {
-            state.session_index.remove(&trace_session_id);
-            remember_closed_session_locked(
-                &mut state,
-                trace_session_id,
-                session.carrier_attempt(),
-                session.carrier(),
-                reason,
-                closed_token_lifetime,
-                self.limits.max_sessions_global,
-            );
-        }
-        if !state.bootstraps.is_empty() {
-            if let Some(bootstrap_hash) = indexed_bootstrap {
-                if state
-                    .bootstraps
-                    .get(&bootstrap_hash)
-                    .and_then(|bootstrap| bootstrap.session.as_ref())
-                    .is_some_and(|linked| linked.token_hash() == hash)
-                {
-                    remove_bootstrap_locked(&mut state, bootstrap_hash);
-                }
-            } else {
-                let mut bootstrap_hashes = Vec::new();
-                for (bootstrap_hash, bootstrap) in &state.bootstraps {
-                    if bootstrap
-                        .session
-                        .as_ref()
-                        .is_some_and(|linked| linked.token_hash() == hash)
-                    {
-                        bootstrap_hashes.push(*bootstrap_hash);
-                    }
-                }
-                for bootstrap_hash in bootstrap_hashes {
-                    remove_bootstrap_locked(&mut state, bootstrap_hash);
-                }
-            }
-        }
-        self.telemetry
-            .record_session_closed(session.carrier(), reason);
+        let detached =
+            detach_session_locked(&mut state, &self.limits, &self.telemetry, hash, reason);
         drop(state);
-        self.notify_operator_work_changed();
+        if detached.is_some() {
+            drop(detached);
+            self.notify_operator_work_changed();
+        }
     }
 
     /// Closes every WEB authority gate before any graceful wait begins.

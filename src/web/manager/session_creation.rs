@@ -318,9 +318,6 @@ impl WebProcessRuntime {
         let Some(user_registration) = user_publication.take_registration() else {
             return Err(ManagerError::Closed);
         };
-        if !admit_initial(self, &mut state, now, client_ip, profile_key, &profile) {
-            return Err(ManagerError::Limit);
-        }
         let Some((session_token, session_hash)) = new_unique_token(
             &generation,
             &state,
@@ -330,6 +327,11 @@ impl WebProcessRuntime {
             self.record_limit_hit();
             self.telemetry
                 .record_rejection(crate::web::telemetry::WebRejectionReason::SessionCapacity);
+            return Err(ManagerError::Limit);
+        };
+        let Ok(evicted_session) =
+            admit_initial(self, &mut state, now, client_ip, profile_key, &profile)
+        else {
             return Err(ManagerError::Limit);
         };
         let carrier_deadline_at = carrier_request.is_automatic().then_some(
@@ -433,6 +435,11 @@ impl WebProcessRuntime {
         );
         user_publication.commit();
         drop(state);
+        if let Some((evicted, evicted_bootstraps)) = evicted_session {
+            drop(evicted_bootstraps);
+            evicted.close(SessionCloseReason::PeerIdle);
+            self.notify_operator_work_changed();
+        }
         self.telemetry
             .record_carrier_selection(carrier, learning_disposition);
         self.trace.record_carrier_lifecycle(

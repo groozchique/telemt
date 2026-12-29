@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize};
 use std::task::Waker;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
@@ -369,6 +369,28 @@ impl WebSession {
     /// Returns the stable hashed token identity without exposing the credential.
     pub(crate) fn token_hash(&self) -> TokenHash {
         self.token_hash
+    }
+
+    /// Returns the last peer timestamp when this session is eligible for soft eviction.
+    pub(crate) fn stale_eviction_last_peer(
+        &self,
+        now: Instant,
+        min_idle: Duration,
+    ) -> Option<Instant> {
+        let state = self.state.lock();
+        if state.negotiation_phase == SessionNegotiationPhase::Replacing {
+            return None;
+        }
+        if state.closed || state.activity.peer_idle(now) >= min_idle {
+            Some(state.activity.last_peer())
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_peer_for_test(&self, at: Instant) {
+        self.state.lock().activity.set_last_peer(at);
     }
 
     /// Checks the canonical virtual host that owns this bearer session.

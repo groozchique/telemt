@@ -8,11 +8,13 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::{CarrierRequest, ProfileKey, TokenAuthenticator, TokenHash, TokenKind};
-use crate::config::{WebCarrier, WebRuntimeConfig, WebRuntimeProfile, WebTimeoutsConfig};
+use crate::config::{
+    WebCarrier, WebLimitsConfig, WebRuntimeConfig, WebRuntimeProfile, WebTimeoutsConfig,
+};
 use crate::maestro::generation::RuntimeGeneration;
 use crate::proxy::user_admission::UserSessionRegistration;
-use crate::web::session::WebSession;
-use crate::web::telemetry::WebCarrierSelectionDisposition;
+use crate::web::session::{SessionCloseReason, WebSession};
+use crate::web::telemetry::{WebCarrierSelectionDisposition, WebTelemetry};
 
 // Expiry sweeps preserve admission accounting while skipping maps with no due entries.
 mod expiry;
@@ -371,14 +373,128 @@ pub(super) fn evict_oldest_unused_bootstrap(state: &mut ManagerState) -> Option<
     Some(bootstrap)
 }
 
-/// Removes one bootstrap and releases its per-address issuance quota when unused.
-pub(super) fn remove_bootstrap_locked(state: &mut ManagerState, hash: TokenHash) {
-    let Some(bootstrap) = state.bootstraps.remove(&hash) else {
-        return;
-    };
+/// Finds the oldest unused bootstrap for one address that has aged past `min_age`.
+pub(super) fn find_oldest_stale_unused_bootstrap_for_ip(
+    state: &ManagerState,
+    client_ip: IpAddr,
+    now: Instant,
+    min_age: Duration,
+) -> Option<TokenHash> {
+    state
+        .bootstraps
+        .iter()
+        .filter(|(_, bootstrap)| {
+            !bootstrap.used
+                && bootstrap.issuance_ip == client_ip
+                && now.saturating_duration_since(bootstrap.issued_at) >= min_age
+        })
+        .min_by_key(|(_, bootstrap)| bootstrap.issued_at)
+        .map(|(hash, _)| *hash)
+}
+
+/// Detaches one unused bootstrap by hash and releases its per-address issuance quota.
+pub(super) fn evict_unused_bootstrap_by_hash(
+    state: &mut ManagerState,
+    hash: TokenHash,
+) -> Option<Bootstrap> {
+    if state.bootstraps.get(&hash).is_none_or(|b| b.used) {
+        return None;
+    }
+    let bootstrap = state.bootstraps.remove(&hash)?;
+    decrement_map(&mut state.bootstraps_per_ip, &bootstrap.issuance_ip);
+    Some(bootstrap)
+}
+
+/// Removes one live session from manager registries, records tombstones, and detaches linked bootstraps.
+/// Callers must drop the returned bootstraps outside any `UserAdmissionState` lock.
+pub(super) fn detach_session_locked(
+    state: &mut ManagerState,
+    limits: &WebLimitsConfig,
+    telemetry: &WebTelemetry,
+    hash: TokenHash,
+    reason: SessionCloseReason,
+) -> Option<(Arc<WebSession>, Vec<Bootstrap>)> {
+    let session = state.sessions.remove(&hash)?;
+    let client_ip = session.client_ip();
+    let profile_key = session.profile_key();
+    let closed_token_lifetime = Duration::from_secs(session.timeouts().bootstrap_lifetime_secs);
+    decrement_map(&mut state.sessions_per_ip, &client_ip);
+    decrement_map(&mut state.sessions_per_profile, &profile_key);
+    remember_closed_token_locked(
+        state,
+        hash,
+        session.profile_host(),
+        session.carrier(),
+        closed_token_lifetime,
+        limits.max_sessions_global.saturating_mul(16),
+    );
+    let trace_session_id = session.trace_session_id();
+    let indexed_bootstrap = state
+        .session_index
+        .get(&trace_session_id)
+        .filter(|index| index.session_hash == hash)
+        .map(|index| index.bootstrap_hash);
+    if indexed_bootstrap.is_some() {
+        state.session_index.remove(&trace_session_id);
+        remember_closed_session_locked(
+            state,
+            trace_session_id,
+            session.carrier_attempt(),
+            session.carrier(),
+            reason,
+            closed_token_lifetime,
+            limits.max_sessions_global,
+        );
+    }
+    let mut detached_bootstraps = Vec::new();
+    if !state.bootstraps.is_empty() {
+        if let Some(bootstrap_hash) = indexed_bootstrap {
+            if state
+                .bootstraps
+                .get(&bootstrap_hash)
+                .and_then(|bootstrap| bootstrap.session.as_ref())
+                .is_some_and(|linked| linked.token_hash() == hash)
+                && let Some(bootstrap) = take_bootstrap_locked(state, bootstrap_hash)
+            {
+                detached_bootstraps.push(bootstrap);
+            }
+        } else {
+            let mut bootstrap_hashes = Vec::new();
+            for (bootstrap_hash, bootstrap) in &state.bootstraps {
+                if bootstrap
+                    .session
+                    .as_ref()
+                    .is_some_and(|linked| linked.token_hash() == hash)
+                {
+                    bootstrap_hashes.push(*bootstrap_hash);
+                }
+            }
+            for bootstrap_hash in bootstrap_hashes {
+                if let Some(bootstrap) = take_bootstrap_locked(state, bootstrap_hash) {
+                    detached_bootstraps.push(bootstrap);
+                }
+            }
+        }
+    }
+    telemetry.record_session_closed(session.carrier(), reason);
+    Some((session, detached_bootstraps))
+}
+
+/// Detaches one bootstrap and releases its per-address issuance quota when unused.
+pub(super) fn take_bootstrap_locked(
+    state: &mut ManagerState,
+    hash: TokenHash,
+) -> Option<Bootstrap> {
+    let bootstrap = state.bootstraps.remove(&hash)?;
     if !bootstrap.used {
         decrement_map(&mut state.bootstraps_per_ip, &bootstrap.issuance_ip);
     }
+    Some(bootstrap)
+}
+
+/// Removes one bootstrap and releases its per-address issuance quota when unused.
+pub(super) fn remove_bootstrap_locked(state: &mut ManagerState, hash: TokenHash) {
+    let _ = take_bootstrap_locked(state, hash);
 }
 
 /// Retains one bounded host-bound marker for an invalidated session credential.

@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::state::{
-    Bootstrap, CarrierChainPhase, allow_rate, evict_oldest_unused_bootstrap, matching_profile,
+    Bootstrap, CarrierChainPhase, allow_rate, evict_oldest_unused_bootstrap,
+    evict_unused_bootstrap_by_hash, find_oldest_stale_unused_bootstrap_for_ip, matching_profile,
     new_unique_token, profile_key, remove_expired_locked,
 };
 use super::{BootstrapResult, ManagerError, TOKEN_BYTES, TokenHash, TokenKind, WebProcessRuntime};
@@ -104,20 +105,33 @@ impl WebProcessRuntime {
                 .record_rejection(WebRejectionReason::RuntimeClosed);
             return Err(ManagerError::Closed);
         }
-        if state
+        let ip_eviction_candidate = if state
             .bootstraps_per_ip
             .get(&client_ip)
             .copied()
             .unwrap_or(0)
             >= self.limits.max_bootstraps_per_ip
         {
-            self.record_limit_hit();
-            self.telemetry
-                .record_rejection(WebRejectionReason::BootstrapCapacity);
-            return Err(ManagerError::Limit);
-        }
+            let Some(stale_hash) = find_oldest_stale_unused_bootstrap_for_ip(
+                &state,
+                client_ip,
+                now,
+                Duration::from_secs(5),
+            ) else {
+                self.record_limit_hit();
+                self.telemetry
+                    .record_rejection(WebRejectionReason::BootstrapCapacity);
+                return Err(ManagerError::Limit);
+            };
+            Some(stale_hash)
+        } else {
+            None
+        };
         let global_capacity_full = state.bootstraps.len() >= self.limits.max_bootstraps_global;
-        if global_capacity_full && !state.bootstraps.values().any(|bootstrap| !bootstrap.used) {
+        if global_capacity_full
+            && ip_eviction_candidate.is_none()
+            && !state.bootstraps.values().any(|bootstrap| !bootstrap.used)
+        {
             self.record_limit_hit();
             self.telemetry
                 .record_rejection(WebRejectionReason::BootstrapCapacity);
@@ -156,10 +170,15 @@ impl WebProcessRuntime {
                 .record_rejection(WebRejectionReason::BootstrapRate);
             return Err(ManagerError::Limit);
         }
-        let evicted_bootstrap = global_capacity_full
-            .then(|| evict_oldest_unused_bootstrap(&mut state))
-            .flatten();
-        if global_capacity_full && evicted_bootstrap.is_none() {
+        let evicted_bootstrap = if let Some(stale_hash) = ip_eviction_candidate {
+            evict_unused_bootstrap_by_hash(&mut state, stale_hash)
+        } else if global_capacity_full {
+            evict_oldest_unused_bootstrap(&mut state)
+        } else {
+            None
+        };
+        if (ip_eviction_candidate.is_some() || global_capacity_full) && evicted_bootstrap.is_none()
+        {
             return Err(ManagerError::Limit);
         }
         let trace_session_id = self.trace.next_session_id();
@@ -425,5 +444,107 @@ mod wildcard_tests {
         assert_eq!(plain_hash, redacted_hash);
         assert!(plain.unwrap().ends_with(&"A".repeat(15)));
         assert!(redacted.unwrap().ends_with(&"*".repeat(15)));
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_eviction_tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use arc_swap::ArcSwap;
+    use base64::Engine as _;
+
+    use super::*;
+    use crate::config::{
+        ProxyConfig, WebCarrier, WebRuntimeConfig, WebRuntimeProfileShared, WebSecretMode,
+    };
+    use crate::maestro::generation::test_runtime_generation;
+    use crate::proxy::user_admission::credential_id_from_hex;
+
+    fn token_hash(token: &str) -> TokenHash {
+        Sha256::digest(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(token)
+                .unwrap(),
+        )
+        .into()
+    }
+
+    #[tokio::test]
+    async fn stale_unused_bootstrap_is_reclaimed_while_fresh_is_rejected() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let profile = Arc::new(WebRuntimeProfile {
+            host: "proxy.example.com".to_string(),
+            capability: [7; 32],
+            shared: Arc::new(WebRuntimeProfileShared {
+                derivation_context: [0; 32],
+                public_addr: "203.0.113.10:443".parse().unwrap(),
+                user: "alice".to_string(),
+                secret_mode: WebSecretMode::Plain,
+                carrier: WebCarrier::Https,
+                carrier_negotiation_enabled: false,
+                carrier_learning: true,
+                carriers: Arc::from([WebCarrier::Https]),
+                carrier_negotiation_deadlines_secs: [3, 5, 8, 12],
+                credential_id: credential_id_from_hex(secret).unwrap(),
+                key_fingerprint: "0000000000000000".to_string(),
+                max_sessions: 4,
+                max_streams: 1024,
+                max_streams_per_session: 1,
+            }),
+        });
+        let mut config = ProxyConfig::default();
+        config.web.enabled = true;
+        config.web.timeouts.bootstrap_lifetime_secs = 120;
+        config.web.timeouts.shutdown_secs = 1;
+        config.web.limits.max_bootstraps_global = 1;
+        config.web.limits.max_bootstraps_per_ip = 1;
+        config.web.limits.new_bootstraps_burst = 64;
+        config.web.runtime = Some(Arc::new(WebRuntimeConfig {
+            snapshot_id: 0,
+            wildcards: Default::default(),
+            catch_all: None,
+            vhosts: BTreeMap::new(),
+            profiles: vec![Arc::clone(&profile)],
+            capabilities: vec![profile.capability].into_boxed_slice(),
+        }));
+        let generation = test_runtime_generation(1, config);
+        generation.proxy_shared.apply_user_config(
+            &HashMap::from([("alice".to_string(), secret.to_string())]),
+            &HashMap::new(),
+        );
+        let runtime = WebProcessRuntime::start(Arc::new(ArcSwap::from(Arc::clone(&generation))));
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+
+        let first = runtime.issue_bootstrap(Arc::clone(&profile), ip).unwrap();
+        let first_hash = token_hash(&first.token);
+
+        assert!(matches!(
+            runtime.issue_bootstrap(Arc::clone(&profile), ip),
+            Err(ManagerError::Limit)
+        ));
+        assert!(runtime.state.lock().bootstraps.contains_key(&first_hash));
+
+        runtime
+            .state
+            .lock()
+            .bootstraps
+            .get_mut(&first_hash)
+            .unwrap()
+            .issued_at = Instant::now() - Duration::from_secs(6);
+
+        let second = runtime.issue_bootstrap(Arc::clone(&profile), ip).unwrap();
+        let second_hash = token_hash(&second.token);
+        {
+            let state = runtime.state.lock();
+            assert!(!state.bootstraps.contains_key(&first_hash));
+            assert!(state.bootstraps.contains_key(&second_hash));
+            assert_eq!(state.bootstraps.len(), 1);
+            assert_eq!(state.bootstraps_per_ip.get(&ip), Some(&1));
+        }
+
+        runtime.shutdown().await;
+        generation.stop_sessions().await;
+        generation.stop_background_tasks().await;
     }
 }

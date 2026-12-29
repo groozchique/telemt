@@ -399,14 +399,7 @@ impl WebSession {
             if released.reason != SessionCloseReason::CarrierSuperseded
                 && let Some(manager) = manager
             {
-                manager.session_finished(
-                    self.token_hash,
-                    self.client_ip,
-                    self.profile_key,
-                    &self.profile.host,
-                    Duration::from_secs(self.timeouts.bootstrap_lifetime_secs),
-                    released.reason,
-                );
+                manager.session_finished(self.token_hash, released.reason);
             }
             self.close_complete.store(true, Ordering::Release);
             self.close_notify.notify_waiters();
