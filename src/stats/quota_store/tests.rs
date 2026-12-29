@@ -128,3 +128,46 @@ fn old_reservation_refund_does_not_debit_recreated_username() {
     assert_eq!(old.used(), 0);
     assert_eq!(current.used(), 50);
 }
+
+#[test]
+fn a_retired_name_rejects_late_activation_and_legacy_publication() {
+    let store = QuotaStore::default();
+    store.activate_fresh("alice", 1);
+    store.retire_through("alice", 4);
+    store.retire_through("alice", 2);
+    store.activate_fresh("alice", 3);
+    store.advance_preserving_usage("alice", 4);
+    assert!(store.current_handle("alice").is_none());
+    assert_eq!(store.current_incarnation("alice"), None);
+
+    // A compatibility lookup can race a deletion from another generation.
+    let late = store.current_or_legacy_handle("alice");
+    assert_eq!(late.incarnation(), 4);
+    late.charge(100);
+    store.load("alice", 500, 7);
+    assert!(store.current_handle("alice").is_none());
+    assert_eq!(store.current_incarnation("alice"), None);
+    assert!(store.configured_quota_users().is_empty());
+    assert!(store.snapshot().is_empty());
+
+    store.activate_fresh("bob", 1);
+    assert_eq!(store.current_incarnation("bob"), Some(1));
+    store.activate_fresh("alice", 5);
+    late.charge(200);
+    assert_eq!(store.handle_exact("alice", 5).unwrap().used(), 0);
+    assert_eq!(store.current_incarnation("alice"), Some(5));
+}
+
+#[test]
+fn repeated_quota_removal_advances_the_retired_incarnation() {
+    let store = QuotaStore::default();
+    store.activate_fresh("alice", 1);
+    store.remove("alice");
+    store.remove("alice");
+    store.activate_fresh("alice", 3);
+    assert!(store.current_handle("alice").is_none());
+    assert_eq!(store.current_incarnation("alice"), None);
+    store.advance_preserving_usage("alice", 4);
+    assert_eq!(store.handle_exact("alice", 4).unwrap().used(), 0);
+    assert_eq!(store.current_incarnation("alice"), Some(4));
+}

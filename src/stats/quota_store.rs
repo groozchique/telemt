@@ -132,6 +132,14 @@ impl QuotaStore {
                     counters: Arc::clone(&account.counters),
                 };
             }
+            if state.high_water > 0 {
+                // A late compatibility caller can use detached counters, but only
+                // a new authenticated incarnation may publish this name again.
+                return UserQuotaHandle {
+                    incarnation: state.high_water,
+                    counters: Arc::default(),
+                };
+            }
             let seed = state.startup_seed.take().unwrap_or(UserQuotaSnapshot {
                 used_bytes: 0,
                 last_reset_epoch_secs: 0,
@@ -287,7 +295,7 @@ impl QuotaStore {
             };
             if let Some(account) = &state.current {
                 account.replace_from_snapshot(&snapshot);
-            } else {
+            } else if state.high_water == 0 {
                 state.startup_seed = Some(snapshot);
             }
         });
@@ -328,6 +336,16 @@ impl QuotaStore {
             out.insert(entry.key().clone(), snapshot);
         }
         out
+    }
+
+    /// Validates delayed admission without pinning counters or creating a legacy owner.
+    pub(crate) fn current_incarnation(&self, user: &str) -> Option<UserIncarnation> {
+        let slot = self.users.get(user)?;
+        let state = slot.state.lock();
+        if state.removed {
+            return None;
+        }
+        Some(state.current.as_ref()?.incarnation)
     }
 }
 
