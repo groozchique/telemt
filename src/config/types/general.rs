@@ -296,6 +296,7 @@ pub struct GeneralConfig {
     #[serde(default = "default_me_route_backpressure_enabled")]
     pub me_route_backpressure_enabled: bool,
     /// Enable worker-local fairshare scheduler for ME reader routing.
+    /// Disabling fairshare on reload keeps each existing DATA queue in use until it drains.
     #[serde(default = "default_me_route_fairshare_enabled")]
     pub me_route_fairshare_enabled: bool,
     /// Base backpressure timeout in milliseconds for ME route channel send.

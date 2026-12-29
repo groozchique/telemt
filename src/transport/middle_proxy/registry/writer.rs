@@ -74,6 +74,21 @@ impl ConnRegistry {
     /// Unregister connection, returning associated writer_id if any.
     pub async fn unregister(&self, id: u64) -> Option<u64> {
         self.remove_route_now(id);
+        self.remove_binding(id).await
+    }
+
+    pub(in crate::transport::middle_proxy) async fn detach_for_peer_close(
+        &self,
+        id: u64,
+    ) -> Option<super::DetachedRoute> {
+        let route = self.remove_route_now(id);
+        self.remove_binding(id).await;
+        route
+    }
+
+    async fn remove_binding(&self, id: u64) -> Option<u64> {
+        #[cfg(test)]
+        self.unregister_calls.fetch_add(1, Ordering::Relaxed);
         let mut binding = self.binding.inner.lock().await;
         if let Some((_, hot)) = self.hot_binding.map.remove(&id) {
             hot.alive.store(false, Ordering::Release);

@@ -7,10 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use futures_util::FutureExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::AsyncReadExt;
-use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
@@ -29,8 +31,9 @@ use super::{ConnRegistry, MeResponse};
 const DATA_ROUTE_MAX_ATTEMPTS: usize = 3;
 const DATA_ROUTE_QUEUE_FULL_STARVATION_THRESHOLD: u8 = 3;
 const FAIRNESS_DRAIN_BUDGET_PER_LOOP: usize = 128;
+const PEER_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
-fn should_close_on_route_result_for_data(result: RouteResult) -> bool {
+fn should_close_on_fairshare_result(result: RouteResult) -> bool {
     matches!(result, RouteResult::NoConn | RouteResult::ChannelClosed)
 }
 
@@ -61,8 +64,10 @@ fn should_close_on_queue_full_streak_with_policy(
     streak >= DATA_ROUTE_QUEUE_FULL_STARVATION_THRESHOLD
 }
 
-fn should_schedule_fairness_retry(snapshot: &WorkerFairnessSnapshot) -> bool {
-    snapshot.total_queued_bytes > 0
+fn should_schedule_fairness_retry(fairness: &WorkerFairnessState) -> bool {
+    // An empty DATA frame still needs a slot. Detached peer-close queues
+    // retain their byte charges but run independently of this reader.
+    fairness.runnable_flows() > 0
 }
 
 fn fairness_retry_delay(route_wait_ms: u64) -> Duration {
@@ -207,10 +212,6 @@ impl<'a> FairnessMetricsGuard<'a> {
         }
     }
 
-    fn snapshot(&self) -> &WorkerFairnessSnapshot {
-        &self.prev
-    }
-
     fn sync(&mut self, current: WorkerFairnessSnapshot) {
         apply_fairness_metrics_delta(self.stats, &mut self.prev, current);
     }
@@ -230,16 +231,56 @@ impl Drop for FairnessMetricsGuard<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drain_fairness_scheduler(
     fairness: &mut WorkerFairnessState,
+    deferred_data: Option<(u64, u32, Bytes)>,
     reg: &ConnRegistry,
     tx: &mpsc::Sender<WriterCommand>,
     data_route_queue_full_streak: &mut HashMap<u64, u8>,
     backpressure_enabled: bool,
+    route_wait_ms: u64,
     stats: &Stats,
     now: Instant,
 ) {
     let mut deferred_stalled = Vec::new();
+    drain_fairness_scheduler_with_deferred(
+        fairness,
+        deferred_data,
+        &mut deferred_stalled,
+        reg,
+        tx,
+        data_route_queue_full_streak,
+        backpressure_enabled,
+        route_wait_ms,
+        stats,
+        now,
+    )
+    .await;
+    for cid in deferred_stalled {
+        fairness.requeue_deferred_flow(cid);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_fairness_scheduler_with_deferred(
+    fairness: &mut WorkerFairnessState,
+    deferred_data: Option<(u64, u32, Bytes)>,
+    deferred_stalled: &mut Vec<u64>,
+    reg: &ConnRegistry,
+    tx: &mpsc::Sender<WriterCommand>,
+    data_route_queue_full_streak: &mut HashMap<u64, u8>,
+    backpressure_enabled: bool,
+    route_wait_ms: u64,
+    stats: &Stats,
+    now: Instant,
+) {
+    if let Some((target_cid, ..)) = deferred_data.as_ref()
+        && let Some(pos) = deferred_stalled.iter().position(|cid| cid == target_cid)
+    {
+        let cid = deferred_stalled.swap_remove(pos);
+        fairness.requeue_deferred_flow(cid);
+    }
     for _ in 0..FAIRNESS_DRAIN_BUDGET_PER_LOOP {
         let SchedulerDecision::Dispatch(candidate) = fairness.next_decision(now) else {
             break;
@@ -247,22 +288,24 @@ async fn drain_fairness_scheduler(
         let cid = candidate.frame.conn_id;
         let pressure_state = candidate.pressure_state;
         let _flow_class = candidate.flow_class;
-        let routed = reg
-            .route_nowait(
-                cid,
-                MeResponse::Data {
-                    flags: candidate.frame.flags,
-                    data: candidate.frame.data.clone(),
-                    route_permit: None,
-                },
-            )
-            .await;
+        let routed = route_data_with_retry(
+            reg,
+            cid,
+            candidate.frame.flags,
+            candidate.frame.data.clone(),
+            route_wait_ms,
+        )
+        .await;
         if matches!(routed, RouteResult::Routed) {
             data_route_queue_full_streak.remove(&cid);
         } else {
             report_route_drop(routed, stats);
         }
         let action = fairness.apply_dispatch_feedback(cid, candidate, route_feedback(routed), now);
+        // Pressure can recover before the end of this pass. Space freed by
+        // shedding a predecessor cannot be used to admit its successor.
+        let lost_prefix = action == DispatchAction::ShedFrame
+            && deferred_data.as_ref().is_some_and(|(id, ..)| *id == cid);
         if is_data_route_queue_full(routed) {
             let streak = data_route_queue_full_streak.entry(cid).or_insert(0);
             *streak = streak.saturating_add(1);
@@ -277,24 +320,95 @@ async fn drain_fairness_scheduler(
                 send_close_conn(tx, cid).await;
                 continue;
             }
-            if action != DispatchAction::CloseFlow && fairness.defer_active_flow(cid) {
+            if !lost_prefix
+                && action != DispatchAction::CloseFlow
+                && fairness.defer_active_flow(cid)
+                && !deferred_stalled.contains(&cid)
+            {
                 deferred_stalled.push(cid);
             }
         }
-        if action == DispatchAction::CloseFlow || should_close_on_route_result_for_data(routed) {
+        if lost_prefix
+            || action == DispatchAction::CloseFlow
+            || should_close_on_fairshare_result(routed)
+        {
             fairness.remove_flow(cid);
             data_route_queue_full_streak.remove(&cid);
             reg.unregister(cid).await;
             send_close_conn(tx, cid).await;
         }
     }
-    for cid in deferred_stalled {
-        fairness.requeue_deferred_flow(cid);
+    // Dispatch can close the flow itself. Never recreate it, retry
+    // indefinitely or accept later DATA after an unrecoverable gap.
+    if let Some((cid, flags, data)) = deferred_data
+        && fairness.has_flow(cid)
+        && fairness.enqueue_data(cid, flags, data, Instant::now()) != AdmissionDecision::Admit
+    {
+        report_route_drop(RouteResult::QueueFullHigh, stats);
+        fairness.remove_flow(cid);
+        data_route_queue_full_streak.remove(&cid);
+        reg.unregister(cid).await;
+        send_close_conn(tx, cid).await;
     }
 }
 
+async fn handle_removed_route(
+    cid: u64,
+    fairness: &mut WorkerFairnessState,
+    streaks: &mut HashMap<u64, u8>,
+    tx: &mpsc::Sender<WriterCommand>,
+    stats: &Stats,
+) {
+    streaks.remove(&cid);
+    // A detached peer close owns the FIFO until its drain task finishes.
+    if !fairness.is_draining(cid) {
+        let pending = fairness.has_pending_data(cid);
+        fairness.remove_flow(cid);
+        if pending {
+            // Preserve the single failed dispatch and close a retry would produce.
+            report_route_drop(RouteResult::NoConn, stats);
+            send_close_conn(tx, cid).await;
+        }
+    }
+    // FuturesUnordered can return an entire disconnect burst without yielding.
+    tokio::task::consume_budget().await;
+}
+
+async fn handle_peer_close(
+    cid: u64,
+    reg: &ConnRegistry,
+    fairness: &mut WorkerFairnessState,
+    drains: &mut JoinSet<(u64, RouteResult)>,
+) {
+    if fairness.is_draining(cid) {
+        return;
+    }
+    let needs_drain = fairness.has_pending_data(cid)
+        || is_data_route_queue_full(reg.route_nowait(cid, MeResponse::Close).await);
+    if needs_drain && let Some(frames) = fairness.take_peer_close_queue(cid) {
+        let deadline = tokio::time::Instant::now() + PEER_CLOSE_DRAIN_TIMEOUT;
+        if let Some(route) = reg.detach_for_peer_close(cid).await {
+            // One task per retained fairshare slot. Dropping the reader aborts the set
+            // and drops detached senders without signalling a successful close.
+            drains.spawn(async move {
+                let frames = frames.into_iter().map(|frame| (frame.flags, frame.data));
+                let result = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => RouteResult::QueueFullHigh,
+                    result = route.drain(frames) => result,
+                };
+                (cid, result)
+            });
+            return;
+        }
+    } else {
+        reg.unregister(cid).await;
+    }
+    fairness.remove_flow(cid);
+}
+
 pub(crate) async fn reader_loop(
-    mut rd: OwnedReadHalf,
+    mut rd: impl AsyncReadExt + Unpin,
     dk: [u8; 32],
     div: [u8; 16],
     crc_mode: RpcChecksumMode,
@@ -328,6 +442,8 @@ pub(crate) async fn reader_loop(
     let mut process_initial = dec_len >= 12;
     let mut expected_seq: i32 = 0;
     let mut data_route_queue_full_streak = HashMap::<u64, u8>::new();
+    let mut route_removals = FuturesUnordered::new();
+    let mut peer_close_drains = JoinSet::new();
     let mut fairness = WorkerFairnessState::new(
         WorkerFairnessConfig {
             worker_id: (writer_id as u16).saturating_add(1),
@@ -348,8 +464,7 @@ pub(crate) async fn reader_loop(
         let backpressure_enabled = route_backpressure_enabled.load(Ordering::Relaxed);
         let fairshare_enabled = route_fairshare_enabled.load(Ordering::Relaxed);
         fairness.set_backpressure_enabled(backpressure_enabled);
-        let fairness_has_backlog = should_schedule_fairness_retry(fairness_metrics.snapshot());
-        let backlog_retry_enabled = fairness_has_backlog;
+        let backlog_retry_enabled = should_schedule_fairness_retry(&fairness);
         let backlog_retry_delay =
             fairness_retry_delay(reader_route_data_wait_ms.load(Ordering::Relaxed));
         if std::mem::take(&mut process_initial) {
@@ -364,6 +479,25 @@ pub(crate) async fn reader_loop(
             let n = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Ok(()),
+                Some(joined) = peer_close_drains.join_next(), if !peer_close_drains.is_empty() => {
+                    let (cid, result) = joined.map_err(|_| ProxyError::Proxy("ME peer close task failed".into()))?;
+                    report_route_drop(result, stats.as_ref());
+                    fairness.remove_flow(cid);
+                    fairness_metrics.sync(fairness.snapshot());
+                    continue;
+                }
+                Some(cid) = route_removals.next(), if !route_removals.is_empty() => {
+                    handle_removed_route(
+                        cid,
+                        &mut fairness,
+                        &mut data_route_queue_full_streak,
+                        &tx,
+                        stats.as_ref(),
+                    )
+                    .await;
+                    fairness_metrics.sync(fairness.snapshot());
+                    continue;
+                }
                 res = rd.read_buf(&mut dec) => res.map_err(ProxyError::Io)?,
                 _ = tokio::time::sleep(backlog_retry_delay), if backlog_retry_enabled => {
                     retry_only = true;
@@ -371,13 +505,16 @@ pub(crate) async fn reader_loop(
                 },
             };
             if retry_only {
+                let route_wait_ms = reader_route_data_wait_ms.load(Ordering::Relaxed);
                 if fairness.has_pending() {
                     drain_fairness_scheduler(
                         &mut fairness,
+                        None,
                         reg.as_ref(),
                         &tx,
                         &mut data_route_queue_full_streak,
                         backpressure_enabled,
+                        route_wait_ms,
                         stats.as_ref(),
                         Instant::now(),
                     )
@@ -406,6 +543,7 @@ pub(crate) async fn reader_loop(
         }
 
         let mut batch_now: Option<Instant> = None;
+        let mut deferred_stalled: Vec<u64> = Vec::new();
         while dec_len >= 12 {
             let fl = u32::from_le_bytes(dec[0..4].try_into().unwrap()) as usize;
             if fl == 4 {
@@ -456,28 +594,73 @@ pub(crate) async fn reader_loop(
             let pt = u32::from_le_bytes(payload[0..4].try_into().unwrap());
             let body = payload.slice(4..);
 
+            let mut deferred_data = None;
             if pt == RPC_PROXY_ANS_U32 && body.len() >= 12 {
                 let flags = u32::from_le_bytes(body[0..4].try_into().unwrap());
                 let cid = u64::from_le_bytes(body[4..12].try_into().unwrap());
                 let data = body.slice(12..);
                 trace!(cid, flags, len = data.len(), "RPC_PROXY_ANS");
 
-                if fairshare_enabled {
+                if !peer_close_drains.is_empty() && fairness.is_draining(cid) {
+                    stats.increment_me_route_drop_no_conn();
+                    continue;
+                }
+                // A reload can disable fairshare while this flow still has a retry
+                // queued. Keep its DATA in the same FIFO until that queue drains.
+                let use_fairshare = fairshare_enabled
+                    || ((fairness.runnable_flows() > 0 || !deferred_stalled.is_empty())
+                        && fairness.has_pending_data(cid));
+                if use_fairshare && fairness.needs_flow_drain(cid, data.len()) {
+                    // Use this RPC's normal scheduler pass to make room. Only
+                    // the current decoded frame waits, without a second queue.
+                    deferred_data = Some((cid, flags, data));
+                } else if use_fairshare {
+                    if !fairness.has_flow(cid) {
+                        // Other RPCs in this same read may have waited for a slot.
+                        // Reclaim ready removals before testing admission again.
+                        while let Some(Some(retired)) = route_removals.next().now_or_never() {
+                            handle_removed_route(
+                                retired,
+                                &mut fairness,
+                                &mut data_route_queue_full_streak,
+                                &tx,
+                                stats.as_ref(),
+                            )
+                            .await;
+                        }
+                        // Rejected routes can have a streak but no flow yet.
+                        if !data_route_queue_full_streak.contains_key(&cid) {
+                            let Some(removed) = reg.route_removal(cid) else {
+                                report_route_drop(RouteResult::NoConn, stats.as_ref());
+                                reg.unregister(cid).await;
+                                send_close_conn(&tx, cid).await;
+                                fairness_metrics.sync(fairness.snapshot());
+                                continue;
+                            };
+                            route_removals.push(async move {
+                                removed.cancelled().await;
+                                cid
+                            });
+                        }
+                    }
                     let now = *batch_now.get_or_insert_with(Instant::now);
                     let admission = fairness.enqueue_data(cid, flags, data, now);
                     if !matches!(admission, AdmissionDecision::Admit) {
-                        stats.increment_me_route_drop_queue_full();
-                        stats.increment_me_route_drop_queue_full_high();
-                        let streak = data_route_queue_full_streak.entry(cid).or_insert(0);
-                        *streak = streak.saturating_add(1);
-                        let pressure_state = fairness.pressure_state();
-                        if should_close_on_queue_full_streak_with_policy(
-                            *streak,
-                            pressure_state,
-                            backpressure_enabled,
-                        ) || (backpressure_enabled
-                            && matches!(admission, AdmissionDecision::RejectSaturated))
-                        {
+                        report_route_drop(RouteResult::QueueFullHigh, stats.as_ref());
+                        let close = match admission {
+                            AdmissionDecision::RejectFrameTooLarge => true,
+                            AdmissionDecision::RejectSaturated if backpressure_enabled => true,
+                            _ => {
+                                let streak = data_route_queue_full_streak.entry(cid).or_insert(0);
+                                *streak = streak.saturating_add(1);
+                                should_close_on_queue_full_streak_with_policy(
+                                    *streak,
+                                    fairness.pressure_state(),
+                                    backpressure_enabled,
+                                )
+                            }
+                        };
+                        if close {
                             fairness.remove_flow(cid);
                             data_route_queue_full_streak.remove(&cid);
                             reg.unregister(cid).await;
@@ -489,30 +672,23 @@ pub(crate) async fn reader_loop(
                     let routed =
                         route_data_with_retry(reg.as_ref(), cid, flags, data, route_wait_ms).await;
                     if matches!(routed, RouteResult::Routed) {
-                        data_route_queue_full_streak.remove(&cid);
-                        continue;
-                    }
-                    report_route_drop(routed, stats.as_ref());
-                    if should_close_on_route_result_for_data(routed) {
-                        fairness.remove_flow(cid);
-                        data_route_queue_full_streak.remove(&cid);
-                        reg.unregister(cid).await;
-                        send_close_conn(&tx, cid).await;
-                        continue;
-                    }
-                    if is_data_route_queue_full(routed) {
-                        let streak = data_route_queue_full_streak.entry(cid).or_insert(0);
-                        *streak = streak.saturating_add(1);
-                        if should_close_on_queue_full_streak_with_policy(
-                            *streak,
-                            PressureState::Shedding,
-                            backpressure_enabled,
-                        ) {
-                            fairness.remove_flow(cid);
-                            data_route_queue_full_streak.remove(&cid);
-                            reg.unregister(cid).await;
-                            send_close_conn(&tx, cid).await;
+                        // Keep the subscription marker across a live fairshare toggle.
+                        if let Some(streak) = data_route_queue_full_streak.get_mut(&cid) {
+                            *streak = 0;
                         }
+                        continue;
+                    }
+                    // Ordinary routing retains no frame for a later retry. Once delivery
+                    // fails, accepting another DATA frame would leave a gap in the stream.
+                    report_route_drop(routed, stats.as_ref());
+                    fairness.remove_flow(cid);
+                    data_route_queue_full_streak.remove(&cid);
+                    reg.unregister(cid).await;
+                    send_close_conn(&tx, cid).await;
+                    // Preserve the queue-full drain opportunity for pending fairshare work.
+                    if !is_data_route_queue_full(routed) {
+                        fairness_metrics.sync(fairness.snapshot());
+                        continue;
                     }
                 }
             } else if pt == RPC_SIMPLE_ACK_U32 && body.len() >= 12 {
@@ -520,6 +696,10 @@ pub(crate) async fn reader_loop(
                 let cfm = u32::from_le_bytes(body[8..12].try_into().unwrap());
                 trace!(cid, cfm, "RPC_SIMPLE_ACK");
 
+                if !peer_close_drains.is_empty() && fairness.is_draining(cid) {
+                    stats.increment_me_route_drop_no_conn();
+                    continue;
+                }
                 let routed = reg.route_nowait(cid, MeResponse::Ack(cfm)).await;
                 if !matches!(routed, RouteResult::Routed) {
                     match routed {
@@ -542,20 +722,15 @@ pub(crate) async fn reader_loop(
                         send_close_conn(&tx, cid).await;
                     }
                 }
-            } else if pt == RPC_CLOSE_EXT_U32 && body.len() >= 8 {
+            } else if matches!(pt, RPC_CLOSE_EXT_U32 | RPC_CLOSE_CONN_U32) && body.len() >= 8 {
                 let cid = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                debug!(cid, "RPC_CLOSE_EXT from ME");
-                let _ = reg.route_nowait(cid, MeResponse::Close).await;
-                reg.unregister(cid).await;
+                if pt == RPC_CLOSE_EXT_U32 {
+                    debug!(cid, "RPC_CLOSE_EXT from ME");
+                } else {
+                    debug!(cid, "RPC_CLOSE_CONN from ME");
+                }
                 data_route_queue_full_streak.remove(&cid);
-                fairness.remove_flow(cid);
-            } else if pt == RPC_CLOSE_CONN_U32 && body.len() >= 8 {
-                let cid = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                debug!(cid, "RPC_CLOSE_CONN from ME");
-                let _ = reg.route_nowait(cid, MeResponse::Close).await;
-                reg.unregister(cid).await;
-                data_route_queue_full_streak.remove(&cid);
-                fairness.remove_flow(cid);
+                handle_peer_close(cid, reg.as_ref(), &mut fairness, &mut peer_close_drains).await;
             } else if pt == RPC_PING_U32 && body.len() >= 8 {
                 let ping_id = i64::from_le_bytes(body[0..8].try_into().unwrap());
                 trace!(ping_id, "RPC_PING -> RPC_PONG");
@@ -610,31 +785,59 @@ pub(crate) async fn reader_loop(
                     "Unknown RPC"
                 );
             }
+
+            if fairness.has_pending() || deferred_data.is_some() {
+                let route_wait_ms = reader_route_data_wait_ms.load(Ordering::Relaxed);
+                let now = *batch_now.get_or_insert_with(Instant::now);
+                drain_fairness_scheduler_with_deferred(
+                    &mut fairness,
+                    deferred_data,
+                    &mut deferred_stalled,
+                    reg.as_ref(),
+                    &tx,
+                    &mut data_route_queue_full_streak,
+                    backpressure_enabled,
+                    route_wait_ms,
+                    stats.as_ref(),
+                    now,
+                )
+                .await;
+                batch_now = None;
+            } else if fairness.pressure_state() != PressureState::Normal {
+                let now = *batch_now.get_or_insert_with(Instant::now);
+                let _ = fairness.next_decision(now);
+            }
+            fairness_metrics.sync(fairness.snapshot());
+        }
+        for cid in deferred_stalled {
+            fairness.requeue_deferred_flow(cid);
         }
 
         if dec.is_empty() && dec.capacity() > 64 * 1024 {
             dec = BytesMut::new();
         }
-
-        if fairness.has_pending() {
-            let now = *batch_now.get_or_insert_with(Instant::now);
-            drain_fairness_scheduler(
-                &mut fairness,
-                reg.as_ref(),
-                &tx,
-                &mut data_route_queue_full_streak,
-                backpressure_enabled,
-                stats.as_ref(),
-                now,
-            )
-            .await;
-        } else if fairness.pressure_state() != PressureState::Normal {
-            let now = *batch_now.get_or_insert_with(Instant::now);
-            let _ = fairness.next_decision(now);
-        }
-        fairness_metrics.sync(fairness.snapshot());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/reader_data_continuity.rs"]
+mod data_continuity;
+
+#[cfg(test)]
+#[path = "tests/reader_peer_close.rs"]
+mod peer_close_tests;
+
+#[cfg(test)]
+#[path = "tests/reader_fairshare_reload.rs"]
+mod fairshare_reload;
+
+#[cfg(test)]
+#[path = "tests/reader_local_close.rs"]
+mod local_close;
+
+#[cfg(test)]
+#[path = "tests/reader_flow_capacity.rs"]
+mod flow_capacity;
 
 #[cfg(test)]
 mod tests {
@@ -654,28 +857,26 @@ mod tests {
         RouteResult, RpcChecksumMode, Stats, WorkerFairnessConfig, WorkerFairnessSnapshot,
         WorkerFairnessState, drain_fairness_scheduler, fairness_retry_delay,
         is_data_route_queue_full, reader_loop, route_data_with_retry,
-        should_close_on_queue_full_streak_with_policy, should_close_on_route_result_for_ack,
-        should_close_on_route_result_for_data, should_schedule_fairness_retry,
+        should_close_on_fairshare_result, should_close_on_queue_full_streak_with_policy,
+        should_close_on_route_result_for_ack, should_schedule_fairness_retry,
     };
     use crate::transport::middle_proxy::ConnRegistry;
 
     #[test]
-    fn data_route_only_fatal_results_close_immediately() {
-        assert!(!should_close_on_route_result_for_data(RouteResult::Routed));
-        assert!(!should_close_on_route_result_for_data(
+    fn fairshare_data_only_fatal_results_close_immediately() {
+        assert!(!should_close_on_fairshare_result(RouteResult::Routed));
+        assert!(!should_close_on_fairshare_result(
             RouteResult::QueueFullBase
         ));
-        assert!(!should_close_on_route_result_for_data(
+        assert!(!should_close_on_fairshare_result(
             RouteResult::QueueFullHigh
         ));
-        assert!(should_close_on_route_result_for_data(RouteResult::NoConn));
-        assert!(should_close_on_route_result_for_data(
-            RouteResult::ChannelClosed
-        ));
+        assert!(should_close_on_fairshare_result(RouteResult::NoConn));
+        assert!(should_close_on_fairshare_result(RouteResult::ChannelClosed));
     }
 
     #[test]
-    fn data_route_queue_full_uses_starvation_threshold() {
+    fn fairshare_data_queue_full_uses_starvation_threshold() {
         assert!(is_data_route_queue_full(RouteResult::QueueFullBase));
         assert!(is_data_route_queue_full(RouteResult::QueueFullHigh));
         assert!(!is_data_route_queue_full(RouteResult::NoConn));
@@ -712,12 +913,22 @@ mod tests {
     }
 
     #[test]
-    fn fairness_retry_is_scheduled_only_when_queue_has_pending_bytes() {
-        let mut snapshot = WorkerFairnessSnapshot::default();
-        assert!(!should_schedule_fairness_retry(&snapshot));
-
-        snapshot.total_queued_bytes = 1;
-        assert!(should_schedule_fairness_retry(&snapshot));
+    fn fairness_retry_tracks_runnable_frames_including_empty_data() {
+        let now = std::time::Instant::now();
+        for data in [Bytes::from_static(b"a"), Bytes::new()] {
+            let mut fairness = WorkerFairnessState::new(Default::default(), now);
+            assert!(!should_schedule_fairness_retry(&fairness));
+            let len = data.len() as u64;
+            assert_eq!(
+                fairness.enqueue_data(1, 0, data, now),
+                AdmissionDecision::Admit
+            );
+            assert!(should_schedule_fairness_retry(&fairness));
+            let detached = fairness.take_peer_close_queue(1).unwrap();
+            assert_eq!(detached.len(), 1);
+            assert_eq!(fairness.snapshot().total_queued_bytes, len);
+            assert!(!should_schedule_fairness_retry(&fairness));
+        }
     }
 
     #[test]
@@ -890,10 +1101,12 @@ mod tests {
 
         drain_fairness_scheduler(
             &mut fairness,
+            None,
             &reg,
             &tx,
             &mut streak,
             true,
+            0,
             &stats,
             Instant::now(),
         )
@@ -961,10 +1174,12 @@ mod tests {
 
         drain_fairness_scheduler(
             &mut fairness,
+            None,
             &reg,
             &tx,
             &mut streak,
             true,
+            0,
             &stats,
             Instant::now(),
         )

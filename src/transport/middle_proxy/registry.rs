@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
 use tokio::sync::{Mutex, Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use super::MeResponse;
 use super::codec::WriterCommand;
@@ -91,6 +92,43 @@ pub(super) struct WriterActivitySnapshot {
 struct RouteEntry {
     tx: mpsc::Sender<MeResponse>,
     byte_budget: Arc<Semaphore>,
+    removed: Option<CancellationToken>,
+}
+
+/// The original response queue and budget after a peer close stops new routing.
+pub(super) struct DetachedRoute {
+    tx: mpsc::Sender<MeResponse>,
+    byte_budget: Arc<Semaphore>,
+}
+
+impl DetachedRoute {
+    pub(super) async fn drain(
+        self,
+        frames: impl Iterator<Item = (u32, bytes::Bytes)>,
+    ) -> RouteResult {
+        for (flags, data) in frames {
+            let permits = ConnRegistry::route_data_permits(data.len());
+            let acquired = tokio::select! {
+                _ = self.tx.closed() => return RouteResult::ChannelClosed,
+                result = self.byte_budget.clone().acquire_many_owned(permits) => result,
+            };
+            let Ok(permit) = acquired else {
+                return RouteResult::ChannelClosed;
+            };
+            let response = MeResponse::Data {
+                flags,
+                data,
+                route_permit: Some(super::RouteBytePermit::new(permit)),
+            };
+            if self.tx.send(response).await.is_err() {
+                return RouteResult::ChannelClosed;
+            }
+        }
+        match self.tx.send(MeResponse::Close).await {
+            Ok(()) => RouteResult::Routed,
+            Err(_) => RouteResult::ChannelClosed,
+        }
+    }
 }
 
 struct RoutingTable {
@@ -167,6 +205,8 @@ pub struct ConnRegistry {
     route_byte_permits_per_conn: usize,
     cleanup_tx: mpsc::Sender<u64>,
     cleanup_rx: StdMutex<Option<mpsc::Receiver<u64>>>,
+    #[cfg(test)]
+    pub(super) unregister_calls: AtomicU64,
 }
 
 /// Cancellation-safe ownership of one registered ME client route.
@@ -265,6 +305,8 @@ impl ConnRegistry {
             route_byte_permits_per_conn: route_byte_permits_per_conn.max(1),
             cleanup_tx,
             cleanup_rx: StdMutex::new(Some(cleanup_rx)),
+            #[cfg(test)]
+            unregister_calls: AtomicU64::new(0),
         }
     }
 
@@ -349,16 +391,37 @@ impl ConnRegistry {
             RouteEntry {
                 tx,
                 byte_budget: Arc::new(Semaphore::new(self.route_byte_permits_per_conn)),
+                removed: None,
             },
         );
         (id, rx)
     }
 
-    fn remove_route_now(&self, id: u64) {
-        self.routing.map.remove(&id);
+    /// Subscribe under the same shard lock as removal, including for a reader
+    /// that received DATA before the connection moved to a different writer.
+    pub(super) fn route_removal(&self, id: u64) -> Option<CancellationToken> {
+        let mut route = self.routing.map.get_mut(&id)?;
+        Some(
+            route
+                .removed
+                .get_or_insert_with(CancellationToken::new)
+                .clone(),
+        )
+    }
+
+    fn remove_route_now(&self, id: u64) -> Option<DetachedRoute> {
+        let route = self.routing.map.remove(&id);
         if let Some((_, hot)) = self.hot_binding.map.remove(&id) {
             hot.alive.store(false, Ordering::Release);
         }
+        let (_, route) = route?;
+        if let Some(removed) = route.removed {
+            removed.cancel();
+        }
+        Some(DetachedRoute {
+            tx: route.tx,
+            byte_budget: route.byte_budget,
+        })
     }
 }
 
