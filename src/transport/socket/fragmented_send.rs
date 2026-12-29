@@ -186,6 +186,75 @@ pub(crate) async fn send_tcp_fragmented_fd(
     send_all(&async_fd, tail, 0).await
 }
 
+fn try_send_direct(fd: RawFd, data: &[u8], flags: i32) -> Result<usize> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        let sent = unsafe {
+            libc::send(
+                fd,
+                data.as_ptr().cast::<libc::c_void>(),
+                data.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL | flags,
+            )
+        };
+        if sent < 0 {
+            let error = Error::last_os_error();
+            if error.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            if error.kind() == ErrorKind::WouldBlock {
+                return Ok(0);
+            }
+            return Err(error);
+        }
+        if sent == 0 {
+            return Err(Error::new(
+                ErrorKind::WriteZero,
+                "fragmented TCP send returned zero",
+            ));
+        }
+        return Ok(sent as usize);
+    }
+}
+
+/// Sends a two-part initial TCP response, marking the boundary after `first`
+/// with `MSG_EOR` so the kernel flushes the first segment separately from `second`.
+pub(crate) async fn send_tcp_segmented_fd(fd: RawFd, first: &[u8], second: &[u8]) -> Result<()> {
+    if fd < 0 {
+        return Err(Error::from_raw_os_error(libc::EBADF));
+    }
+
+    let first_sent = try_send_direct(fd, first, libc::MSG_EOR)?;
+    let first_rem = &first[first_sent..];
+
+    let second_rem = if first_rem.is_empty() {
+        let second_sent = try_send_direct(fd, second, 0)?;
+        &second[second_sent..]
+    } else {
+        second
+    };
+
+    if first_rem.is_empty() && second_rem.is_empty() {
+        return Ok(());
+    }
+
+    // SAFETY: the caller guarantees that fd remains open for this call.
+    let borrowed_fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    let duplicated_fd = borrowed_fd.try_clone_to_owned()?;
+    let async_fd = AsyncFd::with_interest(duplicated_fd, Interest::WRITABLE)?;
+
+    if !first_rem.is_empty() {
+        send_all(&async_fd, first_rem, libc::MSG_EOR).await?;
+    }
+    if !second_rem.is_empty() {
+        send_all(&async_fd, second_rem, 0).await
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[path = "fragmented_send_tests.rs"]
 mod tests;

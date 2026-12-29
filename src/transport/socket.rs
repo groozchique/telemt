@@ -14,7 +14,7 @@ use tracing::{debug, warn};
 #[cfg(target_os = "linux")]
 mod fragmented_send;
 #[cfg(target_os = "linux")]
-pub(crate) use fragmented_send::send_tcp_fragmented_fd;
+pub(crate) use fragmented_send::{send_tcp_fragmented_fd, send_tcp_segmented_fd};
 
 /// Configure TCP socket with recommended settings for proxy use
 #[allow(dead_code)]

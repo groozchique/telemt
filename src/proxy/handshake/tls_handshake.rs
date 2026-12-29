@@ -427,6 +427,17 @@ where
     ))
 }
 
+fn split_server_hello_record(response: &[u8]) -> Option<(&[u8], &[u8])> {
+    if response.len() < 5 || response[0] != TLS_RECORD_HANDSHAKE {
+        return None;
+    }
+    let split_at = 5 + usize::from(u16::from_be_bytes([response[3], response[4]]));
+    if split_at >= response.len() {
+        return None;
+    }
+    Some(response.split_at(split_at))
+}
+
 async fn write_tls_response<W: AsyncWrite + Unpin>(
     writer: &mut W,
     response: &[u8],
@@ -443,7 +454,161 @@ async fn write_tls_response<W: AsyncWrite + Unpin>(
         .await;
     }
 
+    #[cfg(target_os = "linux")]
+    if let (Some(fd), Some((server_hello, rest))) =
+        (options.socket_fd, split_server_hello_record(response))
+    {
+        return crate::transport::socket::send_tcp_segmented_fd(fd, server_hello, rest).await;
+    }
+
     let _ = options;
+    if let Some((server_hello, rest)) = split_server_hello_record(response) {
+        writer.write_all(server_hello).await?;
+        writer.flush().await?;
+        writer.write_all(rest).await?;
+        return writer.flush().await;
+    }
+
     writer.write_all(response).await?;
     writer.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    impl RecordingWriter {
+        fn new() -> Self {
+            Self {
+                writes: Vec::new(),
+                flushes: 0,
+            }
+        }
+    }
+
+    impl AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.writes.push(buf.to_vec());
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn tls_record(record_type: u8, body_len: usize, fill: u8) -> Vec<u8> {
+        let mut record = Vec::with_capacity(5 + body_len);
+        record.push(record_type);
+        record.extend_from_slice(&[0x03, 0x03]);
+        record.extend_from_slice(&(body_len as u16).to_be_bytes());
+        record.resize(5 + body_len, fill);
+        record
+    }
+
+    #[test]
+    fn split_server_hello_record_cases() {
+        let mut normal = tls_record(TLS_RECORD_HANDSHAKE, 122, 0x5A);
+        let rest_normal = tls_record(0x14, 1, 0x01);
+        normal.extend_from_slice(&rest_normal);
+        let (head, tail) = split_server_hello_record(&normal).expect("normal split");
+        assert_eq!(head.len(), 127);
+        assert_eq!(tail, rest_normal.as_slice());
+
+        let mut mlkem = tls_record(TLS_RECORD_HANDSHAKE, 1211, 0x5A);
+        let rest_mlkem = tls_record(0x17, 256, 0xA5);
+        mlkem.extend_from_slice(&rest_mlkem);
+        let (head, tail) = split_server_hello_record(&mlkem).expect("mlkem split");
+        assert_eq!(head.len(), 1216);
+        assert_eq!(tail, rest_mlkem.as_slice());
+
+        let non_handshake = tls_record(0x17, 200, 0xA5);
+        assert!(split_server_hello_record(&non_handshake).is_none());
+
+        assert!(split_server_hello_record(&[]).is_none());
+        assert!(split_server_hello_record(&[TLS_RECORD_HANDSHAKE, 0x03, 0x03, 0x00]).is_none());
+
+        let mut truncated = tls_record(TLS_RECORD_HANDSHAKE, 200, 0x5A);
+        truncated.truncate(100);
+        assert!(split_server_hello_record(&truncated).is_none());
+
+        let single = tls_record(TLS_RECORD_HANDSHAKE, 122, 0x5A);
+        assert!(split_server_hello_record(&single).is_none());
+    }
+
+    #[tokio::test]
+    async fn write_tls_response_segments_valid_and_falls_back_on_malformed() {
+        let mut response = tls_record(TLS_RECORD_HANDSHAKE, 122, 0x5A);
+        response.extend_from_slice(&tls_record(0x14, 1, 0x01));
+        response.extend_from_slice(&tls_record(0x17, 64, 0xA5));
+
+        let mut writer = RecordingWriter::new();
+        write_tls_response(&mut writer, &response, TlsResponseWriteOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(writer.writes.len(), 2);
+        assert_eq!(writer.flushes, 2);
+        assert_eq!(writer.writes[0], &response[..127]);
+        assert_eq!(writer.writes[1], &response[127..]);
+
+        let malformed = tls_record(0x17, 32, 0xCC);
+        let mut writer = RecordingWriter::new();
+        write_tls_response(&mut writer, &malformed, TlsResponseWriteOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(writer.writes.len(), 1);
+        assert_eq!(writer.flushes, 1);
+        assert_eq!(writer.writes[0], malformed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn write_tls_response_tcp_without_fragmentation_uses_segmented_send() {
+        use std::os::fd::AsRawFd;
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+
+        let mut response = tls_record(TLS_RECORD_HANDSHAKE, 122, 0x5A);
+        response.extend_from_slice(&tls_record(0x14, 1, 0x01));
+        response.extend_from_slice(&tls_record(0x17, 512, 0xA5));
+        let expected = response.clone();
+
+        let reader = tokio::spawn(async move {
+            let mut buf = vec![0u8; expected.len()];
+            client.read_exact(&mut buf).await.unwrap();
+            buf
+        });
+
+        let options = TlsResponseWriteOptions::tcp(server.as_raw_fd(), None);
+        write_tls_response(&mut server, &response, options)
+            .await
+            .unwrap();
+
+        let received = reader.await.unwrap();
+        assert_eq!(received, response);
+    }
 }

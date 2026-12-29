@@ -370,3 +370,84 @@ async fn server_hello_prefix_wire_segments() {
         "the rest must follow the prefix: {payloads:?}"
     );
 }
+
+#[tokio::test]
+async fn send_tcp_segmented_fd_rejects_invalid_fd() {
+    let error = send_tcp_segmented_fd(-1, b"hello", b"world")
+        .await
+        .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+}
+
+#[tokio::test]
+async fn send_tcp_segmented_fd_preserves_stream_and_splits_segments() {
+    let Some((server, client)) = bulk_pair().await else {
+        return;
+    };
+    let response = initial_response(122);
+    let (first, second) = response.split_at(127);
+
+    #[cfg(target_env = "gnu")]
+    let before = wait_all_acked(&server).await;
+
+    let expected_len = response.len();
+    let reader = tokio::spawn(async move {
+        let mut client = client;
+        let mut received = vec![0; expected_len];
+        client.read_exact(&mut received).await.unwrap();
+        received
+    });
+
+    send_tcp_segmented_fd(server.as_raw_fd(), first, second)
+        .await
+        .unwrap();
+
+    let received = reader.await.unwrap();
+    assert_eq!(
+        received, response,
+        "segmented send must preserve the byte stream"
+    );
+
+    #[cfg(target_env = "gnu")]
+    {
+        let after = wait_all_acked(&server).await;
+        let segments = after.tcpi_data_segs_out - before.tcpi_data_segs_out;
+        assert!(
+            segments >= 2,
+            "segmented send must emit at least 2 data segments, got {segments}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn send_tcp_segmented_fd_fallback_preserves_large_stream() {
+    let Some((server, client)) = bulk_pair().await else {
+        return;
+    };
+    socket2::SockRef::from(&server)
+        .set_send_buffer_size(4 * 1024)
+        .unwrap();
+
+    let first: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+    let second: Vec<u8> = (0..256 * 1024).map(|i| ((i * 3) % 251) as u8).collect();
+    let mut expected = first.clone();
+    expected.extend_from_slice(&second);
+    let expected_len = expected.len();
+
+    let reader = tokio::spawn(async move {
+        let mut client = client;
+        let mut received = vec![0; expected_len];
+        client.read_exact(&mut received).await.unwrap();
+        received
+    });
+
+    send_tcp_segmented_fd(server.as_raw_fd(), &first, &second)
+        .await
+        .unwrap();
+
+    let received = reader.await.unwrap();
+    assert_eq!(
+        received, expected,
+        "segmented send AsyncFd fallback must preserve the byte stream"
+    );
+}

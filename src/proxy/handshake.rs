@@ -145,7 +145,7 @@ impl TlsResponseWriteOptions {
         fragmentation: Option<TlsResponseFragmentation>,
     ) -> Self {
         Self {
-            socket_fd: fragmentation.map(|_| fd),
+            socket_fd: Some(fd),
             fragmentation,
         }
     }
