@@ -184,3 +184,129 @@ impl MePool {
         self.notify_writer_epoch();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use super::*;
+    use crate::network::IpFamily;
+    use crate::transport::middle_proxy::admission_test_support::unregistered_writer;
+    use crate::transport::middle_proxy::pool::{MeFamilyRuntimeState, RefillTargetKey};
+    use crate::transport::middle_proxy::pool_writer_security_tests::make_pool;
+
+    #[tokio::test]
+    async fn refill_aba_endpoint_revision_is_rejected_at_publication() {
+        let pool = make_pool().await;
+        let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+        let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 444);
+        pool.update_proxy_maps(
+            HashMap::from([(2, vec![(addr_a.ip(), addr_a.port())])]),
+            None,
+        )
+        .await;
+        let stale_rev = pool.endpoint_snapshot.load().revision;
+        let stale_target = RefillTargetKey {
+            dc: 2,
+            family: IpFamily::V4,
+            generation: pool.current_generation(),
+            endpoint_revision: stale_rev,
+            contour: WriterContour::Active,
+        };
+
+        // Remove and re-add the same endpoint so only endpoint_revision distinguishes the dial.
+        pool.update_proxy_maps(
+            HashMap::from([(2, vec![(addr_b.ip(), addr_b.port())])]),
+            None,
+        )
+        .await;
+        pool.update_proxy_maps(
+            HashMap::from([(2, vec![(addr_a.ip(), addr_a.port())])]),
+            None,
+        )
+        .await;
+        let current_rev = pool.endpoint_snapshot.load().revision;
+        assert!(current_rev > stale_rev);
+
+        let now = MePool::now_epoch_secs();
+        pool.set_family_runtime_state(
+            IpFamily::V4,
+            MeFamilyRuntimeState::Suppressed,
+            now,
+            now + 3600,
+            5,
+            0,
+        );
+
+        let stale_intent = WriterOpenIntent::Refill(stale_target);
+        let reservation = pool
+            .reserve_writer_open(WriterContour::Active, stale_intent, 2, addr_a)
+            .await
+            .unwrap();
+        let (writer, _rx) = unregistered_writer(
+            &pool,
+            1,
+            2,
+            addr_a,
+            pool.current_generation(),
+            WriterContour::Active,
+        );
+        let cancel = writer.cancel.clone();
+        let err = pool
+            .publish_connected_writer(PreparedWriter {
+                tx: writer.tx.clone(),
+                byte_budget: writer.byte_budget.clone(),
+                writer,
+                task_registration: pool.lifecycle.try_register().unwrap(),
+                writer_task: WriterTransport::new(
+                    Box::pin(async move { cancel.cancelled().await }),
+                    reservation,
+                ),
+                intent: stale_intent,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("endpoint revision changed before publication"),
+            "{err}"
+        );
+        assert_eq!(pool.connection_count(), 0);
+
+        // Current revision still publishes under suppression as recovery coverage.
+        let current_intent = WriterOpenIntent::Refill(RefillTargetKey {
+            endpoint_revision: current_rev,
+            ..stale_target
+        });
+        let reservation = pool
+            .reserve_writer_open(WriterContour::Active, current_intent, 2, addr_a)
+            .await
+            .unwrap();
+        let (writer, _rx) = unregistered_writer(
+            &pool,
+            2,
+            2,
+            addr_a,
+            pool.current_generation(),
+            WriterContour::Active,
+        );
+        let cancel = writer.cancel.clone();
+        pool.publish_connected_writer(PreparedWriter {
+            tx: writer.tx.clone(),
+            byte_budget: writer.byte_budget.clone(),
+            writer,
+            task_registration: pool.lifecycle.try_register().unwrap(),
+            writer_task: WriterTransport::new(
+                Box::pin(async move { cancel.cancelled().await }),
+                reservation,
+            ),
+            intent: current_intent,
+        })
+        .await
+        .unwrap();
+        assert_eq!(pool.connection_count(), 1);
+        assert!(pool.shutdown_until(Duration::from_secs(2)).await);
+    }
+}

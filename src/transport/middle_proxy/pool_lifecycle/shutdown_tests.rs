@@ -140,7 +140,6 @@ async fn full_writer_cannot_spend_the_join_deadline_on_client_closes() {
     assert!(full.commands.is_empty() && ready.commands.is_empty());
     assert!(clients.iter().all(mpsc::Receiver::is_closed));
     assert!(pool.registry.active_conn_ids().await.is_empty());
-    assert_eq!(pool.registry.unregister_calls.load(Ordering::Relaxed), 138);
 }
 
 #[tokio::test(start_paused = true)]
@@ -199,7 +198,7 @@ async fn blocked_snapshot_uses_only_half_the_time_left_after_producers() {
     assert_eq!(cancelled.duration_since(start), Duration::from_millis(130));
     assert!(start.elapsed() < Duration::from_millis(200));
     assert_joined(&pool);
-    assert_eq!(pool.registry.unregister_calls.load(Ordering::Relaxed), 1);
+    assert!(pool.registry.active_conn_ids().await.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

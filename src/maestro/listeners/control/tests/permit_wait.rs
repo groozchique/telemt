@@ -70,7 +70,7 @@ where
     let drain = old
         .drain_sessions(DEADLINE, &CancellationToken::new())
         .await;
-    assert_eq!(drain.outcome, SessionDrainOutcome::Drained);
+    assert_eq!(drain, SessionDrainOutcome::Drained);
     wait_until(|| new.stats.get_connects_all() == 1).await;
     assert_eq!(limit.available_permits(), 0);
     drop(fresh);
@@ -82,7 +82,7 @@ where
         .await
         .unwrap()
         .unwrap();
-    assert!(new.stop_sessions().await);
+    new.stop_sessions().await;
 }
 
 async fn tcp_handover(timeout_ms: u64) {

@@ -377,6 +377,11 @@ impl RuntimeGeneration {
         };
         pool.shutdown_until(timeout).await
     }
+
+    #[cfg(test)]
+    pub(super) fn task_trackers_for_test(&self) -> (&TaskTracker, &TaskTracker) {
+        (&self.sessions, &self.background_tasks.tracker)
+    }
 }
 
 impl Drop for RuntimeGeneration {

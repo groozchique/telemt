@@ -4,8 +4,8 @@ impl ReplayChecker {
     /// Simulates elapsed time for committed entries without moving other runtime timers.
     pub(crate) fn age_entries_for_test(&self, elapsed: Duration) {
         for shard in self.handshake_shards.iter().chain(&self.tls_shards) {
-            for (timestamp, _, _) in &mut shard.lock().queue {
-                *timestamp -= elapsed;
+            for entry in &mut shard.lock().entries {
+                entry.ts -= elapsed;
             }
         }
     }
