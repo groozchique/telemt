@@ -63,6 +63,13 @@ impl UserIpTracker {
                 if active_empty && recent_empty {
                     shard.active_ips.remove(&user);
                     shard.recent_ips.remove(&user);
+                    if shard
+                        .incarnations
+                        .get(&user)
+                        .is_some_and(|&incarnation| !self.needs_idle_fence(incarnation))
+                    {
+                        shard.incarnations.remove(&user);
+                    }
                 }
             }
         }
@@ -234,7 +241,7 @@ impl UserIpTracker {
         self.clear_user_ips_if_not_newer(username, 0).await;
     }
 
-    /// Clears state while advancing the username fence to a newer incarnation.
+    /// Clears IP state after admission retires the owner, preserving newer reservations.
     pub(crate) async fn clear_user_ips_if_not_newer(
         &self,
         username: &str,
@@ -242,13 +249,17 @@ impl UserIpTracker {
     ) {
         let shard_idx = Self::shard_idx(username);
         let mut shard = self.shards[shard_idx].write();
-        if let Some(current) = shard.incarnations.get_mut(username) {
-            if *current > incarnation {
-                return;
-            }
-            *current = incarnation;
-        } else {
+        if shard
+            .incarnations
+            .get(username)
+            .is_some_and(|&current| current > incarnation)
+        {
+            return;
+        }
+        if self.needs_idle_fence(incarnation) {
             shard.incarnations.insert(username.to_string(), incarnation);
+        } else {
+            shard.incarnations.remove(username);
         }
         let removed_active_entries = shard
             .active_ips
