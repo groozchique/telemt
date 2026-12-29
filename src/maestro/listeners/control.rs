@@ -7,6 +7,7 @@ use arc_swap::ArcSwap;
 
 use crate::config::ListenerTransport;
 use crate::config::ProxyConfig;
+use crate::maestro::control_plane::ProcessControlPlane;
 use crate::maestro::generation::RuntimeGeneration;
 
 use super::accept::ListenerSlot;
@@ -24,6 +25,7 @@ use crate::web::trace::WebTraceStore;
 /// Process-owned listener inventory and accept-task lifecycle controller.
 pub(crate) struct ListenerManager {
     active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
+    control_plane: ProcessControlPlane,
     slots: BTreeMap<SocketAddr, ListenerSlot>,
     web_runtime: Option<Arc<WebProcessRuntime>>,
     web_control: WebRuntimeControl,
@@ -53,6 +55,7 @@ impl ListenerManager {
         active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
         trace: Arc<WebTraceStore>,
         web_control: WebRuntimeControl,
+        control_plane: ProcessControlPlane,
     ) -> Self {
         let web_listeners: Arc<[SocketAddr]> = bound
             .listeners
@@ -73,13 +76,18 @@ impl ListenerManager {
             let addr = listener.spec.addr;
             slots.insert(
                 addr,
-                ListenerSlot::start(listener, active_runtime.clone(), web_runtime.clone()),
+                ListenerSlot::start(
+                    listener,
+                    active_runtime.clone(),
+                    web_runtime.clone(),
+                    control_plane.clone(),
+                ),
             );
         }
         #[cfg(unix)]
-        let unix = bound
-            .unix_listener
-            .map(|listener| UnixAcceptHandle::start(listener, active_runtime.clone()));
+        let unix = bound.unix_listener.map(|listener| {
+            UnixAcceptHandle::start(listener, active_runtime.clone(), control_plane.clone())
+        });
         web_control.publish(
             if has_web {
                 WebRuntimeLifecycle::Running
@@ -93,6 +101,7 @@ impl ListenerManager {
         );
         Self {
             active_runtime,
+            control_plane,
             slots,
             web_runtime,
             web_control,
@@ -112,6 +121,7 @@ impl ListenerManager {
         );
         Self {
             active_runtime,
+            control_plane: ProcessControlPlane::new(),
             slots: BTreeMap::new(),
             web_runtime: None,
             web_control,
@@ -208,13 +218,14 @@ impl ListenerManager {
             if let Err(error_value) = stop_result {
                 for stopped_addr in stopped {
                     if let Some(stopped_slot) = self.slots.get_mut(&stopped_addr) {
-                        stopped_slot.restart(self.active_runtime.clone());
+                        stopped_slot
+                            .restart(self.active_runtime.clone(), self.control_plane.clone());
                     }
                 }
                 self.slots
                     .get_mut(addr)
                     .expect("failed slot remains in active listener inventory")
-                    .restart(self.active_runtime.clone());
+                    .restart(self.active_runtime.clone(), self.control_plane.clone());
                 return Err(error_value);
             }
             stopped.push(*addr);
@@ -240,6 +251,7 @@ impl ListenerManager {
                     listener,
                     self.active_runtime.clone(),
                     self.web_runtime.clone(),
+                    self.control_plane.clone(),
                 ),
             );
         }
@@ -440,8 +452,13 @@ mod tests {
             runtime.config().web.debug.clone(),
             &runtime.config().web.limits,
         );
-        let mut manager =
-            ListenerManager::start(bound, active_runtime, trace, WebRuntimeControl::new());
+        let mut manager = ListenerManager::start(
+            bound,
+            active_runtime,
+            trace,
+            WebRuntimeControl::new(),
+            ProcessControlPlane::new(),
+        );
         let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let blocked_addr = blocker.local_addr().unwrap();
         let mut desired = ProxyConfig::default();
@@ -468,8 +485,13 @@ mod tests {
             runtime.config().web.debug.clone(),
             &runtime.config().web.limits,
         );
-        let mut manager =
-            ListenerManager::start(bound, active_runtime, trace, WebRuntimeControl::new());
+        let mut manager = ListenerManager::start(
+            bound,
+            active_runtime,
+            trace,
+            WebRuntimeControl::new(),
+            ProcessControlPlane::new(),
+        );
         let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let new_addr = reservation.local_addr().unwrap();
         drop(reservation);
@@ -504,7 +526,13 @@ mod tests {
         );
         let control = WebRuntimeControl::new();
         let receiver = control.subscribe();
-        let mut manager = ListenerManager::start(bound, active_runtime, trace, control);
+        let mut manager = ListenerManager::start(
+            bound,
+            active_runtime,
+            trace,
+            control,
+            ProcessControlPlane::new(),
+        );
 
         assert_eq!(receiver.borrow().telemetry.live_acceptors(), 1);
 
@@ -528,8 +556,13 @@ mod tests {
             runtime.config().web.debug.clone(),
             &runtime.config().web.limits,
         );
-        let mut manager =
-            ListenerManager::start(bound, active_runtime, trace, WebRuntimeControl::new());
+        let mut manager = ListenerManager::start(
+            bound,
+            active_runtime,
+            trace,
+            WebRuntimeControl::new(),
+            ProcessControlPlane::new(),
+        );
 
         let mut desired = initial;
         desired.timeouts.client_keepalive = 90;

@@ -461,6 +461,7 @@ async fn run_bootstrapped(
         active_runtime.clone(),
         web_trace.clone(),
         web_runtime_control,
+        process_control_plane.clone(),
     );
     #[cfg(test)]
     let test_control = reload_control.clone();
@@ -505,7 +506,8 @@ async fn run_bootstrapped(
         conntrack_firewall,
         process_control_plane,
     )
-    .await;
+    .await
+    .map_err(std::io::Error::other)?;
 
     Ok(())
 }

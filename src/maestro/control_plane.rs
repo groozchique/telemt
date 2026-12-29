@@ -106,6 +106,8 @@ struct ProcessControlPlaneInner {
     admission: ControlTaskAdmission,
     cancellation: CancellationToken,
     shutdown_request: CancellationToken,
+    fatal_shutdown: CancellationToken,
+    fatal_error: std::sync::OnceLock<String>,
     tasks: TaskTracker,
     shutdown_completed: AtomicBool,
 }
@@ -124,6 +126,8 @@ impl ProcessControlPlane {
                 admission: ControlTaskAdmission::new(),
                 cancellation: CancellationToken::new(),
                 shutdown_request: CancellationToken::new(),
+                fatal_shutdown: CancellationToken::new(),
+                fatal_error: std::sync::OnceLock::new(),
                 tasks: TaskTracker::new(),
                 shutdown_completed: AtomicBool::new(false),
             }),
@@ -190,6 +194,22 @@ impl ProcessControlPlane {
     /// Resolves once a coordinated in-process shutdown has been requested.
     pub(crate) async fn shutdown_requested(&self) {
         self.inner.shutdown_request.cancelled().await;
+    }
+
+    /// Requests a fatal shutdown with the first unrecoverable error reason.
+    pub(crate) fn request_fatal_shutdown(&self, reason: String) {
+        let _ = self.inner.fatal_error.set(reason);
+        self.inner.fatal_shutdown.cancel();
+    }
+
+    /// Resolves with the fatal error reason once a fatal shutdown has been requested.
+    pub(crate) async fn fatal_shutdown_requested(&self) -> String {
+        self.inner.fatal_shutdown.cancelled().await;
+        self.inner
+            .fatal_error
+            .get()
+            .cloned()
+            .unwrap_or_else(|| "fatal shutdown requested".to_string())
     }
 
     /// Closes task admission, cancels all owned work, and joins it within the deadline.
@@ -422,5 +442,26 @@ mod tests {
 
         assert!(scope.shutdown(Duration::from_secs(1)).await);
         assert!(completed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn fatal_shutdown_preserves_first_reason_and_is_separate_from_api_shutdown() {
+        let scope = ProcessControlPlane::new();
+        scope.request_shutdown();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), scope.fatal_shutdown_requested())
+                .await
+                .is_err()
+        );
+
+        let fatal_scope = ProcessControlPlane::new();
+        fatal_scope.request_fatal_shutdown("first fatal".to_string());
+        fatal_scope.request_fatal_shutdown("second fatal".to_string());
+        assert_eq!(fatal_scope.fatal_shutdown_requested().await, "first fatal");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), fatal_scope.shutdown_requested())
+                .await
+                .is_err()
+        );
     }
 }

@@ -18,10 +18,90 @@ use crate::web::telemetry::{WebAcceptorGuard, WebHttpConnectionOverloadOutcome};
 use super::bind::BoundTcpListener;
 use super::plan::ListenerBindSpec;
 use super::web_overload;
+use crate::maestro::control_plane::ProcessControlPlane;
 use crate::maestro::generation::RuntimeGeneration;
 use crate::maestro::helpers::{
     expected_handshake_close_description, is_expected_handshake_eof, peer_close_description,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AcceptErrorClass {
+    TransientConnection,
+    ResourcePressure,
+    Fatal,
+}
+
+pub(super) fn classify_accept_error(err: &std::io::Error) -> AcceptErrorClass {
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        match code {
+            libc::ECONNABORTED
+            | libc::ECONNRESET
+            | libc::EPROTO
+            | libc::ENETDOWN
+            | libc::EHOSTUNREACH
+            | libc::ENOPROTOOPT
+            | libc::EHOSTDOWN
+            | libc::EOPNOTSUPP
+            | libc::ENETUNREACH => return AcceptErrorClass::TransientConnection,
+            #[cfg(target_os = "linux")]
+            libc::ENONET | libc::EPERM => return AcceptErrorClass::TransientConnection,
+            libc::EBADF | libc::EINVAL | libc::ENOTSOCK => return AcceptErrorClass::Fatal,
+            _ => {}
+        }
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        // WSAEBADF (10009), WSAEINVAL (10022), WSAENOTSOCK (10038)
+        if matches!(code, 10009 | 10022 | 10038) {
+            return AcceptErrorClass::Fatal;
+        }
+    }
+    match err.kind() {
+        std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset => {
+            AcceptErrorClass::TransientConnection
+        }
+        _ => AcceptErrorClass::ResourcePressure,
+    }
+}
+
+pub(super) struct AcceptBackoff {
+    delay: Duration,
+    next_warn: Option<tokio::time::Instant>,
+}
+
+impl AcceptBackoff {
+    const MIN: Duration = Duration::from_millis(5);
+    const MAX: Duration = Duration::from_secs(1);
+    const WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+    pub(super) fn new() -> Self {
+        Self {
+            delay: Self::MIN,
+            next_warn: None,
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.delay = Self::MIN;
+        self.next_warn = None;
+    }
+
+    pub(super) fn next_delay(&mut self) -> Duration {
+        let current = self.delay;
+        self.delay = self.delay.saturating_mul(2).min(Self::MAX);
+        current
+    }
+
+    pub(super) fn should_warn(&mut self, now: tokio::time::Instant) -> bool {
+        if self.next_warn.is_none_or(|due| now >= due) {
+            self.next_warn = Some(now + Self::WARN_INTERVAL);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// One bound listener and all connection tasks accepted through its lifecycle.
 pub(super) struct ListenerSlot {
@@ -195,8 +275,10 @@ async fn run_accept_loop(
     web_runtime: Option<Arc<WebProcessRuntime>>,
     connections: TaskTracker,
     cancellation: CancellationToken,
+    control_plane: ProcessControlPlane,
     _web_acceptor_guard: Option<WebAcceptorGuard>,
 ) {
+    let mut backoff = AcceptBackoff::new();
     loop {
         let accepted = tokio::select! {
             biased;
@@ -205,6 +287,7 @@ async fn run_accept_loop(
         };
         match accepted {
             Ok((stream, peer_addr)) => {
+                backoff.reset();
                 if spec.transport == ListenerTransport::Web {
                     let Some(web_runtime) = web_runtime.as_ref() else {
                         error!(addr = %spec.addr, "WEB listener has no process runtime");
@@ -333,11 +416,39 @@ async fn run_accept_loop(
                 if let Some(web_runtime) = &web_runtime {
                     web_runtime.telemetry().record_accept_error();
                 }
-                error!(addr = %spec.addr, error = %error_value, "TCP accept error");
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                match classify_accept_error(&error_value) {
+                    AcceptErrorClass::TransientConnection => {
+                        debug!(
+                            addr = %spec.addr,
+                            error = %error_value,
+                            "Transient TCP accept error"
+                        );
+                        continue;
+                    }
+                    AcceptErrorClass::ResourcePressure => {
+                        let delay = backoff.next_delay();
+                        if backoff.should_warn(tokio::time::Instant::now()) {
+                            warn!(
+                                addr = %spec.addr,
+                                error = %error_value,
+                                backoff_ms = delay.as_millis() as u64,
+                                "TCP accept error under resource pressure"
+                            );
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
+                    AcceptErrorClass::Fatal => {
+                        error!(addr = %spec.addr, error = %error_value, "Fatal TCP accept error");
+                        control_plane.request_fatal_shutdown(format!(
+                            "listener {} fatal accept error: {error_value}",
+                            spec.addr
+                        ));
+                        return;
+                    }
                 }
             }
         }
@@ -349,6 +460,7 @@ impl ListenerSlot {
         bound: BoundTcpListener,
         active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
         web_runtime: Option<Arc<WebProcessRuntime>>,
+        control_plane: ProcessControlPlane,
     ) -> Self {
         let web_runtime = if bound.spec.transport == ListenerTransport::Web {
             web_runtime
@@ -368,6 +480,7 @@ impl ListenerSlot {
             web_runtime.clone(),
             connections.clone(),
             cancellation.clone(),
+            control_plane,
             web_acceptor_guard,
         ));
         Self {
@@ -459,7 +572,11 @@ impl ListenerSlot {
         }
     }
 
-    pub(super) fn restart(&mut self, active_runtime: Arc<ArcSwap<RuntimeGeneration>>) {
+    pub(super) fn restart(
+        &mut self,
+        active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
+        control_plane: ProcessControlPlane,
+    ) {
         self.active_runtime = active_runtime.clone();
         self.cancellation = CancellationToken::new();
         self.connections = TaskTracker::new();
@@ -475,6 +592,7 @@ impl ListenerSlot {
             self.web_runtime.clone(),
             self.connections.clone(),
             self.cancellation.clone(),
+            control_plane,
             web_acceptor_guard,
         )));
     }
@@ -550,5 +668,91 @@ mod tests {
         assert!(waiting.poll().is_pending());
         runtime.max_connections.close();
         assert!(matches!(waiting.poll(), Poll::Ready(PermitWait::Closed)));
+    }
+
+    #[test]
+    fn classify_accept_error_covers_all_three_tiers() {
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+            AcceptErrorClass::TransientConnection
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            AcceptErrorClass::TransientConnection
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
+            AcceptErrorClass::ResourcePressure
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            AcceptErrorClass::ResourcePressure
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            AcceptErrorClass::ResourcePressure
+        );
+
+        #[cfg(unix)]
+        {
+            for code in [
+                libc::ECONNABORTED,
+                libc::ECONNRESET,
+                libc::EPROTO,
+                libc::ENETDOWN,
+                libc::EHOSTUNREACH,
+                libc::ENOPROTOOPT,
+                libc::EHOSTDOWN,
+                libc::EOPNOTSUPP,
+                libc::ENETUNREACH,
+            ] {
+                assert_eq!(
+                    classify_accept_error(&std::io::Error::from_raw_os_error(code)),
+                    AcceptErrorClass::TransientConnection,
+                    "errno {code} should be TransientConnection"
+                );
+            }
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from_raw_os_error(libc::ENONET)),
+                AcceptErrorClass::TransientConnection
+            );
+            for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+                assert_eq!(
+                    classify_accept_error(&std::io::Error::from_raw_os_error(code)),
+                    AcceptErrorClass::Fatal,
+                    "errno {code} should be Fatal"
+                );
+            }
+            for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+                assert_eq!(
+                    classify_accept_error(&std::io::Error::from_raw_os_error(code)),
+                    AcceptErrorClass::ResourcePressure,
+                    "errno {code} should be ResourcePressure"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_backoff_doubles_caps_resets_and_rate_limits_warnings() {
+        let mut backoff = AcceptBackoff::new();
+        let expected_ms = [5, 10, 20, 40, 80, 160, 320, 640, 1000, 1000];
+        for ms in expected_ms {
+            assert_eq!(backoff.next_delay(), Duration::from_millis(ms));
+        }
+
+        let start = tokio::time::Instant::now();
+        assert!(backoff.should_warn(start));
+        tokio::time::advance(Duration::from_millis(4_999)).await;
+        assert!(!backoff.should_warn(tokio::time::Instant::now()));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(backoff.should_warn(tokio::time::Instant::now()));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(!backoff.should_warn(tokio::time::Instant::now()));
+
+        backoff.reset();
+        assert_eq!(backoff.next_delay(), Duration::from_millis(5));
+        assert!(backoff.should_warn(tokio::time::Instant::now()));
     }
 }

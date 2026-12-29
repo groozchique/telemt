@@ -1,15 +1,17 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
-use super::accept::{PermitWait, wait_for_permit};
+use super::accept::{
+    AcceptBackoff, AcceptErrorClass, PermitWait, classify_accept_error, wait_for_permit,
+};
+use crate::maestro::control_plane::ProcessControlPlane;
 use crate::maestro::generation::RuntimeGeneration;
 
 pub(super) struct UnixAcceptHandle {
@@ -22,8 +24,10 @@ async fn run_unix_accept_loop(
     listener: Arc<UnixListener>,
     active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
     cancellation: CancellationToken,
+    control_plane: ProcessControlPlane,
 ) {
     let connection_counter = AtomicU64::new(1);
+    let mut backoff = AcceptBackoff::new();
     loop {
         let accepted = tokio::select! {
             biased;
@@ -32,6 +36,7 @@ async fn run_unix_accept_loop(
         };
         match accepted {
             Ok((stream, _)) => {
+                backoff.reset();
                 let runtime = active_runtime.load_full();
                 if !*runtime.admission_rx.borrow() {
                     drop(stream);
@@ -100,14 +105,34 @@ async fn run_unix_accept_loop(
                     }
                 });
             }
-            Err(error_value) => {
-                error!(error = %error_value, "Unix socket accept error");
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            Err(error_value) => match classify_accept_error(&error_value) {
+                AcceptErrorClass::TransientConnection => {
+                    debug!(error = %error_value, "Transient Unix socket accept error");
+                    continue;
                 }
-            }
+                AcceptErrorClass::ResourcePressure => {
+                    let delay = backoff.next_delay();
+                    if backoff.should_warn(tokio::time::Instant::now()) {
+                        warn!(
+                            error = %error_value,
+                            backoff_ms = delay.as_millis() as u64,
+                            "Unix socket accept error under resource pressure"
+                        );
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancellation.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                AcceptErrorClass::Fatal => {
+                    error!(error = %error_value, "Fatal Unix socket accept error");
+                    control_plane.request_fatal_shutdown(format!(
+                        "unix listener fatal accept error: {error_value}"
+                    ));
+                    return;
+                }
+            },
         }
     }
 }
@@ -116,6 +141,7 @@ impl UnixAcceptHandle {
     pub(super) fn start(
         listener: UnixListener,
         active_runtime: Arc<ArcSwap<RuntimeGeneration>>,
+        control_plane: ProcessControlPlane,
     ) -> Self {
         let listener = Arc::new(listener);
         let cancellation = CancellationToken::new();
@@ -123,6 +149,7 @@ impl UnixAcceptHandle {
             listener.clone(),
             active_runtime,
             cancellation.clone(),
+            control_plane,
         ));
         Self {
             _listener: listener,

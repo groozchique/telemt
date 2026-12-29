@@ -32,7 +32,13 @@ where
     let new = generation(2);
     let active = Arc::new(ArcSwap::from(old.clone()));
     let trace = WebTraceStore::new(config.web.debug.clone(), &config.web.limits);
-    let mut manager = ListenerManager::start(bound, active, trace, WebRuntimeControl::new());
+    let mut manager = ListenerManager::start(
+        bound,
+        active,
+        trace,
+        WebRuntimeControl::new(),
+        ProcessControlPlane::new(),
+    );
     assert!(manager.prepare_transition(&config).unwrap().is_none());
 
     // One registered session keeps the shared slot occupied through cutover.

@@ -39,6 +39,8 @@ pub enum ShutdownSignal {
     Quit,
     /// Coordinated restart requested through the control API.
     Api,
+    /// Unrecoverable accept failure on a bound listener.
+    FatalListener,
 }
 
 impl std::fmt::Display for ShutdownSignal {
@@ -48,6 +50,7 @@ impl std::fmt::Display for ShutdownSignal {
             ShutdownSignal::Terminate => write!(f, "SIGTERM"),
             ShutdownSignal::Quit => write!(f, "SIGQUIT"),
             ShutdownSignal::Api => write!(f, "control API restart request"),
+            ShutdownSignal::FatalListener => write!(f, "fatal listener error"),
         }
     }
 }
@@ -60,11 +63,14 @@ pub(crate) async fn wait_for_shutdown(
     reload_supervisor: ReloadSupervisorHandle,
     conntrack_firewall: Option<FirewallAuthority>,
     process_control_plane: ProcessControlPlane,
-) {
-    let signal = tokio::select! {
+) -> Result<(), String> {
+    let (signal, fatal_reason) = tokio::select! {
         biased;
-        _ = process_control_plane.shutdown_requested() => ShutdownSignal::Api,
-        signal = wait_for_shutdown_signal() => signal,
+        reason = process_control_plane.fatal_shutdown_requested() => {
+            (ShutdownSignal::FatalListener, Some(reason))
+        }
+        _ = process_control_plane.shutdown_requested() => (ShutdownSignal::Api, None),
+        signal = wait_for_shutdown_signal() => (signal, None),
     };
     perform_shutdown(
         signal,
@@ -76,6 +82,10 @@ pub(crate) async fn wait_for_shutdown(
         process_control_plane,
     )
     .await;
+    match fatal_reason {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
 }
 
 /// Waits for any shutdown signal (SIGINT, SIGTERM, SIGQUIT).
