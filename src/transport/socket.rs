@@ -16,6 +16,61 @@ mod fragmented_send;
 #[cfg(target_os = "linux")]
 pub(crate) use fragmented_send::{send_tcp_fragmented_fd, send_tcp_segmented_fd};
 
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "visionos",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "cygwin",
+    target_os = "windows",
+))]
+const CLIENT_KEEPALIVE_RETRIES: u32 = 3;
+const OUTGOING_KEEPALIVE_TIME_SECS: u64 = 30;
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "visionos",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "cygwin",
+    target_os = "windows",
+))]
+const OUTGOING_KEEPALIVE_INTERVAL_SECS: u64 = 10;
+#[cfg(any(
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "fuchsia",
+    target_os = "illumos",
+    target_os = "ios",
+    target_os = "visionos",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "netbsd",
+    target_os = "tvos",
+    target_os = "watchos",
+    target_os = "cygwin",
+    target_os = "windows",
+))]
+const OUTGOING_KEEPALIVE_RETRIES: u32 = 3;
+#[cfg(target_os = "linux")]
+const OUTGOING_USER_TIMEOUT_SECS: u64 = 60;
+
 /// Configure TCP socket with recommended settings for proxy use
 #[allow(dead_code)]
 pub fn configure_tcp_socket(
@@ -98,7 +153,8 @@ pub(crate) fn configure_listener_client_socket_defaults(
     socket.set_tcp_nodelay(true)?;
     let keepalive = TcpKeepalive::new()
         .with_time(Duration::from_secs(defaults.keepalive_secs))
-        .with_interval(Duration::from_secs(defaults.keepalive_secs));
+        .with_interval(Duration::from_secs(defaults.keepalive_secs))
+        .with_retries(CLIENT_KEEPALIVE_RETRIES);
     socket.set_tcp_keepalive(&keepalive)?;
     set_tcp_user_timeout_fd(socket.as_fd(), defaults.ack_timeout_secs)?;
     Ok(())
@@ -118,8 +174,26 @@ pub fn configure_client_socket(
     // Set keepalive
     let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(keepalive_secs));
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
-    let keepalive = keepalive.with_interval(Duration::from_secs(keepalive_secs));
+    // Mirror socket2 0.6.5 target gate for with_retries(), the stricter method.
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "visionos",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "cygwin",
+        target_os = "windows",
+    ))]
+    let keepalive = keepalive
+        .with_interval(Duration::from_secs(keepalive_secs))
+        .with_retries(CLIENT_KEEPALIVE_RETRIES);
 
     socket.set_tcp_keepalive(&keepalive)?;
 
@@ -167,6 +241,56 @@ pub fn create_outgoing_socket(addr: SocketAddr) -> Result<Socket> {
     create_outgoing_socket_bound(addr, None)
 }
 
+fn apply_outgoing_keepalive_and_timeout(
+    sock: &socket2::SockRef<'_>,
+    #[cfg(target_os = "linux")] fd: std::os::unix::io::BorrowedFd<'_>,
+) -> Result<()> {
+    let ka = TcpKeepalive::new().with_time(Duration::from_secs(OUTGOING_KEEPALIVE_TIME_SECS));
+
+    // Mirror socket2 0.6.5 target gate for with_retries(), the stricter method.
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "visionos",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "cygwin",
+        target_os = "windows",
+    ))]
+    let ka = ka
+        .with_interval(Duration::from_secs(OUTGOING_KEEPALIVE_INTERVAL_SECS))
+        .with_retries(OUTGOING_KEEPALIVE_RETRIES);
+
+    sock.set_tcp_keepalive(&ka)?;
+
+    #[cfg(target_os = "linux")]
+    set_tcp_user_timeout_fd(fd, OUTGOING_USER_TIMEOUT_SECS)?;
+
+    Ok(())
+}
+
+/// Configure TCP_NODELAY, keepalive, and Linux TCP_USER_TIMEOUT on an outgoing stream.
+pub(crate) fn configure_outgoing_stream(stream: &TcpStream) -> Result<()> {
+    let sock_ref = socket2::SockRef::from(stream);
+    sock_ref.set_tcp_nodelay(true)?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsFd;
+        apply_outgoing_keepalive_and_timeout(&sock_ref, stream.as_fd())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        apply_outgoing_keepalive_and_timeout(&sock_ref)
+    }
+}
+
 /// Create a new TCP socket for outgoing connections, optionally bound to a specific interface
 pub fn create_outgoing_socket_bound(addr: SocketAddr, bind_addr: Option<IpAddr>) -> Result<Socket> {
     let domain = if addr.is_ipv4() {
@@ -183,6 +307,18 @@ pub fn create_outgoing_socket_bound(addr: SocketAddr, bind_addr: Option<IpAddr>)
     // Disable Nagle
     socket.set_tcp_nodelay(true)?;
     // SO_RCVBUF/SO_SNDBUF left unset: kernel autotuning.
+
+    let sock_ref = socket2::SockRef::from(&socket);
+    #[cfg(target_os = "linux")]
+    let ka_res = {
+        use std::os::unix::io::AsFd;
+        apply_outgoing_keepalive_and_timeout(&sock_ref, socket.as_fd())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ka_res = apply_outgoing_keepalive_and_timeout(&sock_ref);
+    if let Err(e) = ka_res {
+        warn!(error = %e, "Outgoing socket keepalive/user timeout setup failed");
+    }
 
     if let Some(bind_ip) = bind_addr {
         let bind_sock_addr = SocketAddr::new(bind_ip, 0);

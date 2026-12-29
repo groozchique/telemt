@@ -26,6 +26,23 @@ async fn test_configure_socket() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn getsockopt_tcp_int(fd: std::os::fd::RawFd, optname: libc::c_int) -> libc::c_int {
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            optname,
+            (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0, "getsockopt({optname}) failed");
+    val
+}
+
 #[tokio::test]
 async fn test_configure_client_socket() {
     let listener = match TcpListener::bind("127.0.0.1:0").await {
@@ -49,6 +66,22 @@ async fn test_configure_client_socket() {
             return;
         }
         panic!("configure_client_socket failed: {e}");
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let sock_ref = socket2::SockRef::from(&stream);
+        assert!(sock_ref.tcp_nodelay().unwrap());
+        assert!(sock_ref.keepalive().unwrap());
+        let fd = stream.as_raw_fd();
+        assert_eq!(getsockopt_tcp_int(fd, libc::TCP_KEEPIDLE), 30);
+        assert_eq!(getsockopt_tcp_int(fd, libc::TCP_KEEPINTVL), 30);
+        assert_eq!(
+            getsockopt_tcp_int(fd, libc::TCP_KEEPCNT),
+            CLIENT_KEEPALIVE_RETRIES as libc::c_int
+        );
+        assert_eq!(getsockopt_tcp_int(fd, libc::TCP_USER_TIMEOUT), 30_000);
     }
 }
 
@@ -272,6 +305,12 @@ async fn test_listener_client_socket_defaults_inherited_by_accepted_stream() {
     assert_eq!(rc_intvl, 0, "getsockopt(TCP_KEEPINTVL) failed");
     assert_eq!(keepintvl, 45, "TCP_KEEPINTVL should be inherited");
 
+    assert_eq!(
+        getsockopt_tcp_int(accepted.as_raw_fd(), libc::TCP_KEEPCNT),
+        CLIENT_KEEPALIVE_RETRIES as libc::c_int,
+        "TCP_KEEPCNT should be inherited"
+    );
+
     let mut user_timeout_ms: libc::c_int = 0;
     let mut optlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     let rc = unsafe {
@@ -487,4 +526,45 @@ async fn test_chunked_send_has_no_fd_growth_after_success_and_cancellation_stres
 
     let final_fds = std::fs::read_dir("/proc/self/fd").unwrap().count();
     assert_eq!(final_fds, baseline_fds);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_create_outgoing_socket_bound_sets_keepalive_and_user_timeout() {
+    use std::os::fd::AsRawFd;
+
+    let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let socket = create_outgoing_socket_bound(addr, None).unwrap();
+    let sock_ref = socket2::SockRef::from(&socket);
+    assert!(sock_ref.tcp_nodelay().unwrap());
+    assert!(sock_ref.keepalive().unwrap());
+    let fd = socket.as_raw_fd();
+    assert_eq!(getsockopt_tcp_int(fd, libc::TCP_KEEPIDLE), 30);
+    assert_eq!(getsockopt_tcp_int(fd, libc::TCP_KEEPINTVL), 10);
+    assert_eq!(getsockopt_tcp_int(fd, libc::TCP_KEEPCNT), 3);
+    assert_eq!(getsockopt_tcp_int(fd, libc::TCP_USER_TIMEOUT), 60_000);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_configure_outgoing_stream_sets_keepalive_and_user_timeout() {
+    use std::os::fd::AsRawFd;
+
+    let listener = match TcpListener::bind("127.0.0.1:0").await {
+        Ok(l) => l,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return,
+        Err(e) => panic!("bind failed: {e}"),
+    };
+    let addr = listener.local_addr().unwrap();
+    let stream = TcpStream::connect(addr).await.unwrap();
+    configure_outgoing_stream(&stream).unwrap();
+
+    let sock_ref = socket2::SockRef::from(&stream);
+    assert!(sock_ref.tcp_nodelay().unwrap());
+    assert!(sock_ref.keepalive().unwrap());
+    let fd = stream.as_raw_fd();
+    assert_eq!(getsockopt_tcp_int(fd, libc::TCP_KEEPIDLE), 30);
+    assert_eq!(getsockopt_tcp_int(fd, libc::TCP_KEEPINTVL), 10);
+    assert_eq!(getsockopt_tcp_int(fd, libc::TCP_KEEPCNT), 3);
+    assert_eq!(getsockopt_tcp_int(fd, libc::TCP_USER_TIMEOUT), 60_000);
 }

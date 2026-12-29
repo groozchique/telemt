@@ -1,13 +1,6 @@
-#[cfg(target_os = "linux")]
-use libc;
-use socket2::{SockRef, TcpKeepalive};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
-#[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, RawFd};
-#[cfg(target_os = "linux")]
-use std::os::raw::c_int;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -208,60 +201,10 @@ impl MePool {
         };
 
         let connect_ms = start.elapsed().as_secs_f64() * 1000.0;
-        stream.set_nodelay(true).ok();
-        if let Err(e) = Self::configure_keepalive(&stream) {
-            warn!(error = %e, "ME keepalive setup failed");
-        }
-        #[cfg(target_os = "linux")]
-        if let Err(e) = Self::configure_user_timeout(stream.as_raw_fd()) {
-            warn!(error = %e, "ME TCP_USER_TIMEOUT setup failed");
+        if let Err(e) = crate::transport::socket::configure_outgoing_stream(&stream) {
+            warn!(error = %e, "ME outgoing socket keepalive/user timeout setup failed");
         }
         Ok((stream, connect_ms, upstream_egress))
-    }
-
-    fn configure_keepalive(stream: &TcpStream) -> std::io::Result<()> {
-        let sock = SockRef::from(stream);
-        let ka = TcpKeepalive::new().with_time(Duration::from_secs(30));
-
-        // Mirror socket2 v0.5.10 target gate for with_retries(), the stricter method.
-        #[cfg(any(
-            target_os = "android",
-            target_os = "dragonfly",
-            target_os = "freebsd",
-            target_os = "fuchsia",
-            target_os = "illumos",
-            target_os = "ios",
-            target_os = "visionos",
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "netbsd",
-            target_os = "tvos",
-            target_os = "watchos",
-            target_os = "cygwin",
-        ))]
-        let ka = ka.with_interval(Duration::from_secs(10)).with_retries(3);
-
-        sock.set_tcp_keepalive(&ka)?;
-        sock.set_keepalive(true)?;
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn configure_user_timeout(fd: RawFd) -> std::io::Result<()> {
-        let timeout_ms: c_int = 30_000;
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_USER_TIMEOUT,
-                &timeout_ms as *const _ as *const libc::c_void,
-                std::mem::size_of_val(&timeout_ms) as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
     }
 
     /// Perform full ME RPC handshake on an established TCP stream.
@@ -720,6 +663,7 @@ fn hex_dump(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use socket2::TcpKeepalive;
     use std::io::ErrorKind;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use tokio::net::{TcpListener, TcpStream};
@@ -856,11 +800,11 @@ mod tests {
             Err(error) => panic!("connect failed: {error}"),
         };
 
-        if let Err(error) = MePool::configure_keepalive(&stream) {
+        if let Err(error) = crate::transport::socket::configure_outgoing_stream(&stream) {
             if error.kind() == ErrorKind::PermissionDenied {
                 return;
             }
-            panic!("configure_keepalive failed: {error}");
+            panic!("configure_outgoing_stream failed: {error}");
         }
     }
 
@@ -885,6 +829,7 @@ mod tests {
         target_os = "tvos",
         target_os = "watchos",
         target_os = "cygwin",
+        target_os = "windows",
     ))]
     fn test_retry_keepalive_cfg_path_compiles() {
         let _ka = TcpKeepalive::new()

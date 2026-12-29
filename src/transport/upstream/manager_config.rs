@@ -425,7 +425,12 @@ impl UpstreamManager {
             && let Some(addr) = self.dns_resolver.resolve_socket_addr(&host, port)
         {
             return match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
-                Ok(Ok(stream)) => Ok(stream),
+                Ok(Ok(stream)) => {
+                    if let Err(e) = crate::transport::socket::configure_outgoing_stream(&stream) {
+                        warn!(addr = %addr, error = %e, "Upstream socket keepalive/user timeout setup failed");
+                    }
+                    Ok(stream)
+                }
                 Ok(Err(e)) => Err(ProxyError::Io(e)),
                 Err(_) => Err(ProxyError::ConnectionTimeout {
                     addr: addr.to_string(),
@@ -434,7 +439,12 @@ impl UpstreamManager {
         }
 
         match tokio::time::timeout(connect_timeout, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => Ok(stream),
+            Ok(Ok(stream)) => {
+                if let Err(e) = crate::transport::socket::configure_outgoing_stream(&stream) {
+                    warn!(addr = %address, error = %e, "Upstream socket keepalive/user timeout setup failed");
+                }
+                Ok(stream)
+            }
             Ok(Err(e)) => Err(ProxyError::Io(e)),
             Err(_) => Err(ProxyError::ConnectionTimeout {
                 addr: address.to_string(),
@@ -468,5 +478,74 @@ impl UpstreamManager {
             ),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[cfg(target_os = "linux")]
+    fn assert_outgoing_socket_opts(stream: &TcpStream) {
+        use std::os::fd::AsRawFd;
+
+        let sock_ref = socket2::SockRef::from(stream);
+        assert!(sock_ref.tcp_nodelay().unwrap());
+        assert!(sock_ref.keepalive().unwrap());
+
+        let fd = stream.as_raw_fd();
+        for (opt, expected) in [
+            (libc::TCP_KEEPIDLE, 30),
+            (libc::TCP_KEEPINTVL, 10),
+            (libc::TCP_KEEPCNT, 3),
+            (libc::TCP_USER_TIMEOUT, 60_000),
+        ] {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    opt,
+                    (&mut val as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt({opt}) failed");
+            assert_eq!(val, expected, "unexpected value for tcp opt {opt}");
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn assert_outgoing_socket_opts(stream: &TcpStream) {
+        let sock_ref = socket2::SockRef::from(stream);
+        assert!(sock_ref.tcp_nodelay().unwrap());
+        assert!(sock_ref.keepalive().unwrap());
+    }
+
+    #[tokio::test]
+    async fn connect_hostname_with_dns_override_configures_outgoing_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let manager =
+            UpstreamManager::new(Vec::new(), 1, 1, 1, 1, 1, false, Arc::new(Stats::new()))
+                .with_dns_overrides(&[format!("override.test:{}:127.0.0.1", addr.port())])
+                .unwrap();
+
+        let override_stream = manager
+            .connect_hostname_with_dns_override(
+                &format!("override.test:{}", addr.port()),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_outgoing_socket_opts(&override_stream);
+
+        let system_stream = manager
+            .connect_hostname_with_dns_override(&addr.to_string(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_outgoing_socket_opts(&system_stream);
     }
 }
