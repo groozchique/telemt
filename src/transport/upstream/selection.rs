@@ -134,6 +134,23 @@ impl UpstreamManager {
             target
         };
 
+        if dc_idx.is_some()
+            && matches!(upstream.upstream_type, UpstreamType::Direct { .. })
+            && let Some(stream) = self.dc_pool.pop(idx, target)
+        {
+            self.stats.increment_upstream_connect_attempt_total();
+            self.stats.increment_upstream_connect_success_total();
+            self.stats.observe_upstream_connect_attempts_per_request(1);
+            self.stats.observe_upstream_connect_duration_ms(0, true);
+            trace!(
+                upstream = idx,
+                target = %target,
+                dc = ?dc_idx,
+                "Reusing pre-warmed Direct-DC socket"
+            );
+            return Ok(stream);
+        }
+
         let (stream, _) = self
             .connect_selected_upstream(idx, upstream, target, dc_idx, bind_rr)
             .await?;

@@ -78,6 +78,7 @@ impl UpstreamManager {
                             upstream_config,
                             Some(bind_rr.clone()),
                             addr_v6,
+                            (dc_zero_idx + 1) as i16,
                         ),
                     )
                     .await;
@@ -139,6 +140,7 @@ impl UpstreamManager {
                             upstream_config,
                             Some(bind_rr.clone()),
                             addr_v4,
+                            (dc_zero_idx + 1) as i16,
                         ),
                     )
                     .await;
@@ -214,6 +216,7 @@ impl UpstreamManager {
                                     upstream_config,
                                     Some(bind_rr.clone()),
                                     addr,
+                                    dc_num,
                                 ),
                             )
                             .await;
@@ -293,9 +296,10 @@ impl UpstreamManager {
         config: &UpstreamConfig,
         bind_rr: Option<Arc<AtomicUsize>>,
         target: SocketAddr,
+        dc_idx: i16,
     ) -> Result<f64> {
         let start = Instant::now();
-        let _ = self
+        let (mut stream, _) = self
             .connect_via_upstream(
                 upstream_id,
                 config,
@@ -304,6 +308,7 @@ impl UpstreamManager {
                 Duration::from_secs(DC_PING_TIMEOUT_SECS),
             )
             .await?;
+        dc_probe::probe_dc_l7(&mut stream, dc_idx).await?;
         Ok(start.elapsed().as_secs_f64() * 1000.0)
     }
 

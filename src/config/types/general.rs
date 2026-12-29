@@ -147,6 +147,9 @@ pub struct GeneralConfig {
     /// `0` derives the ceiling from host and cgroup memory limits.
     #[serde(default = "default_direct_relay_buffer_budget_max_bytes")]
     pub direct_relay_buffer_budget_max_bytes: usize,
+    /// Number of pre-warmed raw TCP connections kept per Direct-DC upstream (0 = disabled).
+    #[serde(default)]
+    pub direct_dc_pool_size: usize,
     /// Max pending ciphertext buffer per client writer (bytes).
     /// Controls FakeTLS backpressure vs throughput.
     #[serde(default = "default_crypto_pending_buffer")]

@@ -40,6 +40,7 @@ impl UpstreamManager {
             no_healthy_warn_epoch_ms: Arc::new(AtomicU64::new(0)),
             stats,
             dns_resolver: Arc::new(GenerationDnsResolver::default()),
+            dc_pool: Arc::new(dc_pool::DirectDcPool::new()),
         }
     }
 

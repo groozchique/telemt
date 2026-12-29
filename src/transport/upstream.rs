@@ -335,6 +335,7 @@ pub struct UpstreamManager {
     no_healthy_warn_epoch_ms: Arc<AtomicU64>,
     stats: Arc<Stats>,
     dns_resolver: Arc<GenerationDnsResolver>,
+    dc_pool: Arc<dc_pool::DirectDcPool>,
 }
 
 // Upstream manager configuration, DNS resolution, and API snapshots.
@@ -345,6 +346,10 @@ mod nat_contexts;
 mod selection;
 // Direct and proxied connection establishment.
 mod connect;
+// L7 MTProto DC liveness probe.
+mod dc_probe;
+// Pre-warmed Direct-DC raw TCP connection pool.
+mod dc_pool;
 // Startup Telegram DC connectivity probes.
 mod startup_probe;
 // Periodic upstream health checks.

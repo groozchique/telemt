@@ -124,6 +124,23 @@ pub(crate) async fn spawn_runtime_tasks(
             .await;
     });
 
+    if config.general.direct_dc_pool_size > 0 {
+        let um_pool = upstream_manager.clone();
+        let pool_size = config.general.direct_dc_pool_size;
+        let dc_overrides_for_pool = config.dc_overrides.clone();
+        task_scope.spawn(async move {
+            um_pool
+                .run_direct_dc_pool_refresher(
+                    pool_size,
+                    prefer_ipv6,
+                    decision_ipv4_dc,
+                    decision_ipv6_dc,
+                    dc_overrides_for_pool,
+                )
+                .await;
+        });
+    }
+
     let rc_clone = replay_checker.clone();
     task_scope.spawn(async move {
         rc_clone.run_periodic_cleanup().await;

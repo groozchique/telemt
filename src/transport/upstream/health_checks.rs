@@ -110,20 +110,23 @@ impl UpstreamManager {
                             let endpoint = filtered_endpoints[endpoint_idx];
 
                             let start = Instant::now();
-                            let result = tokio::time::timeout(
-                                Duration::from_secs(HEALTH_CHECK_CONNECT_TIMEOUT_SECS),
-                                self.connect_via_upstream(
-                                    i,
-                                    &config,
-                                    endpoint,
-                                    Some(bind_rr.clone()),
-                                    Duration::from_secs(HEALTH_CHECK_CONNECT_TIMEOUT_SECS),
-                                ),
-                            )
+                            let timeout = Duration::from_secs(HEALTH_CHECK_CONNECT_TIMEOUT_SECS);
+                            let result = tokio::time::timeout(timeout, async {
+                                let (mut stream, _) = self
+                                    .connect_via_upstream(
+                                        i,
+                                        &config,
+                                        endpoint,
+                                        Some(bind_rr.clone()),
+                                        timeout,
+                                    )
+                                    .await?;
+                                dc_probe::probe_dc_l7(&mut stream, group.dc_idx).await
+                            })
                             .await;
 
                             match result {
-                                Ok(Ok(_stream)) => {
+                                Ok(Ok(())) => {
                                     group_ok = true;
                                     group_rtt_ms = Some(start.elapsed().as_secs_f64() * 1000.0);
                                     next_idx = (endpoint_idx + 1) % filtered_endpoints.len();
