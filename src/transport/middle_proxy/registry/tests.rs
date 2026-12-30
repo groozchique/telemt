@@ -329,6 +329,35 @@ async fn writer_lost_does_not_drop_rebound_conn() {
 }
 
 #[tokio::test]
+async fn writer_lost_removes_bound_conn_from_registry_and_signals_close() {
+    let registry = ConnRegistry::new();
+    let (conn_id, mut rx) = registry.register().await;
+    let removed = registry
+        .route_removal(conn_id)
+        .expect("registered route must provide removal token");
+    let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(8);
+    registry
+        .register_writer(10, writer_tx, writer_byte_budget())
+        .await;
+
+    assert!(registry.bind_writer(conn_id, 10, conn_meta()).await);
+
+    let lost = registry.writer_lost(10).await;
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].conn_id, conn_id);
+    assert!(removed.is_cancelled());
+    assert!(registry.get_writer(conn_id).await.is_none());
+    assert!(registry.get_meta(conn_id).await.is_none());
+    assert_eq!(
+        registry.route_nowait(conn_id, MeResponse::Ack(1)).await,
+        RouteResult::NoConn
+    );
+    assert_eq!(registry.unregister(conn_id).await, None);
+    let close = tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await;
+    assert!(matches!(close, Ok(Some(MeResponse::Close))));
+}
+
+#[tokio::test]
 async fn bind_writer_rejects_unregistered_writer() {
     let registry = ConnRegistry::new();
     let (conn_id, _rx) = registry.register().await;

@@ -34,6 +34,8 @@ const PICK_PENALTY_WARM: u64 = 200;
 const PICK_PENALTY_DRAINING: u64 = 600;
 const PICK_PENALTY_STALE: u64 = 300;
 const PICK_PENALTY_DEGRADED: u64 = 250;
+const UNBOUND_WRITER_RETRY_MAX_ATTEMPTS: u32 = 32;
+const UNBOUND_WRITER_RETRY_BACKOFF: Duration = Duration::from_millis(5);
 
 // Send-path submodules isolate delivery, close handling, recovery, reservations, and selection.
 mod bound;
@@ -123,6 +125,8 @@ impl MePool {
             .me_route_no_writer_wait
             .max(Duration::from_millis(50));
         let mut hybrid_wait_current = hybrid_wait_step;
+        let mut unbound_retry_attempts = 0u32;
+        let mut blocking_fallback_deadline: Option<Instant> = None;
 
         loop {
             match self
@@ -140,6 +144,9 @@ impl MePool {
             {
                 BoundWriterSendOutcome::Sent => return Ok(()),
                 BoundWriterSendOutcome::Retry(retry_permit) => {
+                    if !self.registry.has_route(conn_id) {
+                        return Err(ProxyError::Proxy("ME client route closed".into()));
+                    }
                     payload_permit = retry_permit;
                 }
             }
@@ -460,17 +467,36 @@ impl MePool {
 
             let Some(blocking_idx) = fallback_blocking_idx else {
                 self.stats.increment_me_writer_pick_full_total(pick_mode);
+                unbound_retry_attempts = unbound_retry_attempts.saturating_add(1);
+                if unbound_retry_attempts >= UNBOUND_WRITER_RETRY_MAX_ATTEMPTS {
+                    return Err(ProxyError::Proxy(
+                        "No ME writer accepted new binding after retries".into(),
+                    ));
+                }
+                tokio::time::sleep(UNBOUND_WRITER_RETRY_BACKOFF).await;
                 continue;
             };
 
             let w = writers_snapshot[blocking_idx].clone();
             if !self.writer_accepts_new_binding(&w) {
                 self.stats.increment_me_writer_pick_full_total(pick_mode);
+                unbound_retry_attempts = unbound_retry_attempts.saturating_add(1);
+                if unbound_retry_attempts >= UNBOUND_WRITER_RETRY_MAX_ATTEMPTS {
+                    return Err(ProxyError::Proxy(
+                        "No ME writer accepted new binding after retries".into(),
+                    ));
+                }
+                tokio::time::sleep(UNBOUND_WRITER_RETRY_BACKOFF).await;
                 continue;
             }
             self.stats
                 .increment_me_writer_pick_blocking_fallback_total();
-            let deadline = writer_send_deadline(self.route_runtime.me_route_blocking_send_timeout);
+            let deadline = match self.route_runtime.me_route_blocking_send_timeout {
+                Some(timeout) => Some(
+                    *blocking_fallback_deadline.get_or_insert_with(|| Instant::now() + timeout),
+                ),
+                None => None,
+            };
             let writer_permit = match reserve_writer_bytes(
                 &w.byte_budget,
                 writer_byte_permits,
@@ -483,7 +509,9 @@ impl MePool {
                 Ok(permit) => permit,
                 Err(WriterByteReserveError::TimedOut) => {
                     self.stats.increment_me_writer_pick_full_total(pick_mode);
-                    continue;
+                    return Err(ProxyError::Proxy(
+                        "ME writer byte budget full within blocking send timeout".into(),
+                    ));
                 }
                 Err(WriterByteReserveError::Closed) => {
                     self.stats.increment_me_writer_pick_closed_total(pick_mode);
@@ -496,7 +524,9 @@ impl MePool {
                 Ok(permit) => permit,
                 Err(WriterCommandReserveError::TimedOut) => {
                     self.stats.increment_me_writer_pick_full_total(pick_mode);
-                    continue;
+                    return Err(ProxyError::Proxy(
+                        "ME writer channel full within blocking send timeout".into(),
+                    ));
                 }
                 Err(WriterCommandReserveError::Closed) => {
                     self.stats.increment_me_writer_pick_closed_total(pick_mode);
@@ -520,6 +550,13 @@ impl MePool {
                         writer_id = w.id,
                         "ME writer entered replacement retirement before fallback bind commit"
                     );
+                    unbound_retry_attempts = unbound_retry_attempts.saturating_add(1);
+                    if unbound_retry_attempts >= UNBOUND_WRITER_RETRY_MAX_ATTEMPTS {
+                        return Err(ProxyError::Proxy(
+                            "No ME writer accepted new binding after retries".into(),
+                        ));
+                    }
+                    tokio::time::sleep(UNBOUND_WRITER_RETRY_BACKOFF).await;
                     continue;
                 }
                 if bind_outcome == WriterBindOutcome::RouteMissing {

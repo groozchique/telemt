@@ -481,6 +481,11 @@ impl ConnRegistry {
         Some((writer, meta))
     }
 
+    /// Returns whether `conn_id` still has an active client route registered.
+    pub(crate) fn has_route(&self, conn_id: u64) -> bool {
+        self.routing.map.contains_key(&conn_id)
+    }
+
     /// Returns a session-cacheable handle to the currently bound writer for `conn_id`.
     pub(crate) fn get_bound_writer_handle(&self, conn_id: u64) -> Option<BoundWriterHandle> {
         if !self.routing.map.contains_key(&conn_id) {
@@ -512,43 +517,45 @@ impl ConnRegistry {
     }
 
     pub async fn writer_lost(&self, writer_id: u64) -> Vec<BoundConn> {
-        let mut binding = self.binding.inner.lock().await;
-        if let Some((_, route)) = self.writers.map.remove(&writer_id) {
-            route.alive.store(false, Ordering::Release);
-        }
-        self.binding.last_meta_for_writer.remove(&writer_id);
-        self.binding.writer_idle_since_epoch_secs.remove(&writer_id);
-        self.binding.bound_clients_by_writer.remove(&writer_id);
-        let conns = binding
-            .conns_for_writer
-            .remove(&writer_id)
-            .unwrap_or_default()
-            .into_iter()
-            .collect::<Vec<_>>();
-
+        let mut close_txs = Vec::<mpsc::Sender<MeResponse>>::new();
         let mut out = Vec::new();
-        for conn_id in conns {
-            if binding.writer_for_conn.get(&conn_id).copied() != Some(writer_id) {
-                continue;
+        {
+            let mut binding = self.binding.inner.lock().await;
+            if let Some((_, route)) = self.writers.map.remove(&writer_id) {
+                route.alive.store(false, Ordering::Release);
             }
-            binding.writer_for_conn.remove(&conn_id);
-            let meta = binding.meta.remove(&conn_id);
-            if let Some(meta) = meta.as_ref() {
-                self.adjust_active_target_dc(meta.target_dc, -1);
-            }
-            let remove_hot = self
-                .hot_binding
-                .map
-                .get(&conn_id)
-                .map(|hot| hot.writer_id == writer_id)
-                .unwrap_or(false);
-            if remove_hot && let Some((_, hot)) = self.hot_binding.map.remove(&conn_id) {
-                hot.alive.store(false, Ordering::Release);
-            }
-            if let Some(m) = meta {
-                out.push(BoundConn { conn_id, meta: m });
+            self.binding.last_meta_for_writer.remove(&writer_id);
+            self.binding.writer_idle_since_epoch_secs.remove(&writer_id);
+            self.binding.bound_clients_by_writer.remove(&writer_id);
+            let conns = binding
+                .conns_for_writer
+                .remove(&writer_id)
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<Vec<_>>();
+
+            for conn_id in conns {
+                if binding.writer_for_conn.get(&conn_id).copied() != Some(writer_id) {
+                    continue;
+                }
+                binding.writer_for_conn.remove(&conn_id);
+                let meta = binding.meta.remove(&conn_id);
+                if let Some(meta) = meta.as_ref() {
+                    self.adjust_active_target_dc(meta.target_dc, -1);
+                }
+                if let Some(detached) = self.remove_route_now(conn_id) {
+                    close_txs.push(detached.tx);
+                }
+                if let Some(m) = meta {
+                    out.push(BoundConn { conn_id, meta: m });
+                }
             }
         }
+
+        for client_tx in close_txs {
+            let _ = client_tx.try_send(MeResponse::Close);
+        }
+
         out
     }
 

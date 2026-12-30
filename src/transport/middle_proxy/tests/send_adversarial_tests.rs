@@ -518,3 +518,97 @@ async fn send_proxy_req_blocking_fallback_uses_writer_source_ip() {
         SocketAddr::new(source_ip, our_addr.port())
     );
 }
+
+#[tokio::test]
+async fn send_proxy_req_fails_bounded_when_all_candidates_are_retiring() {
+    let (pool, _rng) = make_pool().await;
+    let (conn_id, _rx) = pool.registry.register().await;
+    let _live_rx = insert_writer(
+        &pool,
+        40,
+        2,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 2, 40)), 443),
+        true,
+    )
+    .await;
+
+    let mut reservation = pool
+        .registry
+        .try_reserve_writer_replacement(40)
+        .await
+        .expect("idle writer must be reservable");
+    let mut registration = pool.registry.prepare_writer_registration().await;
+    assert!(registration.prepare_replacement_commit(&reservation));
+    drop(registration);
+    reservation.mark_committed();
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        pool.send_proxy_req(
+            conn_id,
+            2,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 30004),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 9443),
+            b"retiring",
+            0,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("send_proxy_req must not spin indefinitely when all writers are retiring")
+    .expect_err("send_proxy_req must fail when no writer accepts new binding");
+    assert!(
+        err.to_string().contains("accepted new binding"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn send_proxy_req_fails_bounded_on_blocking_fallback_timeout() {
+    let (pool, _rng) = make_pool().await;
+    let (conn_id, _rx) = pool.registry.register().await;
+    let _live_rx = insert_writer(
+        &pool,
+        41,
+        2,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 2, 41)), 443),
+        true,
+    )
+    .await;
+
+    let tx = {
+        let writers = pool.writers.read().await;
+        writers
+            .iter()
+            .find(|writer| writer.id == 41)
+            .expect("test writer must exist")
+            .tx
+            .clone()
+    };
+    for _ in 0..8 {
+        tx.try_send(WriterCommand::Close)
+            .expect("test writer channel must accept preload");
+    }
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(2),
+        pool.send_proxy_req(
+            conn_id,
+            2,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10)), 30005),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 9443),
+            b"fullchan",
+            0,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("send_proxy_req must not loop indefinitely on blocking fallback timeout")
+    .expect_err("send_proxy_req must return timeout error when writer channel stays full");
+    assert!(
+        err.to_string().contains("blocking send timeout"),
+        "unexpected error: {err}"
+    );
+}
