@@ -55,7 +55,13 @@ impl ConnectionIo {
         // Readiness can remain set after a complete frame is drained. Confirm
         // actual input without consuming it before reserving a message budget.
         let mut byte = [0u8; 1];
-        self.stream.peek(&mut byte).await.map(|_| ())
+        if self.stream.peek(&mut byte).await? == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "websocket peer closed",
+            ));
+        }
+        Ok(())
     }
 
     fn enable_websocket(&mut self, buffered: Bytes) {

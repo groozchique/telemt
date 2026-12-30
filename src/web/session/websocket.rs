@@ -217,10 +217,15 @@ impl WebSession {
                     && state.websocket_lane_reservations.get(&lane_id) != Some(&reservation.claim))
                 || (reservation.phase == WebSocketLaneReservationPhase::StreamOwned
                     && reservation.stream.is_none_or(|stream| {
-                        state
-                            .streams
-                            .get(&stream.id)
-                            .is_none_or(|current| current.instance != stream.instance)
+                        if let Some(active) = state.streams.get(&stream.id) {
+                            active.instance != stream.instance
+                        } else if let Some(&closing_instance) =
+                            state.closing_streams.get(&stream.id)
+                        {
+                            closing_instance != stream.instance
+                        } else {
+                            !state.closed_streams.contains(&stream.id)
+                        }
                     }))
             {
                 return Err(ManagerError::Closed);

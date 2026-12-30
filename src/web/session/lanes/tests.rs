@@ -357,3 +357,33 @@ fn automatic_lane_does_not_ack_a_missing_lane_without_real_progress() {
     assert!(!session.is_carrier_committed());
     assert!(!session.state.lock().closed);
 }
+
+#[tokio::test]
+async fn late_poll_down_lane_with_nonzero_cursor_after_release_returns_lane_closed() {
+    let (session, manager) = session_with_manager();
+    session.with_state_effects(|state, effects| {
+        state.carrier_lanes.insert(7, CarrierLane::new(7));
+        session.remember_closed_locked(state, effects, 7);
+        session.release_lane_locked(state, effects, 7);
+        state.closing_streams.insert(8, 1);
+    });
+
+    let closed = session.poll_down_lane(7, 3).await.unwrap();
+    assert!(closed.body.is_empty());
+    assert_eq!(closed.next_cursor, 3);
+    assert!(closed.lane_closed);
+    assert!(!session.state.lock().closed);
+
+    let closing = session.poll_down_lane(8, 2).await.unwrap();
+    assert!(closing.body.is_empty());
+    assert_eq!(closing.next_cursor, 2);
+    assert!(closing.lane_closed);
+    assert!(!session.state.lock().closed);
+
+    assert!(matches!(
+        session.poll_down_lane(9, 1).await,
+        Err(ManagerError::Protocol)
+    ));
+    assert!(session.state.lock().closed);
+    manager.shutdown().await;
+}

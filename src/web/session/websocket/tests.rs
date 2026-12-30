@@ -514,3 +514,113 @@ async fn stale_transfer_cannot_remove_current_reservation() {
     runtime.session.close_websocket_lane(replacement);
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn late_client_frame_on_backend_closed_websocket_lane_preserves_tail_downlink() {
+    let runtime = runtime(true);
+    let mut reservation = runtime.session.reserve_websocket_lane(7).unwrap();
+    reservation.bind(1).unwrap();
+    let open = frame::encode(FrameType::Open, 7, &[]);
+    assert_eq!(
+        runtime
+            .session
+            .process_websocket_lane(&mut reservation, 1, &open),
+        Ok(true),
+    );
+    assert_eq!(
+        reservation.phase,
+        WebSocketLaneReservationPhase::StreamOwned
+    );
+
+    let lane_identity = reservation.lane_identity();
+    runtime.session.with_state_effects(|state, effects| {
+        state.streams.remove(&7);
+        state.closing_streams.remove(&7);
+        runtime.session.remember_closed_locked(state, effects, 7);
+        assert!(runtime.session.queue_lane_frame_locked(
+            state,
+            effects,
+            FrameType::Data,
+            7,
+            b"tail",
+            false,
+        ));
+        assert!(
+            runtime
+                .session
+                .queue_control_locked(state, effects, FrameType::Close, 7, &[],)
+        );
+    });
+
+    let late_window = frame::encode(FrameType::Window, 7, &frame::window_payload(64));
+    assert_eq!(
+        runtime
+            .session
+            .process_websocket_lane(&mut reservation, 2, &late_window),
+        Ok(false),
+    );
+    let late_data = frame::encode(FrameType::Data, 7, b"late");
+    assert_eq!(
+        runtime
+            .session
+            .process_websocket_lane(&mut reservation, 3, &late_data),
+        Ok(false),
+    );
+    assert_eq!(
+        runtime
+            .session
+            .process_websocket_lane(&mut reservation, 4, &open),
+        Err(ManagerError::Protocol),
+    );
+
+    let polled = runtime
+        .session
+        .poll_down_websocket_lane(lane_identity, 0)
+        .await
+        .unwrap();
+    let frames = frame::parse_all(&polled.body, &runtime.session.limits).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].frame_type, FrameType::Data);
+    assert_eq!(frames[0].stream_id, 7);
+    assert_eq!(frames[0].payload, b"tail");
+    assert_eq!(frames[1].frame_type, FrameType::Close);
+    assert_eq!(frames[1].stream_id, 7);
+    assert!(frames[1].payload.is_empty());
+
+    drop(polled);
+    runtime.session.close_websocket_lane(reservation);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn opening_batch_with_close_transfers_websocket_lane_without_error() {
+    let runtime = runtime(true);
+    let mut reservation = runtime.session.reserve_websocket_lane(1).unwrap();
+    reservation.bind(1).unwrap();
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&frame::encode(FrameType::Open, 1, &[]));
+    batch.extend_from_slice(&frame::encode(FrameType::Close, 1, &[]));
+
+    assert_eq!(
+        runtime
+            .session
+            .process_websocket_lane(&mut reservation, 1, &batch),
+        Ok(true),
+    );
+    assert_eq!(
+        reservation.phase,
+        WebSocketLaneReservationPhase::StreamOwned
+    );
+    assert!(reservation.stream.is_some());
+    assert!(
+        !runtime
+            .session
+            .state
+            .lock()
+            .websocket_lane_reservations
+            .contains_key(&1)
+    );
+
+    runtime.session.close_websocket_lane(reservation);
+    runtime.shutdown().await;
+}

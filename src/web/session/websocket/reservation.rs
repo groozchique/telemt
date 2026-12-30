@@ -132,15 +132,19 @@ impl WebSocketLaneReservation {
             return Err(ManagerError::Closed);
         }
         let mut state = self.session.state.lock();
+        let stream_matches = if let Some(current) = state.streams.get(&stream.id) {
+            current.instance == stream.instance
+        } else if let Some(&closing_instance) = state.closing_streams.get(&stream.id) {
+            closing_instance == stream.instance
+        } else {
+            state.closed_streams.contains(&stream.id)
+        };
         if self.session.cancel.is_cancelled()
             || state
                 .carrier_lanes
                 .get(&self.claim.lane.lane_id)
                 .is_none_or(|lane| lane.instance != self.claim.lane.instance)
-            || state
-                .streams
-                .get(&stream.id)
-                .is_none_or(|current| current.instance != stream.instance)
+            || !stream_matches
             || state
                 .websocket_lane_reservations
                 .get(&self.claim.lane.lane_id)

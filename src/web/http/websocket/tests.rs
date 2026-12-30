@@ -533,3 +533,18 @@ async fn failed_automatic_multiplex_socket_remains_supersedable() {
 
     live.shutdown().await;
 }
+
+#[tokio::test]
+async fn connection_io_readable_returns_unexpected_eof_on_peer_close() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TcpStream::connect(addr).await.unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = semaphore.acquire_owned().await.unwrap();
+    let io = ConnectionIo::new(server, permit);
+    drop(client);
+
+    let err = io.readable().await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}

@@ -27,15 +27,16 @@ impl WebSession {
             if state.carrier_lanes.contains_key(&lane_id) {
                 return Ok(true);
             }
+            if lane_id != 0
+                && (state.closed_streams.contains(&lane_id)
+                    || state.closing_streams.contains_key(&lane_id))
+            {
+                return Ok(true);
+            }
             if cursor != 0 || lane_id == 0 {
                 drop(state);
                 self.close(SessionCloseReason::Protocol);
                 return Err(ManagerError::Protocol);
-            }
-            if state.closed_streams.contains(&lane_id)
-                || state.closing_streams.contains_key(&lane_id)
-            {
-                return Ok(true);
             }
             if state.lane_open_waits >= self.limits.max_lane_open_waits_per_session {
                 return Err(ManagerError::Limit);
