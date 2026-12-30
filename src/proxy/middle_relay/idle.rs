@@ -64,12 +64,21 @@ pub(super) fn clear_relay_idle_candidate_in(shared: &ProxySharedState, conn_id: 
     }
 }
 
+pub(super) const RELAY_PRESSURE_EVICTION_ERROR: &str =
+    "middle-relay session evicted under pressure (idle-candidate)";
+
 pub(super) fn note_relay_pressure_event_in(shared: &ProxySharedState) {
-    shared
+    let next = shared
         .middle_relay
         .relay_idle_registry
         .pressure_event_seq
-        .fetch_add(1, Ordering::Relaxed);
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    shared.middle_relay.relay_pressure_tx.send_replace(next);
+}
+
+pub(super) fn subscribe_relay_pressure_in(shared: &ProxySharedState) -> watch::Receiver<u64> {
+    shared.middle_relay.relay_pressure_tx.subscribe()
 }
 
 pub(crate) fn note_global_relay_pressure(shared: &ProxySharedState) {
@@ -233,6 +242,7 @@ pub(in crate::proxy::middle_relay) struct RelayClientIdleState {
     pub(in crate::proxy::middle_relay) last_client_frame_at: Instant,
     pub(in crate::proxy::middle_relay) soft_idle_marked: bool,
     pub(in crate::proxy::middle_relay) tiny_frame_debt: u32,
+    pub(in crate::proxy::middle_relay) seen_pressure_seq: u64,
 }
 
 impl RelayClientIdleState {
@@ -241,6 +251,7 @@ impl RelayClientIdleState {
             last_client_frame_at: now,
             soft_idle_marked: false,
             tiny_frame_debt: 0,
+            seen_pressure_seq: 0,
         }
     }
 
@@ -289,6 +300,7 @@ pub(crate) fn clear_relay_idle_pressure_state_for_testing_in_shared(shared: &Pro
         .middle_relay
         .relay_idle_mark_seq
         .store(0, Ordering::Relaxed);
+    shared.middle_relay.relay_pressure_tx.send_replace(0);
 }
 
 #[cfg(test)]
@@ -332,4 +344,8 @@ pub(crate) fn set_relay_pressure_state_for_testing(
     registry
         .pressure_consumed_seq
         .store(pressure_consumed_seq, Ordering::Relaxed);
+    shared
+        .middle_relay
+        .relay_pressure_tx
+        .send_replace(pressure_event_seq);
 }

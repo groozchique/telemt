@@ -2,6 +2,19 @@ use bytes::BytesMut;
 
 use super::*;
 
+const MAX_INITIAL_FRAME_ALLOC: usize = 64 * 1024;
+const MIN_FRAME_READ_SPARE: usize = 4 * 1024;
+
+fn relay_pressure_eviction_error(forensics: &RelayForensicsState) -> ProxyError {
+    info!(
+        conn_id = forensics.conn_id,
+        trace_id = format_args!("0x{:016x}", forensics.trace_id),
+        user = %forensics.user,
+        "Middle-relay pressure eviction for idle-candidate session"
+    );
+    ProxyError::Proxy(RELAY_PRESSURE_EVICTION_ERROR.to_string())
+}
+
 fn compute_hard_deadline(
     idle_policy: &RelayClientIdlePolicy,
     idle_state: &RelayClientIdleState,
@@ -150,6 +163,8 @@ where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let mut filled = 0usize;
+    let mut pressure_rx: Option<watch::Receiver<u64>> = None;
+    let mut pressure_watch_open = true;
     while filled < buf.len() {
         let timeout_window = next_idle_read_timeout(
             idle_policy,
@@ -162,7 +177,49 @@ where
             read_label,
         );
 
-        match timeout(timeout_window, client_reader.read(&mut buf[filled..])).await {
+        let read_res = if idle_policy.enabled && idle_state.soft_idle_marked {
+            let rx = pressure_rx.get_or_insert_with(|| subscribe_relay_pressure_in(shared));
+            if maybe_evict_idle_candidate_on_pressure_in(
+                shared,
+                forensics.conn_id,
+                &mut idle_state.seen_pressure_seq,
+                stats,
+            ) {
+                idle_state.soft_idle_marked = false;
+                return Err(relay_pressure_eviction_error(forensics));
+            }
+            let sleep = tokio::time::sleep(timeout_window);
+            tokio::pin!(sleep);
+            tokio::select! {
+                res = client_reader.read(&mut buf[filled..]) => Ok(res),
+                _ = &mut sleep => Err(()),
+                changed = rx.changed(), if pressure_watch_open => {
+                    match changed {
+                        Ok(()) => {
+                            if maybe_evict_idle_candidate_on_pressure_in(
+                                shared,
+                                forensics.conn_id,
+                                &mut idle_state.seen_pressure_seq,
+                                stats,
+                            ) {
+                                idle_state.soft_idle_marked = false;
+                                return Err(relay_pressure_eviction_error(forensics));
+                            }
+                        }
+                        Err(_) => {
+                            pressure_watch_open = false;
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            timeout(timeout_window, client_reader.read(&mut buf[filled..]))
+                .await
+                .map_err(|_| ())
+        };
+
+        match read_res {
             Ok(Ok(0)) => {
                 return Err(ProxyError::Io(std::io::Error::from(
                     std::io::ErrorKind::UnexpectedEof,
@@ -172,7 +229,7 @@ where
                 filled = filled.saturating_add(n);
             }
             Ok(Err(e)) => return Err(ProxyError::Io(e)),
-            Err(_) => {
+            Err(()) => {
                 handle_idle_read_timeout(
                     idle_policy,
                     idle_state,
@@ -207,6 +264,8 @@ async fn read_exact_buf_with_policy<R>(
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
+    let mut pressure_rx: Option<watch::Receiver<u64>> = None;
+    let mut pressure_watch_open = true;
     while buf.len() < target_len {
         let timeout_window = next_idle_read_timeout(
             idle_policy,
@@ -219,9 +278,56 @@ where
             read_label,
         );
         let remaining = target_len - buf.len();
-        let mut limited = (&mut *client_reader).take(remaining as u64);
+        let spare = buf.capacity().saturating_sub(buf.len());
+        if spare < remaining.min(MIN_FRAME_READ_SPARE) {
+            buf.reserve(remaining.min(MAX_INITIAL_FRAME_ALLOC));
+        }
 
-        match timeout(timeout_window, limited.read_buf(buf)).await {
+        let read_res = if idle_policy.enabled && idle_state.soft_idle_marked {
+            let rx = pressure_rx.get_or_insert_with(|| subscribe_relay_pressure_in(shared));
+            if maybe_evict_idle_candidate_on_pressure_in(
+                shared,
+                forensics.conn_id,
+                &mut idle_state.seen_pressure_seq,
+                stats,
+            ) {
+                idle_state.soft_idle_marked = false;
+                return Err(relay_pressure_eviction_error(forensics));
+            }
+            let sleep = tokio::time::sleep(timeout_window);
+            tokio::pin!(sleep);
+            let mut limited = (&mut *client_reader).take(remaining as u64);
+            tokio::select! {
+                res = limited.read_buf(buf) => Ok(res),
+                _ = &mut sleep => Err(()),
+                changed = rx.changed(), if pressure_watch_open => {
+                    match changed {
+                        Ok(()) => {
+                            if maybe_evict_idle_candidate_on_pressure_in(
+                                shared,
+                                forensics.conn_id,
+                                &mut idle_state.seen_pressure_seq,
+                                stats,
+                            ) {
+                                idle_state.soft_idle_marked = false;
+                                return Err(relay_pressure_eviction_error(forensics));
+                            }
+                        }
+                        Err(_) => {
+                            pressure_watch_open = false;
+                        }
+                    }
+                    continue;
+                }
+            }
+        } else {
+            let mut limited = (&mut *client_reader).take(remaining as u64);
+            timeout(timeout_window, limited.read_buf(buf))
+                .await
+                .map_err(|_| ())
+        };
+
+        match read_res {
             Ok(Ok(0)) => {
                 return Err(ProxyError::Io(std::io::Error::from(
                     std::io::ErrorKind::UnexpectedEof,
@@ -229,7 +335,7 @@ where
             }
             Ok(Ok(_)) => {}
             Ok(Err(e)) => return Err(ProxyError::Io(e)),
-            Err(_) => {
+            Err(()) => {
                 handle_idle_read_timeout(
                     idle_policy,
                     idle_state,
@@ -424,11 +530,14 @@ where
             len
         };
 
-        let mut payload = buffer_pool.acquire_sized(len);
+        let mut payload = if len > MAX_INITIAL_FRAME_ALLOC {
+            // Keep oversized frames unpooled and grow incrementally in
+            // `read_exact_buf_with_policy` as bytes actually arrive.
+            buffer_pool.acquire_sized(0)
+        } else {
+            buffer_pool.acquire_sized(len)
+        };
         debug_assert!(payload.is_empty());
-        if payload.capacity() < len {
-            payload.reserve(len);
-        }
         read_exact_buf_with_policy(
             client_reader,
             &mut payload,
@@ -795,5 +904,158 @@ mod tests {
             Err(ProxyError::Proxy(ref msg)) if msg.contains("alignment")
         ));
         assert_eq!(stats.get_relay_protocol_desync_close_total(), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_16mib_header_eof_does_not_preallocate_full_frame() {
+        const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
+        let key = [0x44u8; 32];
+        let buffer_pool = Arc::new(BufferPool::with_config(64 * 1024, 16));
+        let stats = Stats::new();
+        let shared = ProxySharedState::new();
+        let now = Instant::now();
+        let forensics = make_forensics(81, now);
+        let idle_policy = RelayClientIdlePolicy::disabled(Duration::from_secs(2));
+        let last_downstream = AtomicU64::new(0);
+
+        // Direct check on `read_exact_buf_with_policy` with partial bytes + EOF
+        // proves buffer capacity stays bounded at <= 128 KiB.
+        {
+            let (reader, mut writer) = duplex(4096);
+            let mut crypto_reader = CryptoReader::new(reader, AesCtr::new(&key, 0));
+            let mut enc = AesCtr::new(&key, 0);
+            writer
+                .write_all(&enc.encrypt(&[0x5Au8; 512]))
+                .await
+                .unwrap();
+            drop(writer);
+
+            let mut idle_state = RelayClientIdleState::new(now);
+            let mut payload = buffer_pool.acquire_sized(0);
+            let res = read_exact_buf_with_policy(
+                &mut crypto_reader,
+                &mut payload,
+                SIXTEEN_MIB,
+                &idle_policy,
+                &mut idle_state,
+                &last_downstream,
+                now,
+                &forensics,
+                &stats,
+                shared.as_ref(),
+                "payload",
+            )
+            .await;
+            assert!(
+                matches!(res, Err(ProxyError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+            assert!(
+                payload.capacity() <= 128 * 1024,
+                "16 MiB partial/EOF frame must not pre-allocate full size, got {} bytes",
+                payload.capacity()
+            );
+        }
+
+        // End-to-end check on `read_client_payload` with 16 MiB header + EOF.
+        {
+            let (reader, mut writer) = duplex(1024);
+            let mut crypto_reader = CryptoReader::new(reader, AesCtr::new(&key, 0));
+            let mut enc = AesCtr::new(&key, 0);
+            let header = (SIXTEEN_MIB as u32).to_le_bytes();
+            writer.write_all(&enc.encrypt(&header)).await.unwrap();
+            drop(writer);
+
+            let mut frame_counter = 0u64;
+            let res = read_client_payload(
+                &mut crypto_reader,
+                ProtoTag::Intermediate,
+                SIXTEEN_MIB,
+                Duration::from_secs(2),
+                &buffer_pool,
+                &forensics,
+                &mut frame_counter,
+                &stats,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(ProxyError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+            assert_eq!(buffer_pool.stats().replaced_nonstandard, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn soft_idle_session_evicts_promptly_on_pressure_before_hard_deadline() {
+        let (reader, _writer) = duplex(1024);
+        let key = [0x55u8; 32];
+        let mut crypto_reader = CryptoReader::new(reader, AesCtr::new(&key, 0));
+
+        let shared = ProxySharedState::new();
+        clear_relay_idle_pressure_state_for_testing_in_shared(shared.as_ref());
+        let stats = Stats::new();
+        let buffer_pool = Arc::new(BufferPool::new());
+        let now = Instant::now();
+        let conn_id = 82u64;
+        let forensics = make_forensics(conn_id, now);
+        let idle_policy = RelayClientIdlePolicy {
+            enabled: true,
+            soft_idle: Duration::from_millis(30),
+            hard_idle: Duration::from_secs(60),
+            grace_after_downstream_activity: Duration::ZERO,
+            legacy_frame_read_timeout: Duration::from_secs(60),
+        };
+        let mut idle_state = RelayClientIdleState::new(now);
+        let last_downstream = AtomicU64::new(0);
+        let mut frame_counter = 0u64;
+
+        let shared_for_pressure = Arc::clone(&shared);
+        let pressure_task = tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if oldest_relay_idle_candidate_for_testing(shared_for_pressure.as_ref())
+                    == Some(conn_id)
+                {
+                    note_relay_pressure_event_in(shared_for_pressure.as_ref());
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("session was not marked as soft-idle candidate in time");
+        });
+
+        let started = Instant::now();
+        let res = read_client_payload_with_idle_policy_in(
+            &mut crypto_reader,
+            ProtoTag::Intermediate,
+            64 * 1024,
+            &buffer_pool,
+            &forensics,
+            &mut frame_counter,
+            &stats,
+            shared.as_ref(),
+            &idle_policy,
+            &mut idle_state,
+            &last_downstream,
+            now,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        pressure_task.await.unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "pressure eviction must wake promptly before 60s hard_deadline, took {elapsed:?}"
+        );
+        assert!(
+            matches!(res, Err(ProxyError::Proxy(ref msg)) if msg == RELAY_PRESSURE_EVICTION_ERROR),
+            "expected pressure eviction error, got err={:?}",
+            res.err()
+        );
+        assert_eq!(stats.get_relay_pressure_evict_total(), 1);
+        assert_eq!(
+            oldest_relay_idle_candidate_for_testing(shared.as_ref()),
+            None
+        );
+        assert!(!idle_state.soft_idle_marked);
     }
 }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::warn;
 
 use crate::proxy::direct_buffer_budget::DirectBufferBudget;
@@ -130,13 +130,12 @@ pub(crate) struct HandshakeSharedState {
 }
 
 pub(crate) struct MiddleRelaySharedState {
-    pub(crate) desync_dedup: DashMap<u64, Instant>,
-    pub(crate) desync_dedup_previous: DashMap<u64, Instant>,
     pub(crate) desync_hasher: RandomState,
     pub(crate) desync_full_cache_last_emit_at: Mutex<Option<Instant>>,
     pub(crate) desync_dedup_rotation_state: Mutex<DesyncDedupRotationState>,
     pub(crate) relay_idle_registry: RelayIdleCandidateRegistry,
     pub(crate) relay_idle_mark_seq: AtomicU64,
+    pub(crate) relay_pressure_tx: watch::Sender<u64>,
 }
 
 pub(crate) struct ProxySharedState {
@@ -228,13 +227,12 @@ impl ProxySharedState {
                 pending_handshakes_observed_total: AtomicU64::new(0),
             },
             middle_relay: MiddleRelaySharedState {
-                desync_dedup: DashMap::new(),
-                desync_dedup_previous: DashMap::new(),
                 desync_hasher: RandomState::new(),
                 desync_full_cache_last_emit_at: Mutex::new(None),
                 desync_dedup_rotation_state: Mutex::new(DesyncDedupRotationState::default()),
                 relay_idle_registry: RelayIdleCandidateRegistry::default(),
                 relay_idle_mark_seq: AtomicU64::new(0),
+                relay_pressure_tx: watch::channel(0).0,
             },
             traffic_limiter,
             direct_buffer_budget,

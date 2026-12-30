@@ -1,8 +1,22 @@
+use std::collections::HashMap;
+
 use super::*;
 
 #[derive(Default)]
 pub(crate) struct DesyncDedupRotationState {
     current_started_at: Option<Instant>,
+    current: HashMap<u64, Instant>,
+    previous: HashMap<u64, Instant>,
+}
+
+fn rotate_desync_dedup_locked(
+    state: &mut DesyncDedupRotationState,
+    now: Instant,
+) -> HashMap<u64, Instant> {
+    let old_current = std::mem::take(&mut state.current);
+    let old_previous = std::mem::replace(&mut state.previous, old_current);
+    state.current_started_at = Some(now);
+    old_previous
 }
 
 pub(in crate::proxy::middle_relay) struct RelayForensicsState {
@@ -47,72 +61,76 @@ fn should_emit_full_desync_in(
         return true;
     }
 
-    let dedup_current = &shared.middle_relay.desync_dedup;
-    let dedup_previous = &shared.middle_relay.desync_dedup_previous;
     let rotation_state = &shared.middle_relay.desync_dedup_rotation_state;
+    let mut dropped_maps: [Option<HashMap<u64, Instant>>; 2] = [None, None];
 
-    let mut state = match rotation_state.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            *guard = DesyncDedupRotationState::default();
-            rotation_state.clear_poison();
-            guard
+    let (emit, full_cache_check) = {
+        let mut state = match rotation_state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = DesyncDedupRotationState::default();
+                rotation_state.clear_poison();
+                guard
+            }
+        };
+
+        let rotate_now = match state.current_started_at {
+            Some(current_started_at) => match now.checked_duration_since(current_started_at) {
+                Some(elapsed) => elapsed >= DESYNC_DEDUP_WINDOW,
+                None => true,
+            },
+            None => true,
+        };
+        if rotate_now {
+            dropped_maps[0] = Some(rotate_desync_dedup_locked(&mut state, now));
+        }
+
+        if let Some(seen_at) = state.current.get(&key).copied() {
+            let within_window = match now.checked_duration_since(seen_at) {
+                Some(elapsed) => elapsed < DESYNC_DEDUP_WINDOW,
+                None => true,
+            };
+            if within_window {
+                (false, false)
+            } else {
+                state.current.insert(key, now);
+                (true, false)
+            }
+        } else {
+            let mut suppressed = false;
+            if let Some(seen_at) = state.previous.get(&key).copied() {
+                let within_window = match now.checked_duration_since(seen_at) {
+                    Some(elapsed) => elapsed < DESYNC_DEDUP_WINDOW,
+                    None => true,
+                };
+                if within_window {
+                    state.current.insert(key, seen_at);
+                    suppressed = true;
+                } else {
+                    state.previous.remove(&key);
+                }
+            }
+
+            if suppressed {
+                (false, false)
+            } else if state.current.len() >= DESYNC_DEDUP_MAX_ENTRIES {
+                dropped_maps[1] = Some(rotate_desync_dedup_locked(&mut state, now));
+                state.current.insert(key, now);
+                (false, true)
+            } else {
+                state.current.insert(key, now);
+                (true, false)
+            }
         }
     };
 
-    let rotate_now = match state.current_started_at {
-        Some(current_started_at) => match now.checked_duration_since(current_started_at) {
-            Some(elapsed) => elapsed >= DESYNC_DEDUP_WINDOW,
-            None => true,
-        },
-        None => true,
-    };
-    if rotate_now {
-        dedup_previous.clear();
-        for entry in dedup_current.iter() {
-            dedup_previous.insert(*entry.key(), *entry.value());
-        }
-        dedup_current.clear();
-        state.current_started_at = Some(now);
-    }
+    drop(dropped_maps);
 
-    if let Some(seen_at) = dedup_current.get(&key).map(|entry| *entry.value()) {
-        let within_window = match now.checked_duration_since(seen_at) {
-            Some(elapsed) => elapsed < DESYNC_DEDUP_WINDOW,
-            None => true,
-        };
-        if within_window {
-            return false;
-        }
-        dedup_current.insert(key, now);
-        return true;
-    }
-
-    if let Some(seen_at) = dedup_previous.get(&key).map(|entry| *entry.value()) {
-        let within_window = match now.checked_duration_since(seen_at) {
-            Some(elapsed) => elapsed < DESYNC_DEDUP_WINDOW,
-            None => true,
-        };
-        if within_window {
-            dedup_current.insert(key, seen_at);
-            return false;
-        }
-        dedup_previous.remove(&key);
-    }
-
-    if dedup_current.len() >= DESYNC_DEDUP_MAX_ENTRIES {
-        dedup_previous.clear();
-        for entry in dedup_current.iter() {
-            dedup_previous.insert(*entry.key(), *entry.value());
-        }
-        dedup_current.clear();
-        state.current_started_at = Some(now);
-        dedup_current.insert(key, now);
+    if full_cache_check {
         should_emit_full_desync_full_cache_in(shared, now)
     } else {
-        dedup_current.insert(key, now);
-        true
+        emit
     }
 }
 
@@ -276,99 +294,16 @@ pub(crate) fn should_emit_full_desync_for_testing(
     all_full: bool,
     now: Instant,
 ) -> bool {
-    if all_full {
-        return true;
-    }
-
-    let dedup_current = &shared.middle_relay.desync_dedup;
-    let dedup_previous = &shared.middle_relay.desync_dedup_previous;
-
-    let Ok(mut state) = shared.middle_relay.desync_dedup_rotation_state.lock() else {
-        return false;
-    };
-
-    let rotate_now = match state.current_started_at {
-        Some(current_started_at) => match now.checked_duration_since(current_started_at) {
-            Some(elapsed) => elapsed >= DESYNC_DEDUP_WINDOW,
-            None => true,
-        },
-        None => true,
-    };
-    if rotate_now {
-        dedup_previous.clear();
-        for entry in dedup_current.iter() {
-            dedup_previous.insert(*entry.key(), *entry.value());
-        }
-        dedup_current.clear();
-        state.current_started_at = Some(now);
-    }
-
-    if let Some(seen_at) = dedup_current.get(&key).map(|entry| *entry.value()) {
-        let within_window = match now.checked_duration_since(seen_at) {
-            Some(elapsed) => elapsed < DESYNC_DEDUP_WINDOW,
-            None => true,
-        };
-        if within_window {
-            return false;
-        }
-        dedup_current.insert(key, now);
-        return true;
-    }
-
-    if let Some(seen_at) = dedup_previous.get(&key).map(|entry| *entry.value()) {
-        let within_window = match now.checked_duration_since(seen_at) {
-            Some(elapsed) => elapsed < DESYNC_DEDUP_WINDOW,
-            None => true,
-        };
-        if within_window {
-            dedup_current.insert(key, seen_at);
-            return false;
-        }
-        dedup_previous.remove(&key);
-    }
-
-    if dedup_current.len() >= DESYNC_DEDUP_MAX_ENTRIES {
-        dedup_previous.clear();
-        for entry in dedup_current.iter() {
-            dedup_previous.insert(*entry.key(), *entry.value());
-        }
-        dedup_current.clear();
-        state.current_started_at = Some(now);
-        dedup_current.insert(key, now);
-        let Ok(mut last_emit_at) = shared.middle_relay.desync_full_cache_last_emit_at.lock() else {
-            return false;
-        };
-        return match *last_emit_at {
-            None => {
-                *last_emit_at = Some(now);
-                true
-            }
-            Some(last) => {
-                let Some(elapsed) = now.checked_duration_since(last) else {
-                    *last_emit_at = Some(now);
-                    return true;
-                };
-                if elapsed >= DESYNC_FULL_CACHE_EMIT_MIN_INTERVAL {
-                    *last_emit_at = Some(now);
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-    }
-
-    dedup_current.insert(key, now);
-    true
+    should_emit_full_desync_in(shared, key, all_full, now)
 }
 
 #[cfg(test)]
 pub(crate) fn clear_desync_dedup_for_testing_in_shared(shared: &ProxySharedState) {
-    shared.middle_relay.desync_dedup.clear();
-    shared.middle_relay.desync_dedup_previous.clear();
+    let mut dropped = None;
     if let Ok(mut rotation_state) = shared.middle_relay.desync_dedup_rotation_state.lock() {
-        *rotation_state = DesyncDedupRotationState::default();
+        dropped = Some(std::mem::take(&mut *rotation_state));
     }
+    drop(dropped);
     if let Ok(mut last_emit_at) = shared.middle_relay.desync_full_cache_last_emit_at.lock() {
         *last_emit_at = None;
     }
@@ -376,21 +311,29 @@ pub(crate) fn clear_desync_dedup_for_testing_in_shared(shared: &ProxySharedState
 
 #[cfg(test)]
 pub(crate) fn desync_dedup_len_for_testing(shared: &ProxySharedState) -> usize {
-    shared.middle_relay.desync_dedup.len()
+    shared
+        .middle_relay
+        .desync_dedup_rotation_state
+        .lock()
+        .map(|state| state.current.len())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 pub(crate) fn desync_dedup_insert_for_testing(shared: &ProxySharedState, key: u64, at: Instant) {
-    shared.middle_relay.desync_dedup.insert(key, at);
+    if let Ok(mut state) = shared.middle_relay.desync_dedup_rotation_state.lock() {
+        state.current.insert(key, at);
+    }
 }
 
 #[cfg(test)]
 pub(crate) fn desync_dedup_get_for_testing(shared: &ProxySharedState, key: u64) -> Option<Instant> {
     shared
         .middle_relay
-        .desync_dedup
-        .get(&key)
-        .map(|entry| *entry.value())
+        .desync_dedup_rotation_state
+        .lock()
+        .ok()
+        .and_then(|state| state.current.get(&key).copied())
 }
 
 #[cfg(test)]
@@ -399,8 +342,47 @@ pub(crate) fn desync_dedup_keys_for_testing(
 ) -> std::collections::HashSet<u64> {
     shared
         .middle_relay
-        .desync_dedup
-        .iter()
-        .map(|entry| *entry.key())
-        .collect()
+        .desync_dedup_rotation_state
+        .lock()
+        .map(|state| state.current.keys().copied().collect())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desync_dedup_window_rotation_swaps_maps_and_preserves_window_suppression() {
+        let shared = ProxySharedState::new();
+        clear_desync_dedup_for_testing_in_shared(shared.as_ref());
+
+        let t0 = Instant::now();
+        let k1 = 0x1111_2222_3333_4444u64;
+        let k2 = 0x5555_6666_7777_8888u64;
+
+        assert!(should_emit_full_desync_in(shared.as_ref(), k1, false, t0));
+        assert!(!should_emit_full_desync_in(
+            shared.as_ref(),
+            k1,
+            false,
+            t0 + Duration::from_secs(1)
+        ));
+
+        let t1 = t0 + DESYNC_DEDUP_WINDOW / 2;
+        assert!(should_emit_full_desync_in(shared.as_ref(), k2, false, t1));
+
+        // Crossing DESYNC_DEDUP_WINDOW rotates current -> previous in O(1):
+        // k2 is still within DESYNC_DEDUP_WINDOW of t1 (suppressed and promoted),
+        // while k1 is past DESYNC_DEDUP_WINDOW of t0 (emitted again).
+        let t2 = t0 + DESYNC_DEDUP_WINDOW + Duration::from_secs(1);
+        assert!(!should_emit_full_desync_in(shared.as_ref(), k2, false, t2));
+        assert_eq!(desync_dedup_get_for_testing(shared.as_ref(), k2), Some(t1));
+        assert!(should_emit_full_desync_in(shared.as_ref(), k1, false, t2));
+        assert!(!should_emit_full_desync_in(shared.as_ref(), k2, false, t2));
+
+        // Once k2 ages past DESYNC_DEDUP_WINDOW from t1, it emits again.
+        let t3 = t1 + DESYNC_DEDUP_WINDOW + Duration::from_secs(1);
+        assert!(should_emit_full_desync_in(shared.as_ref(), k2, false, t3));
+    }
 }

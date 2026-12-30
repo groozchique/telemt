@@ -276,6 +276,7 @@ where
     }
     let session_started_at = forensics.started_at;
     let mut relay_idle_state = RelayClientIdleState::new(session_started_at);
+    relay_idle_state.seen_pressure_seq = relay_pressure_event_seq_in(shared.as_ref());
     let last_downstream_activity_ms = Arc::new(AtomicU64::new(0));
 
     let c2me_send_timeout = match config.general.me_c2me_send_timeout_ms {
@@ -333,7 +334,6 @@ where
     let mut client_closed = false;
     let mut frame_counter: u64 = 0;
     let mut route_watch_open = true;
-    let mut seen_pressure_seq = relay_pressure_event_seq_in(shared.as_ref());
     loop {
         if shared.conntrack_pressure_active() && !pressure_caps_applied {
             relay_idle_policy.apply_pressure_caps(config.server.conntrack_control.profile);
@@ -344,7 +344,7 @@ where
             && maybe_evict_idle_candidate_on_pressure_in(
                 shared.as_ref(),
                 conn_id,
-                &mut seen_pressure_seq,
+                &mut relay_idle_state.seen_pressure_seq,
                 stats.as_ref(),
             )
         {
@@ -356,7 +356,7 @@ where
             );
             let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
             main_result = Err(ProxyError::Proxy(
-                "middle-relay session evicted under pressure (idle-candidate)".to_string(),
+                super::idle::RELAY_PRESSURE_EVICTION_ERROR.to_string(),
             ));
             break;
         }
@@ -568,6 +568,12 @@ where
                 break;
             }
             Err(e) => {
+                if matches!(
+                    &e,
+                    ProxyError::Proxy(msg) if msg == super::idle::RELAY_PRESSURE_EVICTION_ERROR
+                ) {
+                    let _ = me_pool.send_close_cached(conn_id, &mut cached_writer).await;
+                }
                 main_result = Err(e);
                 break;
             }

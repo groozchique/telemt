@@ -29,6 +29,9 @@ where
     let mut write_batch = D2cWriteBatch::new();
     let shrink_threshold = d2c_flush_policy.frame_buf_shrink_threshold_bytes;
     let mut idle_reclaim_armed = false;
+    let mut saw_activity_since_arm = false;
+    let idle_reclaim_sleep = tokio::time::sleep(ME_WRITER_IDLE_BUFFER_RECLAIM_DELAY);
+    tokio::pin!(idle_reclaim_sleep);
     let mut d2c_octets_batch = SessionOctetsBatch::new(
         stats_clone.as_ref(),
         user_stats_me_writer.as_ref(),
@@ -450,11 +453,29 @@ where
                     ME_D2C_FRAME_BUF_SHRINK_HYSTERESIS_FACTOR,
                     stats_clone.as_ref(),
                 );
-                idle_reclaim_armed = write_batch.capacity() > 0
+                let should_arm = write_batch.capacity() > 0
                     || writer.has_retained_buffers()
                     || d2c_octets_batch.has_pending();
+                if should_arm && !idle_reclaim_armed {
+                    idle_reclaim_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + ME_WRITER_IDLE_BUFFER_RECLAIM_DELAY);
+                    idle_reclaim_armed = true;
+                    saw_activity_since_arm = false;
+                } else if should_arm {
+                    saw_activity_since_arm = true;
+                } else {
+                    idle_reclaim_armed = false;
+                    saw_activity_since_arm = false;
+                }
             }
-            _ = tokio::time::sleep(ME_WRITER_IDLE_BUFFER_RECLAIM_DELAY), if idle_reclaim_armed => {
+            _ = &mut idle_reclaim_sleep, if idle_reclaim_armed => {
+                if std::mem::take(&mut saw_activity_since_arm) {
+                    idle_reclaim_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + ME_WRITER_IDLE_BUFFER_RECLAIM_DELAY);
+                    continue;
+                }
                 write_batch.reclaim_idle();
                 writer.reclaim_idle_buffers();
                 d2c_octets_batch.flush();
