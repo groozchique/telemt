@@ -1,4 +1,32 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+const AUTH_PROBE_EVICTION_BATCH_SIZE: usize = 16;
+const AUTH_PROBE_EVICTION_MAX_ROUNDS: usize = 4;
+
+static AUTH_PROBE_EVICTION_SHARD_CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+fn encode_saturation_deadline_ms(epoch: Instant, blocked_until: Instant) -> u64 {
+    let elapsed = blocked_until.saturating_duration_since(epoch);
+    let ms = elapsed.as_nanos().div_ceil(1_000_000) as u64;
+    ms.saturating_add(1)
+}
+
+fn auth_probe_saturation_fast_path_maybe_active(
+    epoch: Instant,
+    until_ms: &AtomicU64,
+    now: Instant,
+) -> bool {
+    let deadline_ms = until_ms.load(Ordering::Acquire);
+    if deadline_ms == 0 {
+        return false;
+    }
+    let Some(elapsed) = now.checked_duration_since(epoch) else {
+        return true;
+    };
+    let now_ms = (elapsed.as_millis() as u64).saturating_add(1);
+    now_ms < deadline_ms
+}
 
 pub(crate) struct AuthProbeState {
     pub(super) fail_streak: u32,
@@ -151,6 +179,14 @@ pub(super) fn auth_probe_saturation_is_throttled_in(
     shared: &ProxySharedState,
     now: Instant,
 ) -> bool {
+    if !auth_probe_saturation_fast_path_maybe_active(
+        shared.handshake.auth_probe_saturation_epoch,
+        &shared.handshake.auth_probe_saturation_until_ms,
+        now,
+    ) {
+        return false;
+    }
+
     let mut guard = shared
         .handshake
         .auth_probe_saturation
@@ -158,11 +194,19 @@ pub(super) fn auth_probe_saturation_is_throttled_in(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let Some(state) = guard.as_mut() else {
+        shared
+            .handshake
+            .auth_probe_saturation_until_ms
+            .store(0, Ordering::Release);
         return false;
     };
 
     if now.duration_since(state.last_seen) > Duration::from_secs(AUTH_PROBE_TRACK_RETENTION_SECS) {
         *guard = None;
+        shared
+            .handshake
+            .auth_probe_saturation_until_ms
+            .store(0, Ordering::Release);
         return false;
     }
 
@@ -180,7 +224,7 @@ pub(super) fn auth_probe_note_saturation_in(shared: &ProxySharedState, now: Inst
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    match guard.as_mut() {
+    let blocked_until = match guard.as_mut() {
         Some(state)
             if now.saturating_duration_since(state.last_seen)
                 <= Duration::from_secs(AUTH_PROBE_SATURATION_STREAK_RESET_SECS) =>
@@ -188,16 +232,23 @@ pub(super) fn auth_probe_note_saturation_in(shared: &ProxySharedState, now: Inst
             state.fail_streak = state.fail_streak.saturating_add(1);
             state.last_seen = now;
             state.blocked_until = now + auth_probe_backoff(state.fail_streak);
+            state.blocked_until
         }
         _ => {
             let fail_streak = AUTH_PROBE_BACKOFF_START_FAILS;
+            let blocked_until = now + auth_probe_backoff(fail_streak);
             *guard = Some(AuthProbeSaturationState {
                 fail_streak,
-                blocked_until: now + auth_probe_backoff(fail_streak),
+                blocked_until,
                 last_seen: now,
             });
+            blocked_until
         }
-    }
+    };
+    shared.handshake.auth_probe_saturation_until_ms.store(
+        encode_saturation_deadline_ms(shared.handshake.auth_probe_saturation_epoch, blocked_until),
+        Ordering::Release,
+    );
 }
 
 pub(super) fn auth_probe_note_expensive_invalid_scan_in(
@@ -264,6 +315,112 @@ pub(super) fn auth_probe_record_failure_with_state_in(
     auth_probe_record_failure_with_state_and_budget_in(shared, state, None, peer_ip, now);
 }
 
+fn evict_auth_probe_bounded(
+    state: &DashMap<IpAddr, AuthProbeState>,
+    slots: Option<&crate::slot_budget::SlotBudget>,
+    now: Instant,
+    batch_limit: usize,
+    use_rotating_shard: bool,
+) -> (usize, usize) {
+    if batch_limit == 0 {
+        return (0, 0);
+    }
+
+    let shards = state.shards();
+    let shard_count = shards.len();
+    if shard_count == 0 {
+        return (0, 0);
+    }
+
+    let start_shard = if use_rotating_shard {
+        AUTH_PROBE_EVICTION_SHARD_CURSOR.fetch_add(1, Ordering::Relaxed) % shard_count
+    } else {
+        0
+    };
+
+    let mut stale_keys = Vec::new();
+    let mut candidates: Vec<(IpAddr, u32, Instant)> = Vec::with_capacity(batch_limit);
+    let mut scanned = 0usize;
+
+    for offset in 0..shard_count {
+        if scanned >= AUTH_PROBE_PRUNE_SCAN_LIMIT {
+            break;
+        }
+        let shard_idx = (start_shard + offset) % shard_count;
+        let shard = shards[shard_idx].read();
+        #[allow(unsafe_code)]
+        // SAFETY: `shard` holds the shard's read lock for the entire duration
+        // of `RawTable::iter` and every `Bucket::as_ref` dereference; the table
+        // is not mutated or dropped until after the loop and `drop(shard)`.
+        let raw_iter = unsafe { shard.iter() };
+        for bucket in raw_iter {
+            scanned += 1;
+            #[allow(unsafe_code)]
+            // SAFETY: `bucket` was yielded by `raw_iter` while `shard` holds
+            // the read guard, so the entry reference is valid and immutable.
+            let (ip, shared_entry) = unsafe { bucket.as_ref() };
+            let entry = shared_entry.get();
+            if auth_probe_state_expired(entry, now) {
+                stale_keys.push(*ip);
+            } else {
+                let cand = (*ip, entry.fail_streak, entry.last_seen);
+                if candidates.len() < batch_limit {
+                    candidates.push(cand);
+                } else if let Some((worst_idx, worst)) = candidates
+                    .iter()
+                    .enumerate()
+                    .max_by(|(_, a), (_, b)| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
+                    && (cand.1 < worst.1 || (cand.1 == worst.1 && cand.2 < worst.2))
+                {
+                    candidates[worst_idx] = cand;
+                }
+            }
+            if scanned >= AUTH_PROBE_PRUNE_SCAN_LIMIT {
+                break;
+            }
+        }
+        drop(shard);
+    }
+
+    let mut expired_removed = 0usize;
+    for stale_key in stale_keys {
+        if state
+            .remove_if(&stale_key, |_, current| {
+                auth_probe_state_expired(current, now)
+            })
+            .is_some()
+        {
+            expired_removed += 1;
+            if let Some(slots) = slots {
+                slots.release();
+            }
+        }
+    }
+
+    if state.len() < AUTH_PROBE_TRACK_MAX_ENTRIES {
+        return (expired_removed, 0);
+    }
+
+    candidates.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+
+    let mut fresh_evicted = 0usize;
+    for (evict_key, evict_fail_streak, evict_last_seen) in candidates {
+        if state
+            .remove_if(&evict_key, |_, current| {
+                current.fail_streak == evict_fail_streak && current.last_seen == evict_last_seen
+            })
+            .is_some()
+        {
+            fresh_evicted += 1;
+            if let Some(slots) = slots {
+                slots.release();
+            }
+        }
+    }
+
+    (expired_removed, fresh_evicted)
+}
+
 fn auth_probe_record_failure_with_state_and_budget_in(
     shared: &ProxySharedState,
     state: &DashMap<IpAddr, AuthProbeState>,
@@ -296,135 +453,33 @@ fn auth_probe_record_failure_with_state_and_budget_in(
     }
 
     if state.len() >= AUTH_PROBE_TRACK_MAX_ENTRIES {
-        let mut rounds = 0usize;
-        while state.len() >= AUTH_PROBE_TRACK_MAX_ENTRIES {
-            rounds += 1;
-            if rounds > 8 {
-                auth_probe_note_saturation_in(shared, now);
-                let mut eviction_candidate: Option<(IpAddr, u32, Instant)> = None;
-                for entry in state.iter().take(AUTH_PROBE_PRUNE_SCAN_LIMIT) {
-                    let key = *entry.key();
-                    let fail_streak = entry.value().fail_streak;
-                    let last_seen = entry.value().last_seen;
-                    match eviction_candidate {
-                        Some((_, current_fail, current_seen))
-                            if fail_streak > current_fail
-                                || (fail_streak == current_fail && last_seen >= current_seen) => {}
-                        _ => eviction_candidate = Some((key, fail_streak, last_seen)),
-                    }
-                }
-
-                let Some((evict_key, evict_fail_streak, evict_last_seen)) = eviction_candidate
-                else {
-                    return;
-                };
-                if state
-                    .remove_if(&evict_key, |_, current| {
-                        current.fail_streak == evict_fail_streak
-                            && current.last_seen == evict_last_seen
-                    })
-                    .is_some()
-                {
-                    if let Some(slots) = slots {
-                        slots.release();
-                    }
-                    break;
-                }
-                continue;
-            }
-
-            let mut stale_keys = Vec::new();
-            let mut eviction_candidate: Option<(IpAddr, u32, Instant)> = None;
+        for _ in 0..AUTH_PROBE_EVICTION_MAX_ROUNDS {
             let state_len = state.len();
-            let scan_limit = state_len.min(AUTH_PROBE_PRUNE_SCAN_LIMIT);
-
-            if state_len <= AUTH_PROBE_PRUNE_SCAN_LIMIT {
-                for entry in state.iter() {
-                    let key = *entry.key();
-                    let fail_streak = entry.value().fail_streak;
-                    let last_seen = entry.value().last_seen;
-                    match eviction_candidate {
-                        Some((_, current_fail, current_seen))
-                            if fail_streak > current_fail
-                                || (fail_streak == current_fail && last_seen >= current_seen) => {}
-                        _ => eviction_candidate = Some((key, fail_streak, last_seen)),
-                    }
-                    if auth_probe_state_expired(entry.value(), now) {
-                        stale_keys.push(key);
-                    }
-                }
-            } else {
-                let start_offset =
-                    auth_probe_scan_start_offset_in(shared, peer_ip, now, state_len, scan_limit);
-                let mut scanned = 0usize;
-                for entry in state.iter().skip(start_offset) {
-                    let key = *entry.key();
-                    let fail_streak = entry.value().fail_streak;
-                    let last_seen = entry.value().last_seen;
-                    match eviction_candidate {
-                        Some((_, current_fail, current_seen))
-                            if fail_streak > current_fail
-                                || (fail_streak == current_fail && last_seen >= current_seen) => {}
-                        _ => eviction_candidate = Some((key, fail_streak, last_seen)),
-                    }
-                    if auth_probe_state_expired(entry.value(), now) {
-                        stale_keys.push(key);
-                    }
-                    scanned += 1;
-                    if scanned >= scan_limit {
-                        break;
-                    }
-                }
-
-                if scanned < scan_limit {
-                    for entry in state.iter().take(scan_limit - scanned) {
-                        let key = *entry.key();
-                        let fail_streak = entry.value().fail_streak;
-                        let last_seen = entry.value().last_seen;
-                        match eviction_candidate {
-                            Some((_, current_fail, current_seen))
-                                if fail_streak > current_fail
-                                    || (fail_streak == current_fail
-                                        && last_seen >= current_seen) => {}
-                            _ => eviction_candidate = Some((key, fail_streak, last_seen)),
-                        }
-                        if auth_probe_state_expired(entry.value(), now) {
-                            stale_keys.push(key);
-                        }
-                    }
-                }
+            if state_len < AUTH_PROBE_TRACK_MAX_ENTRIES {
+                break;
             }
 
-            for stale_key in stale_keys {
-                if state
-                    .remove_if(&stale_key, |_, current| {
-                        auth_probe_state_expired(current, now)
-                    })
-                    .is_some()
-                    && let Some(slots) = slots
-                {
-                    slots.release();
-                }
+            let (use_rotating_window, batch_limit) = if state_len <= AUTH_PROBE_PRUNE_SCAN_LIMIT {
+                (false, 1)
+            } else {
+                (true, AUTH_PROBE_EVICTION_BATCH_SIZE)
+            };
+
+            let (expired_removed, fresh_evicted) =
+                evict_auth_probe_bounded(state, slots, now, batch_limit, use_rotating_window);
+
+            if fresh_evicted > 0
+                || (expired_removed == 0 && state.len() >= AUTH_PROBE_TRACK_MAX_ENTRIES)
+            {
+                auth_probe_note_saturation_in(shared, now);
             }
 
             if state.len() < AUTH_PROBE_TRACK_MAX_ENTRIES {
                 break;
             }
-
-            let Some((evict_key, evict_fail_streak, evict_last_seen)) = eviction_candidate else {
-                auth_probe_note_saturation_in(shared, now);
-                return;
-            };
-            if state
-                .remove_if(&evict_key, |_, current| {
-                    current.fail_streak == evict_fail_streak && current.last_seen == evict_last_seen
-                })
-                .is_some()
-                && let Some(slots) = slots
-            {
-                slots.release();
+            if expired_removed == 0 && fresh_evicted == 0 {
+                break;
             }
-            auth_probe_note_saturation_in(shared, now);
         }
     }
 
@@ -463,6 +518,37 @@ mod testing;
 #[cfg(test)]
 pub(crate) use testing::*;
 
+#[cfg(test)]
+pub(crate) fn auth_probe_saturation_state_for_testing_in_shared(
+    shared: &ProxySharedState,
+) -> &Mutex<Option<AuthProbeSaturationState>> {
+    shared
+        .handshake
+        .auth_probe_saturation_until_ms
+        .store(u64::MAX, Ordering::Release);
+    testing::auth_probe_saturation_state_for_testing_in_shared(shared)
+}
+
+#[cfg(test)]
+pub(crate) fn auth_probe_saturation_state_lock_for_testing_in_shared(
+    shared: &ProxySharedState,
+) -> std::sync::MutexGuard<'_, Option<AuthProbeSaturationState>> {
+    shared
+        .handshake
+        .auth_probe_saturation_until_ms
+        .store(u64::MAX, Ordering::Release);
+    testing::auth_probe_saturation_state_lock_for_testing_in_shared(shared)
+}
+
+#[cfg(test)]
+pub(crate) fn clear_auth_probe_state_for_testing_in_shared(shared: &ProxySharedState) {
+    testing::clear_auth_probe_state_for_testing_in_shared(shared);
+    shared
+        .handshake
+        .auth_probe_saturation_until_ms
+        .store(0, Ordering::Release);
+}
+
 #[inline]
 pub(super) fn find_matching_tls_domain<'a>(config: &'a ProxyConfig, sni: &str) -> Option<&'a str> {
     config.censorship.matching_tls_domain(sni)
@@ -489,6 +575,7 @@ pub(super) async fn maybe_apply_server_hello_delay(config: &ProxyConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn normalize_auth_probe_ip_unmaps_ipv4_mapped_and_masks_native_ipv6() {
@@ -516,6 +603,183 @@ mod tests {
         assert_ne!(
             normalize_auth_probe_ip(v6_same_a),
             normalize_auth_probe_ip(v6_other)
+        );
+    }
+
+    #[test]
+    fn shard_local_eviction_reclaims_batch_and_advances_cursor() {
+        let shared = ProxySharedState::new();
+        let state: DashMap<IpAddr, AuthProbeState> = DashMap::new();
+        let now = Instant::now();
+        let initial_entries = AUTH_PROBE_PRUNE_SCAN_LIMIT + 512;
+
+        for idx in 0..initial_entries {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                10,
+                40,
+                ((idx >> 8) & 0xff) as u8,
+                (idx & 0xff) as u8,
+            ));
+            state.insert(
+                ip,
+                AuthProbeState {
+                    fail_streak: 1 + (idx % 5) as u32,
+                    blocked_until: now,
+                    last_seen: now + Duration::from_millis(idx as u64),
+                },
+            );
+        }
+
+        let cursor_before = AUTH_PROBE_EVICTION_SHARD_CURSOR.load(Ordering::Relaxed);
+        let newcomer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+        auth_probe_record_failure_with_state_in(shared.as_ref(), &state, newcomer, now);
+        let cursor_after = AUTH_PROBE_EVICTION_SHARD_CURSOR.load(Ordering::Relaxed);
+
+        assert!(state.contains_key(&newcomer));
+        assert!(
+            state.len() < initial_entries,
+            "shard-local batch eviction should reclaim multiple entries from large map (before={initial_entries}, after={})",
+            state.len()
+        );
+        assert_ne!(
+            cursor_before, cursor_after,
+            "shard-local eviction must advance the rotating shard cursor"
+        );
+    }
+
+    #[test]
+    fn shard_indexed_eviction_covers_entire_large_map_beyond_1792() {
+        let state: DashMap<IpAddr, AuthProbeState> = DashMap::new();
+        let now = Instant::now();
+        let expired_time = now - Duration::from_secs(AUTH_PROBE_TRACK_RETENTION_SECS + 5);
+        let total_entries = 3_000usize;
+        let mut expired_ips = Vec::new();
+
+        for idx in 0..total_entries {
+            let ip = IpAddr::V4(Ipv4Addr::new(
+                10,
+                41,
+                ((idx >> 8) & 0xff) as u8,
+                (idx & 0xff) as u8,
+            ));
+            let is_expired = idx % 10 == 0;
+            if is_expired {
+                expired_ips.push(ip);
+            }
+            state.insert(
+                ip,
+                AuthProbeState {
+                    fail_streak: if is_expired { 1 } else { 5 },
+                    blocked_until: now,
+                    last_seen: if is_expired { expired_time } else { now },
+                },
+            );
+        }
+
+        let shard_count = state.shards().len();
+        assert!(shard_count > 0);
+        for _ in 0..shard_count {
+            let _ =
+                evict_auth_probe_bounded(&state, None, now, AUTH_PROBE_EVICTION_BATCH_SIZE, true);
+        }
+
+        let remaining_expired = expired_ips
+            .iter()
+            .filter(|ip| state.contains_key(*ip))
+            .count();
+        assert_eq!(
+            remaining_expired, 0,
+            "rotating shard-indexed eviction must reach and expire entries across all shards of a 3,000-entry map"
+        );
+    }
+
+    #[test]
+    fn saturation_fast_path_atomic_tracks_active_and_expired_windows() {
+        let epoch = Instant::now();
+        let fast_until = AtomicU64::new(0);
+        let now = Instant::now();
+
+        assert!(!auth_probe_saturation_fast_path_maybe_active(
+            epoch,
+            &fast_until,
+            now
+        ));
+
+        let active_deadline = now + Duration::from_millis(50);
+        fast_until.store(
+            encode_saturation_deadline_ms(epoch, active_deadline),
+            Ordering::Release,
+        );
+        assert!(auth_probe_saturation_fast_path_maybe_active(
+            epoch,
+            &fast_until,
+            now
+        ));
+        assert!(!auth_probe_saturation_fast_path_maybe_active(
+            epoch,
+            &fast_until,
+            active_deadline + Duration::from_millis(2)
+        ));
+
+        let shared = ProxySharedState::new();
+        auth_probe_note_saturation_in(shared.as_ref(), now);
+        assert!(
+            shared
+                .handshake
+                .auth_probe_saturation_until_ms
+                .load(Ordering::Acquire)
+                > 0,
+            "auth_probe_note_saturation_in must publish deadline to per-instance lock-free atomic"
+        );
+    }
+
+    #[test]
+    fn saturation_fast_path_isolated_across_shared_state_instances() {
+        let shared_a = ProxySharedState::new();
+        let shared_b = ProxySharedState::new();
+        let now = Instant::now();
+
+        assert!(!auth_probe_saturation_is_throttled_in(
+            shared_a.as_ref(),
+            now
+        ));
+        assert!(!auth_probe_saturation_is_throttled_in(
+            shared_b.as_ref(),
+            now
+        ));
+
+        auth_probe_note_saturation_in(shared_a.as_ref(), now);
+
+        assert!(
+            auth_probe_saturation_is_throttled_in(shared_a.as_ref(), now),
+            "instance A must be throttled after noting saturation"
+        );
+        assert!(
+            !auth_probe_saturation_is_throttled_in(shared_b.as_ref(), now),
+            "instance B must not be throttled by instance A's saturation"
+        );
+        assert_eq!(
+            shared_b
+                .handshake
+                .auth_probe_saturation_until_ms
+                .load(Ordering::Acquire),
+            0,
+            "instance B fast-path atomic must remain untouched by instance A"
+        );
+
+        let after_a_window = now + Duration::from_millis(AUTH_PROBE_BACKOFF_MAX_MS + 50);
+        auth_probe_note_saturation_in(shared_b.as_ref(), now);
+        assert!(
+            auth_probe_saturation_is_throttled_in(shared_b.as_ref(), now),
+            "instance B must be independently throttled"
+        );
+        assert!(
+            !auth_probe_saturation_is_throttled_in(shared_a.as_ref(), after_a_window),
+            "instance A must expire independently without clobbering instance B"
+        );
+        assert!(
+            auth_probe_saturation_is_throttled_in(shared_b.as_ref(), now),
+            "instance B must remain throttled after instance A expires"
         );
     }
 }

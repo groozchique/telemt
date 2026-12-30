@@ -1411,6 +1411,10 @@ async fn tls_overload_budget_limits_candidate_scan_depth() {
             blocked_until: now + Duration::from_millis(200),
             last_seen: now,
         });
+        shared
+            .handshake
+            .auth_probe_saturation_until_ms
+            .store(u64::MAX, std::sync::atomic::Ordering::Release);
     }
 
     let peer: SocketAddr = "198.51.100.213:44326".parse().unwrap();

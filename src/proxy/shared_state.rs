@@ -100,6 +100,8 @@ pub(crate) struct HandshakeSharedState {
     /// Exact capacity authority for the authentication probe registry.
     pub(crate) auth_probe_slots: SlotBudget,
     pub(crate) auth_probe_saturation: Mutex<Option<AuthProbeSaturationState>>,
+    pub(crate) auth_probe_saturation_epoch: Instant,
+    pub(crate) auth_probe_saturation_until_ms: AtomicU64,
     pub(crate) expensive_invalid_scan_burst: Mutex<Option<(Instant, u32)>>,
     pub(crate) auth_probe_eviction_hasher: RandomState,
     pub(crate) invalid_secret_warned: Mutex<HashSet<(String, String)>>,
@@ -195,6 +197,8 @@ impl ProxySharedState {
                     crate::proxy::handshake::AUTH_PROBE_TRACK_MAX_ENTRIES,
                 ),
                 auth_probe_saturation: Mutex::new(None),
+                auth_probe_saturation_epoch: Instant::now(),
+                auth_probe_saturation_until_ms: AtomicU64::new(0),
                 expensive_invalid_scan_burst: Mutex::new(None),
                 auth_probe_eviction_hasher: RandomState::new(),
                 invalid_secret_warned: Mutex::new(HashSet::new()),
