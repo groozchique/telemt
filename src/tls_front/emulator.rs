@@ -1,13 +1,13 @@
 #![allow(clippy::too_many_arguments)]
 
-use crate::crypto::{SecureRandom, sha256_hmac};
+use crate::crypto::SecureRandom;
 use crate::protocol::constants::{
     MAX_TLS_CIPHERTEXT_SIZE, TLS_RECORD_APPLICATION, TLS_RECORD_CHANGE_CIPHER,
     TLS_RECORD_HANDSHAKE, TLS_VERSION,
 };
 use crate::protocol::tls::{
     ClientHelloTlsVersion, ServerHelloKeyShare, TLS_DIGEST_LEN, TLS_DIGEST_POS,
-    TLS_NAMED_GROUP_X25519, TLS_NAMED_GROUP_X25519MLKEM768,
+    TLS_NAMED_GROUP_X25519, TLS_NAMED_GROUP_X25519MLKEM768, sha256_hmac_two,
 };
 use crate::tls_front::types::{
     CachedTlsData, ParsedCertificateInfo, TlsExtension, TlsProfileSource,
@@ -488,16 +488,26 @@ pub fn build_emulated_server_hello(
         sizes = ensure_payload_capacity(sizes, payload.len());
     }
 
-    let mut app_data = Vec::new();
     // ALPN selection is encrypted inside EncryptedExtensions in real TLS 1.3.
     // Keeping the FakeTLS record body opaque avoids a stable plaintext marker.
     let _ = alpn;
+
+    // Optional NewSessionTicket mimic records are an explicit fingerprint opt-in.
+    let ticket_sizes = emulated_ticket_record_sizes(cached, new_session_tickets, rng);
+    let app_data_len: usize = sizes.iter().map(|&size| 5 + size).sum();
+    let tickets_len: usize = ticket_sizes.iter().map(|&ticket_len| 5 + ticket_len).sum();
+
+    let mut response = Vec::with_capacity(
+        server_hello.len() + change_cipher_spec.len() + app_data_len + tickets_len,
+    );
+    response.extend_from_slice(&server_hello);
+    response.extend_from_slice(&change_cipher_spec);
+
     let mut payload_offset = 0usize;
     for size in sizes {
-        let mut rec = Vec::with_capacity(5 + size);
-        rec.push(TLS_RECORD_APPLICATION);
-        rec.extend_from_slice(&TLS_VERSION);
-        rec.extend_from_slice(&(size as u16).to_be_bytes());
+        response.push(TLS_RECORD_APPLICATION);
+        response.extend_from_slice(&TLS_VERSION);
+        response.extend_from_slice(&(size as u16).to_be_bytes());
 
         if let Some(payload) = selected_payload {
             if size > 17 {
@@ -505,49 +515,39 @@ pub fn build_emulated_server_hello(
                 let remaining = payload.len().saturating_sub(payload_offset);
                 let copy_len = remaining.min(body_len);
                 if copy_len > 0 {
-                    rec.extend_from_slice(&payload[payload_offset..payload_offset + copy_len]);
+                    response.extend_from_slice(&payload[payload_offset..payload_offset + copy_len]);
                     payload_offset += copy_len;
                 }
                 // The 17-byte tail stands in for the encrypted inner content
                 // type and AEAD tag. Both are ciphertext in real TLS 1.3, so a
                 // fixed plaintext content type byte would be a stable marker.
-                rec.extend_from_slice(&rng.bytes(body_len - copy_len + 17));
+                push_random_bytes(&mut response, body_len - copy_len + 17, rng);
             } else {
-                rec.extend_from_slice(&rng.bytes(size));
+                push_random_bytes(&mut response, size, rng);
             }
         } else {
-            rec.extend_from_slice(&rng.bytes(size));
+            push_random_bytes(&mut response, size, rng);
         }
-        app_data.extend_from_slice(&rec);
     }
 
-    // Optional NewSessionTicket mimic records are an explicit fingerprint opt-in.
-    let mut tickets = Vec::new();
-    for ticket_len in emulated_ticket_record_sizes(cached, new_session_tickets, rng) {
-        let mut rec = Vec::with_capacity(5 + ticket_len);
-        rec.push(TLS_RECORD_APPLICATION);
-        rec.extend_from_slice(&TLS_VERSION);
-        rec.extend_from_slice(&(ticket_len as u16).to_be_bytes());
-        rec.extend_from_slice(&rng.bytes(ticket_len));
-        tickets.extend_from_slice(&rec);
+    for ticket_len in ticket_sizes {
+        response.push(TLS_RECORD_APPLICATION);
+        response.extend_from_slice(&TLS_VERSION);
+        response.extend_from_slice(&(ticket_len as u16).to_be_bytes());
+        push_random_bytes(&mut response, ticket_len, rng);
     }
-
-    let mut response = Vec::with_capacity(
-        server_hello.len() + change_cipher_spec.len() + app_data.len() + tickets.len(),
-    );
-    response.extend_from_slice(&server_hello);
-    response.extend_from_slice(&change_cipher_spec);
-    response.extend_from_slice(&app_data);
-    response.extend_from_slice(&tickets);
 
     // The digest authenticates the server response bytes emitted by this builder.
-    let mut hmac_input = Vec::with_capacity(TLS_DIGEST_LEN + response.len());
-    hmac_input.extend_from_slice(client_digest);
-    hmac_input.extend_from_slice(&response);
-    let digest = sha256_hmac(secret, &hmac_input);
+    let digest = sha256_hmac_two(secret, client_digest, &response);
     response[TLS_DIGEST_POS..TLS_DIGEST_POS + TLS_DIGEST_LEN].copy_from_slice(&digest);
 
     response
+}
+
+fn push_random_bytes(out: &mut Vec<u8>, len: usize, rng: &SecureRandom) {
+    let start = out.len();
+    out.resize(start + len, 0);
+    rng.fill(&mut out[start..]);
 }
 
 #[cfg(test)]

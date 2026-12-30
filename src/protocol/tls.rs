@@ -67,10 +67,13 @@ use crate::crypto::{SecureRandom, sha256_hmac};
 use crate::error::ProxyError;
 use hmac::{Hmac, Mac};
 use ml_kem::{B32, EncapsulationKey as MlKemEncapsulationKey, Key as MlKemKey, MlKem768};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use sha2::Sha256;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
+use zeroize::Zeroize;
 
 // ============= Public Constants =============
 
@@ -128,6 +131,11 @@ const X25519MLKEM768_CLIENT_KEY_SHARE_LEN: usize = 1216;
 const X25519MLKEM768_SERVER_KEY_SHARE_LEN: usize = 1120;
 const MLKEM768_CLIENT_ENCAPSULATION_KEY_LEN: usize = 1184;
 const MLKEM768_SERVER_CIPHERTEXT_LEN: usize = 1088;
+const MLKEM_Q: u32 = 3329;
+const MLKEM_N: usize = 256;
+const MLKEM768_K: usize = 3;
+const MLKEM768_DU: u32 = 10;
+const MLKEM768_DV: u32 = 4;
 
 /// ServerHello key_share selected for the authenticated ClientHello.
 #[derive(Clone, Debug)]
@@ -560,14 +568,48 @@ fn gen_x25519_key_pair(rng: &SecureRandom) -> ([u8; 32], [u8; 32]) {
     (scalar, public_key)
 }
 
+fn mlkem_compress(x: u32, d: u32) -> u32 {
+    (((x << d) + MLKEM_Q / 2) / MLKEM_Q) & ((1u32 << d) - 1)
+}
+
+const MLKEM768_C1_BYTES: usize = MLKEM768_K * MLKEM_N * MLKEM768_DU as usize / 8;
+
+fn fill_mlkem768_ciphertext(out: &mut [u8; MLKEM768_SERVER_CIPHERTEXT_LEN], rng: &SecureRandom) {
+    let mut seed = [0u8; 32];
+    rng.fill(&mut seed);
+    let mut prng = StdRng::from_seed(seed);
+    seed.zeroize();
+
+    let (c1_out, c2_out) = out.split_at_mut(MLKEM768_C1_BYTES);
+    let (c1_chunks, c1_rem) = c1_out.as_chunks_mut::<5>();
+    debug_assert!(c1_rem.is_empty());
+    for chunk in c1_chunks {
+        let c0 = u64::from(mlkem_compress(prng.random_range(0..MLKEM_Q), MLKEM768_DU));
+        let c1 = u64::from(mlkem_compress(prng.random_range(0..MLKEM_Q), MLKEM768_DU));
+        let c2 = u64::from(mlkem_compress(prng.random_range(0..MLKEM_Q), MLKEM768_DU));
+        let c3 = u64::from(mlkem_compress(prng.random_range(0..MLKEM_Q), MLKEM768_DU));
+        let packed = c0 | (c1 << 10) | (c2 << 20) | (c3 << 30);
+        chunk.copy_from_slice(&packed.to_le_bytes()[..5]);
+    }
+
+    for byte in c2_out {
+        let d0 = mlkem_compress(prng.random_range(0..MLKEM_Q), MLKEM768_DV);
+        let d1 = mlkem_compress(prng.random_range(0..MLKEM_Q), MLKEM768_DV);
+        *byte = (d0 | (d1 << 4)) as u8;
+    }
+}
+
 /// Generate a fake X25519MLKEM768 ServerHello key_share payload.
 pub(crate) fn gen_fake_x25519mlkem768_server_key_share(rng: &SecureRandom) -> Vec<u8> {
-    let mut key_share = vec![0u8; X25519MLKEM768_SERVER_KEY_SHARE_LEN];
-    // FakeTLS never derives TLS traffic secrets from this payload; only the
-    // externally visible named group and vector lengths are protocol-facing.
-    rng.fill(&mut key_share[..MLKEM768_SERVER_CIPHERTEXT_LEN]);
+    // FakeTLS never derives TLS traffic secrets from this payload; shape the
+    // ML-KEM-768 ciphertext via FIPS 203 Compress_d(Uniform(0..q)) so its
+    // compressed coefficient distribution matches genuine encapsulations.
+    let mut ct = [0u8; MLKEM768_SERVER_CIPHERTEXT_LEN];
+    fill_mlkem768_ciphertext(&mut ct, rng);
     let x25519_key = gen_fake_x25519_key(rng);
-    key_share[MLKEM768_SERVER_CIPHERTEXT_LEN..].copy_from_slice(&x25519_key);
+    let mut key_share = Vec::with_capacity(X25519MLKEM768_SERVER_KEY_SHARE_LEN);
+    key_share.extend_from_slice(&ct);
+    key_share.extend_from_slice(&x25519_key);
     key_share
 }
 
@@ -739,8 +781,8 @@ pub(crate) fn build_server_hello_with_cipher(
     // Build ServerHello
     let server_hello = ServerHelloBuilder::new(session_id.to_vec())
         .with_cipher_suite(selected_cipher_suite)
-        .with_key_share(server_key_share.group(), server_key_share.key_exchange())
         .with_tls13_version()
+        .with_key_share(server_key_share.group(), server_key_share.key_exchange())
         .build_record();
 
     // Build Change Cipher Spec record
@@ -805,7 +847,7 @@ pub(crate) fn build_server_hello_with_cipher(
     response
 }
 
-fn sha256_hmac_two(key: &[u8], first: &[u8], second: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_hmac_two(key: &[u8], first: &[u8], second: &[u8]) -> [u8; 32] {
     match Hmac::<Sha256>::new_from_slice(key) {
         Ok(mut mac) => {
             mac.update(first);

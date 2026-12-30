@@ -1251,6 +1251,137 @@ fn test_gen_fake_x25519mlkem768_server_key_share_shape() {
     );
 }
 
+fn mlkem_heavy_hits(ct: &[u8]) -> u32 {
+    let mut bin_size = [0u8; 1024];
+    for x in 0..MLKEM_Q {
+        bin_size[mlkem_compress(x, MLKEM768_DU) as usize] += 1;
+    }
+
+    let mut hits = 0u32;
+    let (chunks, rem) = ct[..960].as_chunks::<5>();
+    assert!(rem.is_empty());
+    for chunk in chunks {
+        let c0 = (u16::from(chunk[0]) | ((u16::from(chunk[1]) & 0x03) << 8)) as usize;
+        let c1 = ((u16::from(chunk[1]) >> 2) | ((u16::from(chunk[2]) & 0x0f) << 6)) as usize;
+        let c2 = ((u16::from(chunk[2]) >> 4) | ((u16::from(chunk[3]) & 0x3f) << 4)) as usize;
+        let c3 = ((u16::from(chunk[3]) >> 6) | (u16::from(chunk[4]) << 2)) as usize;
+        for c in [c0, c1, c2, c3] {
+            if bin_size[c] == 4 {
+                hits += 1;
+            }
+        }
+    }
+    hits
+}
+
+#[test]
+fn test_mlkem_heavy_hits_separates_genuine_ciphertext_from_random_bytes() {
+    use ml_kem::{DecapsulationKey as MlKemDecapsulationKey, KeyExport, Seed as MlKemSeed};
+
+    const SAMPLES: usize = 16;
+    const MLKEM_HEAVY_MIN: u32 = 3480;
+    const MLKEM_HEAVY_MAX: u32 = 4110;
+
+    let rng = crate::crypto::SecureRandom::new();
+    let mut seed_bytes = [0u8; 64];
+    rng.fill(&mut seed_bytes);
+    let seed = MlKemSeed::try_from(seed_bytes.as_slice()).unwrap();
+    let dk = MlKemDecapsulationKey::<MlKem768>::from_seed(seed);
+    let ek_bytes = dk.encapsulation_key().to_bytes();
+
+    let mut genuine_hits = 0u32;
+    let mut random_hits = 0u32;
+    let mut raw = [0u8; MLKEM768_SERVER_CIPHERTEXT_LEN];
+
+    for _ in 0..SAMPLES {
+        let ct = mlkem768_encapsulate_to_client(ek_bytes.as_slice(), &rng)
+            .expect("genuine ML-KEM-768 encapsulation must succeed");
+        genuine_hits += mlkem_heavy_hits(&ct);
+
+        rng.fill(&mut raw);
+        random_hits += mlkem_heavy_hits(&raw);
+    }
+
+    assert!(
+        (MLKEM_HEAVY_MIN..=MLKEM_HEAVY_MAX).contains(&genuine_hits),
+        "genuine ML-KEM-768 heavy hits ({genuine_hits}) outside [{MLKEM_HEAVY_MIN}, {MLKEM_HEAVY_MAX}]"
+    );
+    assert!(
+        random_hits < MLKEM_HEAVY_MIN,
+        "raw random heavy hits ({random_hits}) should fall below {MLKEM_HEAVY_MIN}"
+    );
+}
+
+#[test]
+fn test_fake_mlkem768_ciphertext_matches_fips203_distribution() {
+    const SAMPLES: usize = 16;
+    const MLKEM_HEAVY_MIN: u32 = 3480;
+    const MLKEM_HEAVY_MAX: u32 = 4110;
+
+    let rng = crate::crypto::SecureRandom::new();
+    let secret = b"mlkem_shape_test_secret";
+    let client_digest = [0x42u8; 32];
+    let session_id = [0xAAu8; 32];
+
+    let mut direct_hits = 0u32;
+    let mut hello_hits = 0u32;
+    let mut direct_c2_nibbles = 0u16;
+    let mut hello_c2_nibbles = 0u16;
+    let mut direct_unique = std::collections::HashSet::new();
+    let mut hello_unique = std::collections::HashSet::new();
+
+    for _ in 0..SAMPLES {
+        let key_share = gen_fake_x25519mlkem768_server_key_share(&rng);
+        let ct = &key_share[..MLKEM768_SERVER_CIPHERTEXT_LEN];
+        direct_hits += mlkem_heavy_hits(ct);
+        for &b in &ct[960..MLKEM768_SERVER_CIPHERTEXT_LEN] {
+            direct_c2_nibbles |= (1u16 << (b & 0x0f)) | (1u16 << (b >> 4));
+        }
+        direct_unique.insert(ct.to_vec());
+
+        let response = build_server_hello(secret, &client_digest, &session_id, 1024, &rng, None, 0);
+        let (group, ks_bytes) = server_hello_key_share_bytes(&response)
+            .expect("build_server_hello must emit key_share");
+        assert_eq!(group, TLS_NAMED_GROUP_X25519MLKEM768);
+        assert_eq!(ks_bytes.len(), X25519MLKEM768_SERVER_KEY_SHARE_LEN);
+        let hello_ct = &ks_bytes[..MLKEM768_SERVER_CIPHERTEXT_LEN];
+        hello_hits += mlkem_heavy_hits(hello_ct);
+        for &b in &hello_ct[960..MLKEM768_SERVER_CIPHERTEXT_LEN] {
+            hello_c2_nibbles |= (1u16 << (b & 0x0f)) | (1u16 << (b >> 4));
+        }
+        hello_unique.insert(hello_ct.to_vec());
+    }
+
+    assert!(
+        (MLKEM_HEAVY_MIN..=MLKEM_HEAVY_MAX).contains(&direct_hits),
+        "fake key_share heavy hits ({direct_hits}) outside [{MLKEM_HEAVY_MIN}, {MLKEM_HEAVY_MAX}]"
+    );
+    assert!(
+        (MLKEM_HEAVY_MIN..=MLKEM_HEAVY_MAX).contains(&hello_hits),
+        "build_server_hello heavy hits ({hello_hits}) outside [{MLKEM_HEAVY_MIN}, {MLKEM_HEAVY_MAX}]"
+    );
+    assert_eq!(
+        direct_c2_nibbles,
+        u16::MAX,
+        "fake key_share c2 must exercise all 16 4-bit nibbles"
+    );
+    assert_eq!(
+        hello_c2_nibbles,
+        u16::MAX,
+        "build_server_hello c2 must exercise all 16 4-bit nibbles"
+    );
+    assert_eq!(
+        direct_unique.len(),
+        SAMPLES,
+        "fake key_share must produce distinct ciphertexts per call"
+    );
+    assert_eq!(
+        hello_unique.len(),
+        SAMPLES,
+        "build_server_hello must produce distinct ciphertexts per call"
+    );
+}
+
 #[test]
 fn test_fake_x25519_key_is_nonzero_and_varies() {
     let rng = crate::crypto::SecureRandom::new();
@@ -1337,7 +1468,7 @@ fn server_hello_extension_types(record: &[u8]) -> Vec<u16> {
     out
 }
 
-fn server_hello_key_share(record: &[u8]) -> Option<(u16, usize)> {
+fn server_hello_key_share_bytes(record: &[u8]) -> Option<(u16, &[u8])> {
     if record.len() < 9 || record[0] != TLS_RECORD_HANDSHAKE || record[5] != 0x02 {
         return None;
     }
@@ -1388,12 +1519,16 @@ fn server_hello_key_share(record: &[u8]) -> Option<(u16, usize)> {
             if 4 + key_exchange_len != elen {
                 return None;
             }
-            return Some((group, key_exchange_len));
+            return Some((group, &record[pos + 4..pos + 4 + key_exchange_len]));
         }
         pos += elen;
     }
 
     None
+}
+
+fn server_hello_key_share(record: &[u8]) -> Option<(u16, usize)> {
+    server_hello_key_share_bytes(record).map(|(group, bytes)| (group, bytes.len()))
 }
 
 fn test_server_key_share(group: u16, len: usize) -> ServerHelloKeyShare {
@@ -1573,6 +1708,42 @@ fn test_build_server_hello_with_cipher_uses_selected_key_share_group() {
     assert_eq!(
         server_hello_key_share(&response),
         Some((TLS_NAMED_GROUP_X25519, X25519_KEY_SHARE_LEN))
+    );
+}
+
+#[test]
+fn test_build_server_hello_with_cipher_emits_supported_versions_before_key_share() {
+    let secret = b"test secret";
+    let client_digest = [0x42u8; 32];
+    let session_id = vec![0xAA; 32];
+    let key_share =
+        ServerHelloKeyShare::new(TLS_NAMED_GROUP_X25519, vec![0x55u8; X25519_KEY_SHARE_LEN]);
+
+    let rng = crate::crypto::SecureRandom::new();
+    let response = build_server_hello_with_cipher(
+        secret,
+        &client_digest,
+        &session_id,
+        2048,
+        &rng,
+        [0x13, 0x01],
+        &key_share,
+        None,
+        0,
+    );
+
+    let exts = server_hello_extension_types(&response);
+    let sv_pos = exts
+        .iter()
+        .position(|&ext| ext == extension_type::SUPPORTED_VERSIONS)
+        .expect("ServerHello must include supported_versions (0x002b)");
+    let ks_pos = exts
+        .iter()
+        .position(|&ext| ext == extension_type::KEY_SHARE)
+        .expect("ServerHello must include key_share (0x0033)");
+    assert!(
+        sv_pos < ks_pos,
+        "supported_versions (0x002b) must precede key_share (0x0033), got {exts:04x?}"
     );
 }
 
