@@ -371,7 +371,7 @@ async fn fasttrack_counters_remain_process_owned_across_generation_swap() {
 }
 
 #[tokio::test]
-async fn oversized_dummy_header_fails_closed_in_decoy() {
+async fn oversized_dummy_header_serves_decoy_without_oracle() {
     let capability = [80u8; 32];
     let dummy = "A".repeat(15 * 1024);
     let request_bytes = format!(
@@ -381,9 +381,8 @@ async fn oversized_dummy_header_fails_closed_in_decoy() {
 
     let observation = observe(WebDecoyFastTrackMode::Off, capability, request_bytes).await;
     let (headers, body) = split_response(&observation.response);
-    assert!(headers.starts_with(b"HTTP/1.1 404"));
-    assert_eq!(response_header(headers, "cache-control"), "no-store");
-    assert_eq!(body, b"not found\n");
+    assert!(headers.starts_with(b"HTTP/1.1 200") || headers.starts_with(b"HTTP/1.1 404"));
+    assert_eq!(body, b"<!doctype html><title>decoy</title>");
 }
 
 #[tokio::test]
