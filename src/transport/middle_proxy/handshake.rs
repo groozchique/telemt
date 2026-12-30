@@ -74,6 +74,10 @@ pub(crate) struct HandshakeOutput {
     pub write_iv: [u8; 16],
     /// Checksum mode negotiated with the ME peer.
     pub crc_mode: RpcChecksumMode,
+    /// Unread encrypted bytes already pulled from the socket after the handshake reply.
+    pub enc_leftover: BytesMut,
+    /// Unread decrypted bytes already decoded after slicing off the handshake reply.
+    pub dec_leftover: BytesMut,
     /// Elapsed handshake time in milliseconds, excluding TCP connection setup.
     pub handshake_ms: f64,
 }
@@ -640,6 +644,8 @@ impl MePool {
             write_key: wk,
             write_iv,
             crc_mode: negotiated_crc_mode,
+            enc_leftover: enc_buf,
+            dec_leftover: dec_buf,
             handshake_ms,
         })
     }
@@ -779,6 +785,111 @@ mod tests {
             KdfClientPortSource::from_socks_bound_port(None),
             KdfClientPortSource::LocalSocket
         );
+    }
+
+    #[tokio::test]
+    async fn handshake_only_preserves_leftover_encrypted_and_decrypted_bytes() {
+        use crate::transport::middle_proxy::pool_writer_security_tests::make_pool;
+
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("bind failed: {error}"),
+        };
+        let server_addr = listener.local_addr().unwrap();
+        let pool = make_pool().await;
+        let secret = pool.proxy_secret.read().await.secret.clone();
+
+        let trailing_plain = b"0123456789abcdef";
+        let trailing_partial_cipher = [0xA1u8, 0xB2, 0xC3, 0xD4, 0xE5];
+
+        let server = tokio::spawn(async move {
+            let (mut sock, client_addr) = listener.accept().await.unwrap();
+            let (seq, payload) = read_rpc_frame_plaintext(&mut sock).await.unwrap();
+            assert_eq!(seq, -2);
+            let (selector, _, timestamp, client_nonce) = parse_nonce_payload(&payload).unwrap();
+            let server_nonce = [0x42u8; 16];
+            let nonce = build_nonce_payload(selector, timestamp, &server_nonce);
+            sock.write_all(&build_rpc_frame(-2, &nonce, RpcChecksumMode::Crc32))
+                .await
+                .unwrap();
+
+            let IpAddr::V4(c4) = client_addr.ip() else {
+                panic!("expected IPv4 loopback");
+            };
+            let IpAddr::V4(s4) = server_addr.ip() else {
+                panic!("expected IPv4 loopback");
+            };
+            let mut client_ip = c4.octets();
+            client_ip.reverse();
+            let mut server_ip = s4.octets();
+            server_ip.reverse();
+
+            let (read_key, read_iv) = derive_middleproxy_keys(
+                &server_nonce,
+                &client_nonce,
+                &timestamp.to_le_bytes(),
+                Some(&server_ip),
+                &client_addr.port().to_le_bytes(),
+                b"CLIENT",
+                Some(&client_ip),
+                &server_addr.port().to_le_bytes(),
+                &secret,
+                None,
+                None,
+            );
+            let (write_key, write_iv) = derive_middleproxy_keys(
+                &server_nonce,
+                &client_nonce,
+                &timestamp.to_le_bytes(),
+                Some(&server_ip),
+                &client_addr.port().to_le_bytes(),
+                b"SERVER",
+                Some(&client_ip),
+                &server_addr.port().to_le_bytes(),
+                &secret,
+                None,
+                None,
+            );
+
+            let mut encrypted_req = [0u8; 48];
+            sock.read_exact(&mut encrypted_req).await.unwrap();
+            cbc_decrypt_inplace(&read_key, &read_iv, &mut encrypted_req).unwrap();
+
+            let reply = build_handshake_payload(
+                server_ip,
+                server_addr.port(),
+                client_ip,
+                client_addr.port(),
+                0,
+            );
+            let mut reply_plain = build_rpc_frame(-1, &reply, RpcChecksumMode::Crc32);
+            // Pad handshake frame to 16-byte boundary with 4-byte RPC padding, then append a
+            // complete 16-byte plaintext block to land in dec_leftover.
+            while reply_plain.len() % 16 != 0 {
+                reply_plain.extend_from_slice(&4u32.to_le_bytes());
+            }
+            reply_plain.extend_from_slice(trailing_plain);
+            let (mut wire, _) = cbc_encrypt_padded(&write_key, &write_iv, &reply_plain).unwrap();
+            // Append an incomplete (<16 bytes) encrypted tail to land in enc_leftover.
+            wire.extend_from_slice(&trailing_partial_cipher);
+            sock.write_all(&wire).await.unwrap();
+            sock.flush().await.unwrap();
+            sock
+        });
+
+        let stream = TcpStream::connect(server_addr).await.unwrap();
+        let hs = pool
+            .handshake_only(stream, server_addr, None, pool.rng.as_ref())
+            .await
+            .expect("handshake should succeed");
+        let _server_sock = server.await.unwrap();
+
+        let mut expected_dec = Vec::new();
+        expected_dec.extend_from_slice(&4u32.to_le_bytes());
+        expected_dec.extend_from_slice(trailing_plain);
+        assert_eq!(hs.dec_leftover.as_ref(), expected_dec.as_slice());
+        assert_eq!(hs.enc_leftover.as_ref(), trailing_partial_cipher.as_slice());
     }
 
     #[tokio::test]

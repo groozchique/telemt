@@ -302,10 +302,9 @@ async fn drain_fairness_scheduler_with_deferred(
             report_route_drop(routed, stats);
         }
         let action = fairness.apply_dispatch_feedback(cid, candidate, route_feedback(routed), now);
-        // Pressure can recover before the end of this pass. Space freed by
-        // shedding a predecessor cannot be used to admit its successor.
-        let lost_prefix = action == DispatchAction::ShedFrame
-            && deferred_data.as_ref().is_some_and(|(id, ..)| *id == cid);
+        // Any shed frame permanently drops a DC RPC_PROXY_ANS payload; close
+        // immediately so no later DATA frame can be delivered across a gap.
+        let lost_frame = action == DispatchAction::ShedFrame;
         if is_data_route_queue_full(routed) {
             let streak = data_route_queue_full_streak.entry(cid).or_insert(0);
             *streak = streak.saturating_add(1);
@@ -320,7 +319,7 @@ async fn drain_fairness_scheduler_with_deferred(
                 send_close_conn(tx, cid).await;
                 continue;
             }
-            if !lost_prefix
+            if !lost_frame
                 && action != DispatchAction::CloseFlow
                 && fairness.defer_active_flow(cid)
                 && !deferred_stalled.contains(&cid)
@@ -328,7 +327,7 @@ async fn drain_fairness_scheduler_with_deferred(
                 deferred_stalled.push(cid);
             }
         }
-        if lost_prefix
+        if lost_frame
             || action == DispatchAction::CloseFlow
             || should_close_on_fairshare_result(routed)
         {
@@ -646,26 +645,13 @@ pub(crate) async fn reader_loop(
                     let now = *batch_now.get_or_insert_with(Instant::now);
                     let admission = fairness.enqueue_data(cid, flags, data, now);
                     if !matches!(admission, AdmissionDecision::Admit) {
+                        // A rejected RPC_PROXY_ANS frame is dropped immediately.
+                        // Close the route so no later DATA frame can leave a gap.
                         report_route_drop(RouteResult::QueueFullHigh, stats.as_ref());
-                        let close = match admission {
-                            AdmissionDecision::RejectFrameTooLarge => true,
-                            AdmissionDecision::RejectSaturated if backpressure_enabled => true,
-                            _ => {
-                                let streak = data_route_queue_full_streak.entry(cid).or_insert(0);
-                                *streak = streak.saturating_add(1);
-                                should_close_on_queue_full_streak_with_policy(
-                                    *streak,
-                                    fairness.pressure_state(),
-                                    backpressure_enabled,
-                                )
-                            }
-                        };
-                        if close {
-                            fairness.remove_flow(cid);
-                            data_route_queue_full_streak.remove(&cid);
-                            reg.unregister(cid).await;
-                            send_close_conn(&tx, cid).await;
-                        }
+                        fairness.remove_flow(cid);
+                        data_route_queue_full_streak.remove(&cid);
+                        reg.unregister(cid).await;
+                        send_close_conn(&tx, cid).await;
                     }
                 } else {
                     let route_wait_ms = reader_route_data_wait_ms.load(Ordering::Relaxed);
@@ -1168,7 +1154,7 @@ mod tests {
         );
         assert_eq!(fairness.pressure_state(), PressureState::Shedding);
 
-        let (tx, _rx) = mpsc::channel(8);
+        let (tx, mut rx) = mpsc::channel(8);
         let mut streak = HashMap::new();
         let stats = Stats::new();
 
@@ -1193,6 +1179,16 @@ mod tests {
         assert_eq!(snapshot.shed_drops, 1);
         assert_eq!(snapshot.total_queued_bytes, 0);
         assert!(!fairness.has_pending());
+        assert!(!fairness.has_flow(stalled_cid));
+        assert!(streak.is_empty());
+        assert_eq!(
+            reg.route_nowait(stalled_cid, MeResponse::Ack(99)).await,
+            RouteResult::NoConn
+        );
+        assert!(
+            matches!(rx.try_recv(), Ok(super::WriterCommand::ControlAndFlush(p))
+            if p == super::build_control_payload(super::RPC_CLOSE_CONN_U32, stalled_cid))
+        );
     }
 
     #[tokio::test]

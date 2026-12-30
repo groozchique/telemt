@@ -240,25 +240,33 @@ async fn full_writer_keeps_idle_routes_and_admits_after_a_local_close() {
         receive_data(&mut rx, 1).await;
         live.push((lease, rx));
     }
-    // Admission can fail before the scheduler creates any flow entry.
-    let (rejected, mut rx) = reader.bind().await;
-    reader.send(rejected.conn_id(), 2).await;
-    assert!(rx.is_empty() && !rx.is_closed());
-    assert_eq!(reader.stats.get_me_fair_enqueue_rejects_total(), 1);
-    assert_eq!(
-        reader.stats.get_me_fair_active_flows_gauge(),
-        FLOW_CAP as u64
+    // Admission can fail before the scheduler creates any flow entry; dropping
+    // that DATA frame must close the rejected route so it cannot see a gap.
+    let (rejected, rx) = reader.bind().await;
+    let rejected_id = rejected.conn_id();
+    reader.send(rejected_id, 2).await;
+    assert!(rx.is_empty() && rx.is_closed());
+    assert!(
+        matches!(reader.commands.try_recv(), Ok(WriterCommand::ControlAndFlush(p))
+        if p == build_control_payload(RPC_CLOSE_CONN_U32, rejected_id))
     );
-    live.pop().unwrap().0.unregister().await;
-    reader.send(rejected.conn_id(), 3).await;
-    assert_eq!(rx.len(), 1);
-    receive_data(&mut rx, 3).await;
     assert_eq!(reader.stats.get_me_fair_enqueue_rejects_total(), 1);
     assert_eq!(
         reader.stats.get_me_fair_active_flows_gauge(),
         FLOW_CAP as u64
     );
     rejected.unregister().await;
+    live.pop().unwrap().0.unregister().await;
+    let (admitted, mut admitted_rx) = reader.bind().await;
+    reader.send(admitted.conn_id(), 3).await;
+    assert_eq!(admitted_rx.len(), 1);
+    receive_data(&mut admitted_rx, 3).await;
+    assert_eq!(reader.stats.get_me_fair_enqueue_rejects_total(), 1);
+    assert_eq!(
+        reader.stats.get_me_fair_active_flows_gauge(),
+        FLOW_CAP as u64
+    );
+    admitted.unregister().await;
     for (lease, _) in live {
         lease.unregister().await;
     }
