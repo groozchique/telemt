@@ -40,12 +40,18 @@ pub(super) fn carrier_empty(status: StatusCode) -> HttpResponse {
     response
 }
 
-/// Builds the bounded retryable carrier saturation response.
+/// Builds the bounded retryable saturation response without Telemt-specific headers.
 pub(super) fn service_unavailable() -> HttpResponse {
     let mut response = carrier_empty(StatusCode::SERVICE_UNAVAILABLE);
     response
         .headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+/// Builds the bounded retryable carrier saturation response for authenticated callers.
+pub(super) fn authenticated_service_unavailable() -> HttpResponse {
+    let mut response = service_unavailable();
     // Keep whole-second HTTP guidance for clients without the Telemt extension.
     response.headers_mut().insert(
         HeaderName::from_static("x-telemt-retry-after-ms"),
@@ -96,5 +102,32 @@ fn empty_response(status: StatusCode) -> HttpResponse {
 pub(super) fn insert_header(response: &mut HttpResponse, name: HeaderName, value: &str) {
     if let Ok(value) = HeaderValue::from_str(value) {
         response.headers_mut().insert(name, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_auth_service_unavailable_omits_telemt_retry_header() {
+        let pre_auth = service_unavailable();
+        assert_eq!(pre_auth.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            pre_auth.headers().get(header::RETRY_AFTER),
+            Some(&HeaderValue::from_static("1"))
+        );
+        assert!(pre_auth.headers().get("x-telemt-retry-after-ms").is_none());
+
+        let post_auth = authenticated_service_unavailable();
+        assert_eq!(post_auth.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            post_auth.headers().get(header::RETRY_AFTER),
+            Some(&HeaderValue::from_static("1"))
+        );
+        assert_eq!(
+            post_auth.headers().get("x-telemt-retry-after-ms"),
+            Some(&HeaderValue::from_static("250"))
+        );
     }
 }

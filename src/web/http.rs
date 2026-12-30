@@ -68,8 +68,8 @@ use request::{
     client_ip, compatible_cookie_header, match_profile,
 };
 use response::{
-    bad_gateway, carrier_empty, carrier_headers, carrier_lane, full_response, generic_not_found,
-    insert_header, service_unavailable,
+    authenticated_service_unavailable, bad_gateway, carrier_empty, carrier_headers, carrier_lane,
+    full_response, generic_not_found, insert_header, service_unavailable,
 };
 use session::handle_session;
 use up::handle_up;

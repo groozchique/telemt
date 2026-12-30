@@ -11,7 +11,8 @@ use super::request::{
     binary_content_type, carrier_ip_learning_eligible, carrier_request, optional_failure_header,
 };
 use super::response::{
-    carrier_empty, carrier_headers, full_response, insert_header, service_unavailable,
+    authenticated_service_unavailable, carrier_empty, carrier_headers, full_response,
+    insert_header, service_unavailable,
 };
 use super::{HttpResponse, request_trace};
 use crate::config::WebRuntimeVhost;
@@ -57,7 +58,13 @@ pub(super) async fn handle_session(
             _body_budget,
         } = match collect_body(request, &runtime, body_timeout, 1, true).await {
             Ok(result) => result,
-            Err(CollectBodyError::Limit) => return service_unavailable(),
+            Err(CollectBodyError::Limit) => {
+                return if session.is_some() {
+                    authenticated_service_unavailable()
+                } else {
+                    service_unavailable()
+                };
+            }
             Err(CollectBodyError::Invalid(request)) => {
                 return serve_decoy(request, vhost, true, &runtime).await;
             }
@@ -104,7 +111,7 @@ pub(super) async fn handle_session(
         _body_budget,
     } = match collect_body(request, &runtime, body_timeout, CREATE_BODY_LIMIT, false).await {
         Ok(result) => result,
-        Err(CollectBodyError::Limit) => return service_unavailable(),
+        Err(CollectBodyError::Limit) => return authenticated_service_unavailable(),
         Err(CollectBodyError::Invalid(request)) => {
             return serve_decoy(request, vhost, true, &runtime).await;
         }
@@ -228,7 +235,7 @@ pub(super) async fn handle_session(
                 None,
                 Some(error.as_str()),
             );
-            service_unavailable()
+            authenticated_service_unavailable()
         }
         Err(error) => {
             runtime.trace().record_profile_lifecycle(

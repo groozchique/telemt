@@ -8,8 +8,8 @@ use super::body::{CollectBodyError, CollectedBody, RequestBody, collect_body};
 use super::decoy::serve_decoy;
 use super::request::canonical_u64_header;
 use super::{
-    HttpResponse, carrier_empty, carrier_headers, carrier_lane, full_response, insert_header,
-    request_trace, service_unavailable,
+    HttpResponse, authenticated_service_unavailable, carrier_empty, carrier_headers, carrier_lane,
+    full_response, insert_header, request_trace,
 };
 use crate::config::WebRuntimeVhost;
 use crate::web::manager::{ManagerError, TokenHash, WebProcessRuntime};
@@ -58,7 +58,7 @@ pub(super) async fn handle_down(
     .await
     {
         Ok(result) => result,
-        Err(CollectBodyError::Limit) => return service_unavailable(),
+        Err(CollectBodyError::Limit) => return authenticated_service_unavailable(),
         Err(CollectBodyError::Invalid(request)) => {
             return serve_decoy(request, vhost, true, &runtime).await;
         }
@@ -69,11 +69,11 @@ pub(super) async fn handle_down(
     // Empty polls must not retain even one byte from a conveyor head's body reserve.
     drop(_body_budget);
     let Some(_down_poll) = runtime.try_lane_poll(false) else {
-        return service_unavailable();
+        return authenticated_service_unavailable();
     };
     let _control_lane_poll = if lane_id == Some(0) {
         let Some(permit) = runtime.try_lane_poll(true) else {
-            return service_unavailable();
+            return authenticated_service_unavailable();
         };
         Some(permit)
     } else {
@@ -85,12 +85,12 @@ pub(super) async fn handle_down(
         None => Some(Duration::from_secs(session.timeouts().long_poll_secs)),
     };
     let Some(poll_timeout) = poll_timeout else {
-        return service_unavailable();
+        return authenticated_service_unavailable();
     };
     let _deadline_lease = match super::request_deadline(&request) {
         Some(deadline) => match deadline.lease_for(poll_timeout) {
             Some(lease) => Some(lease),
-            None => return service_unavailable(),
+            None => return authenticated_service_unavailable(),
         },
         None => None,
     };
@@ -129,7 +129,7 @@ pub(super) async fn handle_down(
             response
         }
         Err(ManagerError::Concurrent | ManagerError::Backpressure | ManagerError::Limit) => {
-            service_unavailable()
+            authenticated_service_unavailable()
         }
         Err(_) => serve_decoy(request, vhost, true, &runtime).await,
     }

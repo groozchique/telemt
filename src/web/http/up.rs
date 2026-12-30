@@ -46,7 +46,7 @@ pub(super) async fn handle_up(
         Err(ConveyorError::Manager(
             ManagerError::Backpressure | ManagerError::Concurrent | ManagerError::Limit,
         )) => {
-            return service_unavailable();
+            return authenticated_service_unavailable();
         }
         Err(_) => return serve_decoy(request, vhost, true, &runtime).await,
     };
@@ -65,7 +65,7 @@ pub(super) async fn handle_up(
     .await
     {
         Ok(result) => result,
-        Err(CollectBodyError::Limit) => return service_unavailable(),
+        Err(CollectBodyError::Limit) => return authenticated_service_unavailable(),
         Err(CollectBodyError::Invalid(request)) => {
             return serve_decoy(request, vhost, true, &runtime).await;
         }
@@ -78,7 +78,7 @@ pub(super) async fn handle_up(
             Some(deadline) => {
                 match deadline.lease_for(Duration::from_secs(session.timeouts().body_secs)) {
                     Some(lease) => Some(lease),
-                    None => return service_unavailable(),
+                    None => return authenticated_service_unavailable(),
                 }
             }
             None => None,
@@ -104,7 +104,7 @@ pub(super) async fn handle_up(
         Err(ConveyorError::Stale | ConveyorError::Mode) => carrier_empty(StatusCode::CONFLICT),
         Err(ConveyorError::Manager(
             ManagerError::Backpressure | ManagerError::Concurrent | ManagerError::Limit,
-        )) => service_unavailable(),
+        )) => authenticated_service_unavailable(),
         Err(_) => serve_decoy(request, vhost, true, &runtime).await,
     }
 }

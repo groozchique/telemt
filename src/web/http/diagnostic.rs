@@ -6,7 +6,7 @@ use hyper::{Method, Request, StatusCode};
 
 use super::body::{CollectBodyError, CollectedBody, RequestBody, collect_body};
 use super::decoy::serve_decoy;
-use super::response::{carrier_empty, service_unavailable};
+use super::response::{authenticated_service_unavailable, carrier_empty};
 use super::{HttpResponse, request_trace};
 use crate::config::WebRuntimeVhost;
 use crate::web::manager::{BridgeDiagnosticEvent, TokenHash, WebProcessRuntime};
@@ -49,7 +49,7 @@ pub(super) async fn handle(
     .await
     {
         Ok(result) => result,
-        Err(CollectBodyError::Limit) => return service_unavailable(),
+        Err(CollectBodyError::Limit) => return authenticated_service_unavailable(),
         Err(CollectBodyError::Invalid(request)) => {
             return serve_decoy(request, vhost, true, &runtime).await;
         }
