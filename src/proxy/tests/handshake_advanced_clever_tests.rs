@@ -327,7 +327,7 @@ async fn alpn_strict_case_and_padding_rejection() {
 }
 
 #[test]
-fn ipv4_mapped_ipv6_bucketing_anomaly() {
+fn ipv4_mapped_ipv6_unmaps_to_distinct_ipv4_buckets() {
     let ipv4_mapped_1 = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x0201));
     let ipv4_mapped_2 = IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc633, 0x6402));
 
@@ -335,13 +335,18 @@ fn ipv4_mapped_ipv6_bucketing_anomaly() {
     let norm_2 = normalize_auth_probe_ip(ipv4_mapped_2);
 
     assert_eq!(
-        norm_1, norm_2,
-        "IPv4-mapped IPv6 addresses must collapse into the same /64 bucket (::0)"
+        norm_1,
+        IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+        "IPv4-mapped IPv6 address must unmap to its native IPv4 bucket"
     );
     assert_eq!(
-        norm_1,
-        IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0)),
-        "The bucket must be exactly ::0"
+        norm_2,
+        IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 2)),
+        "IPv4-mapped IPv6 address must unmap to its native IPv4 bucket"
+    );
+    assert_ne!(
+        norm_1, norm_2,
+        "Distinct IPv4-mapped IPv6 addresses must not collapse into ::0"
     );
 }
 

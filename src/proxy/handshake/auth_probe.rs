@@ -34,13 +34,7 @@ pub(super) fn should_emit_unknown_sni_warn_in(shared: &ProxySharedState, now: In
 }
 
 pub(super) fn normalize_auth_probe_ip(peer_ip: IpAddr) -> IpAddr {
-    match peer_ip {
-        IpAddr::V4(ip) => IpAddr::V4(ip),
-        IpAddr::V6(ip) => {
-            let [a, b, c, d, _, _, _, _] = ip.segments();
-            IpAddr::V6(Ipv6Addr::new(a, b, c, d, 0, 0, 0, 0))
-        }
-    }
+    crate::proxy::shared_state::pending_handshake_bucket_ip(peer_ip)
 }
 
 pub(super) fn auth_probe_backoff(fail_streak: u32) -> Duration {
@@ -266,6 +260,7 @@ pub(super) fn auth_probe_record_failure_with_state_in(
     peer_ip: IpAddr,
     now: Instant,
 ) {
+    let peer_ip = normalize_auth_probe_ip(peer_ip);
     auth_probe_record_failure_with_state_and_budget_in(shared, state, None, peer_ip, now);
 }
 
@@ -488,5 +483,39 @@ pub(super) async fn maybe_apply_server_hello_delay(config: &ProxyConfig) {
 
     if delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_auth_probe_ip_unmaps_ipv4_mapped_and_masks_native_ipv6() {
+        let mapped_a: IpAddr = "::ffff:198.51.100.1".parse().unwrap();
+        let mapped_b: IpAddr = "::ffff:198.51.100.2".parse().unwrap();
+        let v4_a: IpAddr = "198.51.100.1".parse().unwrap();
+        let v4_b: IpAddr = "198.51.100.2".parse().unwrap();
+
+        let norm_a = normalize_auth_probe_ip(mapped_a);
+        let norm_b = normalize_auth_probe_ip(mapped_b);
+        assert_eq!(norm_a, v4_a);
+        assert_eq!(norm_b, v4_b);
+        assert_ne!(norm_a, norm_b);
+        assert_ne!(norm_a, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+
+        let v6_same_a: IpAddr = "2001:db8:abcd:1234::1".parse().unwrap();
+        let v6_same_b: IpAddr = "2001:db8:abcd:1234:ffff::2".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:abcd:1235::1".parse().unwrap();
+        let v6_prefix: IpAddr = "2001:db8:abcd:1234::".parse().unwrap();
+        let v6_other_prefix: IpAddr = "2001:db8:abcd:1235::".parse().unwrap();
+
+        assert_eq!(normalize_auth_probe_ip(v6_same_a), v6_prefix);
+        assert_eq!(normalize_auth_probe_ip(v6_same_b), v6_prefix);
+        assert_eq!(normalize_auth_probe_ip(v6_other), v6_other_prefix);
+        assert_ne!(
+            normalize_auth_probe_ip(v6_same_a),
+            normalize_auth_probe_ip(v6_other)
+        );
     }
 }

@@ -10,7 +10,9 @@ use std::collections::hash_map::DefaultHasher;
 #[cfg(test)]
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+#[cfg(test)]
+use std::net::Ipv6Addr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
