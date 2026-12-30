@@ -80,6 +80,8 @@ async fn apply_rules_for_binary(
         .await?;
     }
 
+    run_command(binary, &iptables_loopback_return_args(chain), None).await?;
+
     for (idx, target) in targets.iter().enumerate() {
         for rule in iptables_synfix_rule_args(target, idx, family, namespace) {
             let refs: Vec<&str> = rule.iter().map(String::as_str).collect();
@@ -89,6 +91,10 @@ async fn apply_rules_for_binary(
     run_command(binary, &["-t", "filter", "-A", chain, "-j", "RETURN"], None).await?;
 
     Ok(())
+}
+
+fn iptables_loopback_return_args(chain: &str) -> [&str; 8] {
+    ["-t", "filter", "-A", chain, "-i", "lo", "-j", "RETURN"]
 }
 
 fn iptables_synfix_rule_args(
@@ -121,6 +127,7 @@ fn iptables_ios_accept_rule_args(
     args.extend(iptables_ios_match_args(family));
     args.extend(iptables_hashlimit_args(
         &hashlimit_name,
+        family,
         target.ios_seconds,
         target.ios_hitcount,
         target.ios_burst,
@@ -158,6 +165,7 @@ fn iptables_generic_accept_rule_args(
         iptables_base_rule_args(namespace.iptables_chain.as_str(), target.ip, target.port);
     args.extend(iptables_hashlimit_args(
         &hashlimit_name,
+        family,
         target.generic_seconds,
         target.generic_hitcount,
         target.generic_burst,
@@ -215,19 +223,25 @@ fn iptables_ios_match_args(family: IpTablesFamily) -> Vec<String> {
 
 fn iptables_hashlimit_args(
     name: &str,
+    family: IpTablesFamily,
     seconds: u32,
     hitcount: u32,
     burst: u32,
     expire_ms: u32,
     size: u32,
 ) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "-m".to_string(),
         "hashlimit".to_string(),
         "--hashlimit-name".to_string(),
         name.to_string(),
         "--hashlimit-mode".to_string(),
         "srcip".to_string(),
+    ];
+    if matches!(family, IpTablesFamily::V6) {
+        args.extend(["--hashlimit-srcmask".to_string(), "64".to_string()]);
+    }
+    args.extend([
         "--hashlimit-upto".to_string(),
         synlimit_rate_arg(seconds, hitcount),
         "--hashlimit-burst".to_string(),
@@ -236,7 +250,8 @@ fn iptables_hashlimit_args(
         expire_ms.to_string(),
         "--hashlimit-htable-size".to_string(),
         size.to_string(),
-    ]
+    ]);
+    args
 }
 
 fn iptables_reject_args() -> Vec<String> {
@@ -340,9 +355,11 @@ mod tests {
         assert!(has_pair(&rules[0], "--hashlimit-htable-expire", "60000"));
         assert!(has_pair(&rules[0], "--hashlimit-htable-size", "32768"));
         assert!(has_pair(&rules[0], "-j", "ACCEPT"));
+        assert!(!has_key(&rules[0], "--hashlimit-srcmask"));
         assert!(has_pair(&rules[1], "-j", "REJECT"));
         assert!(has_pair(&rules[1], "--reject-with", "tcp-reset"));
         assert!(has_pair(&rules[2], "--hashlimit-upto", "48/minute"));
+        assert!(!has_key(&rules[2], "--hashlimit-srcmask"));
         assert!(has_pair(&rules[3], "--reject-with", "tcp-reset"));
     }
 
@@ -355,6 +372,25 @@ mod tests {
         assert!(has_pair(&rules[0], "--length", "84"));
         assert!(has_pair(&rules[0], "--hl-lt", "65"));
         assert!(has_pair(&rules[0], "-d", "::1"));
+        assert!(has_pair(&rules[0], "--hashlimit-srcmask", "64"));
+        assert!(has_pair(&rules[2], "--hashlimit-srcmask", "64"));
+    }
+
+    #[test]
+    fn iptables_loopback_return_rule_excludes_lo() {
+        assert_eq!(
+            iptables_loopback_return_args("TMT_SYN_TEST"),
+            [
+                "-t",
+                "filter",
+                "-A",
+                "TMT_SYN_TEST",
+                "-i",
+                "lo",
+                "-j",
+                "RETURN"
+            ]
+        );
     }
 
     #[test]

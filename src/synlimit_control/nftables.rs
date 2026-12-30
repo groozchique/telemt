@@ -127,6 +127,7 @@ fn nft_synlimit_script(plan: NftApplyPlan<'_>, namespace: &SynLimitNamespace) ->
     script.push_str(&format!(
         "    type filter hook input priority {NFT_INPUT_PRIORITY}; policy accept;\n"
     ));
+    script.push_str("    iifname \"lo\" return\n");
     for (idx, target) in plan.v4_targets.iter().enumerate() {
         push_nft_v4_rules(&mut script, target, idx);
     }
@@ -173,7 +174,7 @@ fn push_nft_v6_rules(script: &mut String, target: &SynLimitRule, idx: usize) {
     let ios_rate = synlimit_rate_arg(target.ios_seconds, target.ios_hitcount);
     let generic_rate = synlimit_rate_arg(target.generic_seconds, target.generic_hitcount);
     script.push_str(&format!(
-        "    tcp flags & (fin|syn|rst|ack) == syn{daddr} meta length {IPV6_IOS_PACKET_LENGTH} ip6 hoplimit < {IOS_TTL_LIMIT} tcp dport {port} meter telemt_synfix_ios_v6_{idx} {{ ip6 saddr limit rate over {ios_rate} burst {ios_burst} packets }} reject with tcp reset\n",
+        "    tcp flags & (fin|syn|rst|ack) == syn{daddr} meta length {IPV6_IOS_PACKET_LENGTH} ip6 hoplimit < {IOS_TTL_LIMIT} tcp dport {port} meter telemt_synfix_ios_v6_{idx} {{ ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over {ios_rate} burst {ios_burst} packets }} reject with tcp reset\n",
         port = target.port,
         ios_burst = target.ios_burst,
     ));
@@ -182,7 +183,7 @@ fn push_nft_v6_rules(script: &mut String, target: &SynLimitRule, idx: usize) {
         port = target.port,
     ));
     script.push_str(&format!(
-        "    tcp flags & (fin|syn|rst|ack) == syn{daddr} tcp dport {port} meter telemt_synfix_v6_{idx} {{ ip6 saddr limit rate over {generic_rate} burst {generic_burst} packets }} reject with tcp reset\n",
+        "    tcp flags & (fin|syn|rst|ack) == syn{daddr} tcp dport {port} meter telemt_synfix_v6_{idx} {{ ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over {generic_rate} burst {generic_burst} packets }} reject with tcp reset\n",
         port = target.port,
         generic_burst = target.generic_burst,
     ));
@@ -255,9 +256,11 @@ mod tests {
 
         assert!(script.contains("table inet telemt_synlimit_test_a"));
         assert!(script.contains("type filter hook input priority -5; policy accept;"));
+        assert!(script.contains("    iifname \"lo\" return\n"));
+        assert!(script.find("iifname \"lo\" return") < script.find("tcp flags"));
         assert!(script.contains("ip daddr 203.0.113.7"));
         assert!(script.contains("meta length 64 ip ttl < 65"));
-        assert!(script.contains("limit rate over 12/second burst 24 packets"));
+        assert!(script.contains("ip saddr limit rate over 12/second burst 24 packets"));
         assert!(script.contains("limit rate over 48/minute burst 1 packets"));
         assert!(script.contains("reject with tcp reset"));
     }
@@ -276,10 +279,16 @@ mod tests {
         );
 
         assert!(script.contains("table inet telemt_synlimit_test_b"));
+        assert!(script.contains("    iifname \"lo\" return\n"));
+        assert!(script.find("iifname \"lo\" return") < script.find("tcp flags"));
         assert!(script.contains("ip6 daddr ::1"));
         assert!(script.contains("meta length 84 ip6 hoplimit < 65"));
-        assert!(script.contains("ip6 saddr limit rate over 12/second burst 24 packets"));
-        assert!(script.contains("ip6 saddr limit rate over 48/minute burst 1 packets"));
+        assert!(script.contains(
+            "ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 12/second burst 24 packets"
+        ));
+        assert!(script.contains(
+            "ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 48/minute burst 1 packets"
+        ));
     }
 
     #[test]
