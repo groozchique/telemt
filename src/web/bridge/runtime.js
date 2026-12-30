@@ -21,7 +21,7 @@ history.replaceState(null,'',location.pathname);
 let initialized=false,closed=false,port=null,sessionToken='',cleanupToken='',createStarted=false,socket=null,socketReady=false,carrier='';
 let upSequence=1,downCursor='0',upRunning=false,upLease=null,httpCarrier=null,upWindow=1;
 let helloFrame=null,helloTimer=null,welcomeSent=false,carrierAttempt=1,carrierFailure='',carrierCommitted=false,terminalFailure='';
-let negotiationStartedAt=0,carrierTimer=null,probeTimer=null,attemptController=null,attemptEpoch=1,candidateRunning=false,switching=false,currentAttempt=null;
+let negotiationStartedAt=0,carrierTimer=null,carrierTimerPausedAt=0,probeTimer=null,attemptController=null,attemptEpoch=1,candidateRunning=false,switching=false,currentAttempt=null;
 let recoveryController=null,recoveryCommit=null,recoveryReplaced=false,lastSchedulerWall=Date.now(),lastSchedulerMonotonic=performance.now(),schedulerGapPending=0,schedulerTimer=null;
 const pending=[],upPending=[],recoveryPending=[],lanes=new Map(),closedLanes=new Set(),closedLaneOrder=[];
 const canonicalFailures=['timeout','network','upgrade','http','protocol'];
@@ -60,7 +60,7 @@ function resolveRecoveryCommit(){
 }
 function retireCarrier(policy){
  stopHttp(false);upWindow=1;
- recoveryReplaced=true;attemptEpoch++;if(carrierTimer)clearTimeout(carrierTimer);carrierTimer=null;clearProbeTimer();
+ recoveryReplaced=true;attemptEpoch++;if(carrierTimer)clearTimeout(carrierTimer);carrierTimer=null;carrierTimerPausedAt=0;clearProbeTimer();
  if(attemptController)attemptController.abort();attemptController=null;
  if(socket){const previous=socket;socket=null;previous.close()}socketReady=false;cancelBatch(upLease);releasePending(upPending,null);
  for(const lane of lanes.values()){
@@ -83,7 +83,7 @@ function retireCarrier(policy){
 }
 function replaceCarrier(policy,signal,remaining){
  if(closed||!helloFrame||!port)throw failure('protocol','missing recovery owner');
- retireCarrier(policy);negotiationStartedAt=Date.now();armCarrierDeadline(attemptEpoch);
+ retireCarrier(policy);if(negotiationEnabled){negotiationStartedAt=Date.now();armCarrierDeadline(attemptEpoch)}
  return new Promise((resolve,reject)=>{
   const abort=()=>rejectRecoveryCommit(failure('timeout','recovery deadline'));
   recoveryCommit={resolve,reject,signal,abort};signal.addEventListener('abort',abort,{once:true});
@@ -157,7 +157,7 @@ function advanceConfirmed(reason,epoch){
  if(closed||carrierCommitted||epoch!==attemptEpoch)return;
  resetCandidate();
  if(carrierAttempt>=negotiatedCandidateCount||Date.now()>=negotiationStartedAt+negotiatedFinalDeadline*1000){switching=false;fail(reason);return}
- carrierAttempt++;carrierFailure=reason;attemptEpoch++;const nextEpoch=attemptEpoch;switching=false;
+ carrierAttempt++;carrierFailure=reason;attemptEpoch++;const nextEpoch=attemptEpoch;switching=false;carrierTimerPausedAt=0;
  status('reconnecting');armCarrierDeadline(nextEpoch);createSession(nextEpoch);
 }
 function advanceCarrier(reason,epoch){
@@ -194,6 +194,7 @@ async function resolveAttempt(reason,epoch,snapshot){
 function startCandidate(probe,epoch){
  if(!probe||closed||carrierCommitted||!sessionToken||candidateRunning||epoch!==attemptEpoch)return;
  clearProbeTimer();candidateRunning=true;
+ if(negotiationEnabled&&!carrierTimer){if(carrierAttempt===1)negotiationStartedAt=Date.now();else if(carrierTimerPausedAt)negotiationStartedAt+=Date.now()-carrierTimerPausedAt;carrierTimerPausedAt=0;armCarrierDeadline(epoch)}
  if(carrier==='https')probeHttp(probe,null,epoch);
  else if(carrier==='https-lanes')probeHttp(probe,probe.id,epoch);
  else if(carrier==='websocket')openCandidateSocket(probe,null,epoch);
@@ -201,7 +202,7 @@ function startCandidate(probe,epoch){
  else advanceCarrier('protocol',epoch);
 }
 function maybeStartCandidate(){
- if(closed||carrierCommitted||!sessionToken)return;if(candidateRunning){try{flushHttpPending()}catch(error){fail(failureReason(error,'protocol'))}return}const epoch=attemptEpoch;
+ if(closed||carrierCommitted||!sessionToken)return;if(candidateRunning){try{flushHttpPending()}catch(error){fail(error&&error.telemtReason==='capacity'?'capacity':failureReason(error,'protocol'))}return}const epoch=attemptEpoch;
  let probe;try{probe=findProbe(true)}catch(error){fail('protocol');return}if(!probe)return;
  if(!probeCoalesceMs||probe.hasData){startCandidate(probe,epoch);return}
  if(probeTimer)return;const owner={epoch,timer:null};
@@ -226,6 +227,7 @@ async function createSession(epoch){
   if(!welcomeSent){welcomeSent=true;port.postMessage(welcome,[welcome]);status('connecting')}
   if(carrier==='websocket')openCandidateSocket(null,null,epoch);
   maybeStartCandidate();
+  if(!carrierCommitted&&!candidateRunning&&!probeTimer&&carrierTimer&&(carrier!=='websocket'||socketReady)){clearTimeout(carrierTimer);carrierTimer=null;carrierTimerPausedAt=Date.now()}
  }catch(error){if(closed||epoch!==attemptEpoch)return;advanceCarrier(failureReason(error,'network'),epoch)}
 }
 function stopHttp(restore){
@@ -242,9 +244,9 @@ function probeHttp(probe,laneID,epoch){
   token,window:upWindow,method:carrierMethod,lanes:carrier==='https-lanes',buffers,options,request,
   queueLimit:()=>queueLimit,batchLimit:()=>batchLimit,committed:()=>carrierCommitted,failure,cancel:responseBody.cancel,
   alive:lane=>!closed&&epoch===attemptEpoch&&token===sessionToken&&(!lane||lanes.get(lane.id)===lane),
-  commit:()=>commitCarrier(null,epoch),recover:recoverTransport,connected:()=>status('connected'),
-  traffic:(up,down)=>port.postMessage({t:'traffic',up,down}),
-  deliver:data=>{observeServerFrames(data);port.postMessage({t:'traffic',up:0,down:data.byteLength});port.postMessage(data,[data])},
+  commit:()=>commitCarrier(null,epoch),recover:recoverTransport,connected:()=>{resetScheduler();status('connected')},
+  traffic:(up,down)=>{if(carrierCommitted)resetScheduler();port.postMessage({t:'traffic',up,down})},
+  deliver:data=>{resetScheduler();observeServerFrames(data);port.postMessage({t:'traffic',up:0,down:data.byteLength});port.postMessage(data,[data])},
   lane:(id,type)=>{
    let lane=lanes.get(id);if(!lane&&(type===2||type===3||type===4))return null;
    if(!lane&&closedLanes.has(id))throw failure('protocol','closed lane reused');
@@ -253,13 +255,13 @@ function probeHttp(probe,laneID,epoch){
   },
   finish:finishLane,failed:error=>{if(closed||epoch!==attemptEpoch)return;if(carrierCommitted)fail(failureReason(error,'network'));else advanceCarrier(failureReason(error,'network'),epoch)}
  });
- try{flushHttpPending()}catch(error){fail(failureReason(error,'protocol'))}
+ try{flushHttpPending()}catch(error){fail(error&&error.telemtReason==='capacity'?'capacity':failureReason(error,'protocol'))}
 }
 function commitCarrier(probe,epoch){
  if(closed||carrierCommitted||epoch!==attemptEpoch)return;
  if(switching){fail('protocol');return}
  clearProbeTimer();try{if(probe)consumeProbe(probe)}catch(error){fail('protocol');return}
- carrierCommitted=true;candidateRunning=false;if(carrierTimer)clearTimeout(carrierTimer);carrierTimer=null;
+ carrierCommitted=true;candidateRunning=false;if(carrierTimer)clearTimeout(carrierTimer);carrierTimer=null;carrierTimerPausedAt=0;
  resetScheduler();
  attemptController=null;currentAttempt=null;
  status('connected');
@@ -272,7 +274,7 @@ function queueCarrier(data){
   if(carrier==='https'||carrier==='https-lanes')httpCarrier.enqueue(data);
   else if(carrier==='websocket')queueSocket(data);
   else for(const value of splitFrames(data)){if(closed)break;queueLane(value)}
- }catch(error){fail('protocol')}
+ }catch(error){fail(error&&error.telemtReason==='capacity'?'capacity':failureReason(error,'protocol'))}
 }
 function sendCandidateSocket(next){
  const state=next.telemt;if(!state||state.sent||next.readyState!==WebSocket.OPEN||!state.probe)return;
@@ -292,7 +294,10 @@ function openCandidateSocket(probe,laneID,epoch){
  if(lane)lane.socket=next;else socket=next;
  next.onopen=()=>{
   const state=next.telemt;if(closed||state.epoch!==attemptEpoch){next.close();return}state.opened=true;
-  if(state.lane){state.lane.ready=true}else socketReady=true;sendCandidateSocket(next);
+  if((!negotiationEnabled||!state.probe)&&state.openTimer){clearTimeout(state.openTimer);state.openTimer=null}
+  if(state.lane){state.lane.ready=true}else socketReady=true;
+  if(negotiationEnabled&&!state.probe&&!candidateRunning&&!probeTimer&&carrierTimer){clearTimeout(carrierTimer);carrierTimer=null;carrierTimerPausedAt=Date.now()}
+  sendCandidateSocket(next);
  };
  next.onmessage=event=>{
   const state=next.telemt;if(closed||state.epoch!==attemptEpoch||!(event.data instanceof ArrayBuffer))return;
@@ -301,8 +306,9 @@ function openCandidateSocket(probe,laneID,epoch){
   try{
    if(state.lane){const values=splitFrames(event.data);for(const value of values)if(value.id!==state.lane.id)throw new Error('cross-lane frame');if(values.some(value=>value.type===3))state.lane.remoteClosed=true}
    else{const bound=frameBound(event.data,4096,batchLimit);if(bound.bytes!==event.data.byteLength)throw new Error('invalid frame batch')}
+   observeServerFrames(event.data);
   }catch(error){if(state.lane)finishLane(state.lane,true);else fail('protocol');return}
-  observeServerFrames(event.data);port.postMessage({t:'traffic',up:0,down:event.data.byteLength});port.postMessage(event.data,[event.data]);status('connected');
+  resetScheduler();port.postMessage({t:'traffic',up:0,down:event.data.byteLength});port.postMessage(event.data,[event.data]);status('connected');
  };
  next.onerror=()=>{};
  next.onclose=()=>{
@@ -364,7 +370,7 @@ function openLaneSocket(lane){
   if(closed||lanes.get(lane.id)!==lane||lane.socket!==opened||!(event.data instanceof ArrayBuffer)){finishLane(lane,true);return}
   let values;try{values=splitFrames(event.data);for(const value of values)if(value.id!==lane.id)throw new Error('cross-lane frame')}catch(error){finishLane(lane,true);return}
   if(values.some(value=>value.type===3))lane.remoteClosed=true;
-  observeServerFrames(event.data);port.postMessage({t:'traffic',up:0,down:event.data.byteLength});port.postMessage(event.data,[event.data]);status('connected');
+  resetScheduler();observeServerFrames(event.data);port.postMessage({t:'traffic',up:0,down:event.data.byteLength});port.postMessage(event.data,[event.data]);status('connected');
  };
  lane.socket.onerror=()=>{};lane.socket.onclose=()=>finishSocket(upgraded?'network':'upgrade');
 }

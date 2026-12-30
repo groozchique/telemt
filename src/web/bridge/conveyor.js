@@ -80,7 +80,9 @@ function create(settings){
      if(!alive(channel))return;
      if(!ready){settings.failed(error);return}
      const recovered=await settings.recover(error,async(signal,remaining)=>{
-      const response=await settings.request('/api/v1/down',Object.assign({},frozen,{signal}),remaining,2,channel.receiver.read);
+      const start=remaining(),cap=start<=0?0:Math.max(1,Math.min(Math.floor(start*0.5),Math.max(1000,Math.floor(start*0.4))));
+      const replayRemaining=()=>Math.max(0,cap-(start-remaining()));
+      const response=await settings.request('/api/v1/down',Object.assign({},frozen,{signal}),replayRemaining,2,channel.receiver.read);
       if(response.status!==200&&response.status!==204)throw settings.failure('http','downlink replay rejected');
      });
      if(!recovered||!alive(channel))return;

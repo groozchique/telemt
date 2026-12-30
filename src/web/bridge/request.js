@@ -49,9 +49,9 @@ function create(settings){
  async function send(path,frozenOptions,remainingBudget,maxAttempts,receiver){
   let delay=250,attempt=0,lastReason='network';maxAttempts=maxAttempts||9;
   const attempts=()=>typeof maxAttempts==='function'?maxAttempts():maxAttempts;
-  const initialBudget=remainingBudget?Math.min(settings.retryMs(),remainingBudget()):settings.retryMs();
-  const deadline=Date.now()+Math.max(0,initialBudget),external=frozenOptions.signal;
   const attemptLimit=path==='/api/v1/down'?settings.longPollMs()+settings.requestMs():settings.requestMs();
+  const initialBudget=remainingBudget?Math.min(settings.retryMs(),remainingBudget()):Math.max(settings.retryMs(),attemptLimit);
+  const deadline=Date.now()+Math.max(0,initialBudget),external=frozenOptions.signal;
   while(attempt<attempts()){
    if(settings.closed()||(external&&external.aborted))throw new Error('request aborted');
    const remaining=Math.min(deadline-Date.now(),remainingBudget?remainingBudget():Infinity);if(remaining<=0)break;attempt++;
@@ -79,7 +79,8 @@ function create(settings){
     controller.abort();
     if(settings.closed()||(external&&external.aborted))throw error;
     if(timedOut)lastReason='timeout';
-    if(settings.reason(error,'')==='protocol')throw error;
+    else lastReason=settings.reason(error,'network');
+    if(lastReason==='protocol')throw error;
    }finally{clearTimeout(timer);if(external)external.removeEventListener('abort',abort)}
    const after=Math.min(deadline-Date.now(),remainingBudget?remainingBudget():Infinity);if(attempt>=attempts()||after<=0)break;
    settings.retrying();

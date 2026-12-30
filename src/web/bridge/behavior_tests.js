@@ -37,7 +37,7 @@ function environment(page,android=false){
  const send=data=>android?context.TelegramWebProxy.onmessage({data}):port.onmessage({data});
  const pending=suffix=>requests.filter(r=>r.url.endsWith(suffix)&&!r.answered);
  const answer=(request,status,body=null,headers={})=>{request.answered=true;request.resolve({status,headers:new Headers(headers),body:body===null?null:new ReadableStream({start(c){c.enqueue(new Uint8Array(body));c.close()}})})};
- return {context,send,pending,answer,received,requests,async tick(ms){const until=now+ms;for(;;){const entry=[...timers].filter(([,t])=>t.at<=until).sort((a,b)=>a[1].at-b[1].at)[0];if(!entry)break;now=entry[1].at;timers.delete(entry[0]);entry[1].fn();await flush()}now=until;await flush()},close(){events.get('pagehide')();}};
+ return {context,send,pending,answer,received,requests,stall(ms){now+=ms},async tick(ms){const until=now+ms;for(;;){const entry=[...timers].filter(([,t])=>t.at<=until).sort((a,b)=>a[1].at-b[1].at)[0];if(!entry)break;now=entry[1].at;timers.delete(entry[0]);entry[1].fn();await flush()}now=until;await flush()},close(){events.get('pagehide')();}};
 }
 async function session(page,carrier='https',window=1,android=false){
  const env=environment(page,android);env.send(frame(16,0,[1]));await flush();
@@ -376,6 +376,118 @@ test('post-commit websocket lane stays open past websocketOpenMs without downlin
  const upload=frame(2,2,[7]);env.send(upload);await flush();
  assert.deepEqual(new Uint8Array(lane.sent.at(-1)),new Uint8Array(upload));
  env.close();await flush();
+});
+
+test('idle HTTPS downlink recovery caps replay and replaces session when long_poll_secs > bridge_recovery_secs',async page=>{
+ const env=await session(page,'https',4);env.send(frame(1,1));await flush();ack(env,env.pending('/api/v1/up')[0]);await flush();
+ const down=env.pending('/api/v1/down')[0];assert.ok(down);
+ down.answered=true;down.reject(new Error('idle reset'));await flush();
+ const replay=env.pending('/api/v1/down')[0];assert.ok(replay,'downReplay starts immediately');
+ await env.tick(6000);
+ const recoveries=env.requests.filter(r=>r.options.headers?.Accept==='application/vnd.telemt.web-recovery+json');
+ assert.equal(recoveries.length,1,'downReplay aborts early and loads recovery policy with budget left');
+ assert.ok(!env.received.some(v=>v?.t==='close'),'bridge must not die on recovery deadline');
+ const policy={v:1,bootstrap:'C'.repeat(43),limits:{carrier_batch_bytes:2097152,pending_bytes_per_session:33554432,pending_items_per_session:16384,max_streams_per_session:1024},timeouts:{long_poll_secs:25,bridge_request_secs:10,bridge_retry_secs:90,bridge_recovery_secs:15,websocket_open_secs:15,reconnect_grace_secs:120},negotiation:{enabled:true,candidate_count:4,deadlines_secs:[3,5,8,12],carrier_probe_coalesce_ms:0}};
+ env.answer(recoveries[0],200,new TextEncoder().encode(JSON.stringify(policy)),{'Content-Type':'application/vnd.telemt.web-recovery+json'});await flush();
+ const replacement=env.pending('/api/v1/session')[0];assert.ok(replacement);
+ env.answer(replacement,200,frame(17),{'X-Session-Token':'D'.repeat(43),'X-Down-Cursor':'0','X-Carrier-Mode':'https','X-Carrier-Attempt':'1','X-Carrier-Candidate-Count':'4','X-Carrier-Deadline':'12','X-Carrier-State':'provisional','X-Telemt-Up-Window':'4'});await flush();
+ env.send(frame(1,2));await flush();ack(env,env.pending('/api/v1/up')[0]);await flush();
+ assert.ok(!env.received.some(v=>v?.t==='close'));env.close();await flush();
+});
+
+test('decoy 204 and 200 without X-Down-Cursor enter bounded recovery instead of looping or killing bridge',async page=>{
+ for(const [status,body] of [[204,null],[200,new TextEncoder().encode('<html>decoy</html>')]]){
+  const env=await session(page,'https',4);env.send(frame(1,1));await flush();ack(env,env.pending('/api/v1/up')[0]);await flush();
+  env.answer(env.pending('/api/v1/down')[0],status,body,{});await flush();
+  assert.ok(!env.received.some(v=>v?.t==='close'),status+' without cursor must not terminate as protocol');
+  const firstReplay=env.pending('/api/v1/down')[0];assert.ok(firstReplay,'enters recovery replay');
+  env.answer(firstReplay,status,body,{});await flush();await env.tick(1000);
+  const secondReplay=env.pending('/api/v1/down')[0];assert.ok(secondReplay,'bounded second replay attempt');
+  env.answer(secondReplay,status,body,{});await flush();
+  const recoveries=env.requests.filter(r=>r.options.headers?.Accept==='application/vnd.telemt.web-recovery+json');
+  assert.equal(recoveries.length,1,status+' without cursor escalates to session recovery');
+  assert.equal(env.requests.filter(r=>r.url.endsWith('/api/v1/down')).length,3,'no 0ms tight loop');
+  assert.ok(!env.received.some(v=>v?.t==='close'));env.close();await flush();
+ }
+});
+
+test('fixed-carrier websocket onopen and replaceCarrier do not prematurely kill an idle socket',async page=>{
+ const fixedPage=page.replace('let negotiationEnabled=true','let negotiationEnabled=false');
+ const env=environment(fixedPage),sockets=[];
+ env.context.WebSocket=class {
+  static OPEN=1;static CLOSING=2;
+  constructor(url,protocol){this.url=url;this.protocol=protocol;this.readyState=0;this.bufferedAmount=0;this.sent=[];sockets.push(this)}
+  open(){this.readyState=1;this.onopen?.()}
+  send(data){assert.equal(this.readyState,1);this.sent.push(structuredClone(data))}
+  receive(data){this.onmessage?.({data})}
+  close(){if(this.readyState>=2)return;this.readyState=3;Promise.resolve().then(()=>this.onclose?.())}
+ };
+ env.send(frame(16,0,[1]));await flush();
+ env.answer(env.pending('/api/v1/session')[0],200,frame(17),{'X-Session-Token':'B'.repeat(43),'X-Down-Cursor':'0','X-Carrier-Mode':'websocket'});await flush();
+ assert.equal(sockets.length,1);sockets[0].open();await flush();
+ await env.tick(16000);
+ assert.equal(sockets[0].readyState,1,'idle fixed-carrier socket must not be killed by openTimer');
+ assert.ok(!env.received.some(v=>v?.t==='close'));
+ env.send(frame(1,1));await flush();assert.equal(sockets[0].sent.length,1);
+ sockets[0].close();await flush();
+ const recovery=env.requests.find(r=>r.options.headers?.Accept==='application/vnd.telemt.web-recovery+json');assert.ok(recovery);
+ const policy={v:1,bootstrap:'C'.repeat(43),limits:{carrier_batch_bytes:2097152,pending_bytes_per_session:33554432,pending_items_per_session:16384,max_streams_per_session:1024},timeouts:{long_poll_secs:25,bridge_request_secs:10,bridge_retry_secs:90,bridge_recovery_secs:15,websocket_open_secs:15,reconnect_grace_secs:120},negotiation:{enabled:false,candidate_count:1,deadlines_secs:[3,5,8,12],carrier_probe_coalesce_ms:0}};
+ env.answer(recovery,200,new TextEncoder().encode(JSON.stringify(policy)),{'Content-Type':'application/vnd.telemt.web-recovery+json'});await flush();
+ env.answer(env.pending('/api/v1/session')[0],200,frame(17),{'X-Session-Token':'D'.repeat(43),'X-Down-Cursor':'0','X-Carrier-Mode':'websocket'});await flush();
+ assert.equal(sockets.length,2);sockets[1].open();await flush();
+ await env.tick(5000);
+ assert.equal(sockets[1].readyState,1,'fixed-carrier replaceCarrier must not arm carrierTimer');
+ assert.ok(!env.received.some(v=>v?.t==='close'));
+ env.send(frame(1,2));await flush();assert.equal(sockets[1].sent.length,1);
+ env.close();await flush();
+});
+
+test('live transport activity resets schedulerGap so background timer clamping does not tear down session',async page=>{
+ const {env,sockets,recoveries}=await laneSession(page);
+ env.stall(130000);await env.tick(0);
+ sockets[0].receive(frame(2,1,[9]));await flush();
+ const statusesBefore=env.received.filter(v=>v?.t==='status'&&v.state==='reconnecting').length;
+ env.send(frame(2,1,[7]));await flush();
+ assert.equal(env.received.filter(v=>v?.t==='status'&&v.state==='reconnecting').length,statusesBefore,'no false reconnecting');
+ assert.equal(recoveries().length,0,'live websocket activity prevents false schedulerGap recovery');
+ env.close();await flush();
+});
+
+test('normal downlink budget honors long_poll_secs when greater than bridge_retry_secs',async page=>{
+ const shortRetryPage=page.replace('bridgeRetryMs=90*1000','bridgeRetryMs=10*1000');
+ const env=await session(shortRetryPage,'https',4);env.send(frame(1,1));await flush();ack(env,env.pending('/api/v1/up')[0]);await flush();
+ const down=env.pending('/api/v1/down')[0];assert.ok(down);
+ await env.tick(15000);
+ assert.ok(!down.options.signal.aborted,'downlink must not time out at bridge_retry_secs when long_poll_secs is larger');
+ env.answer(down,204,null,{'X-Down-Cursor':'0'});await flush();
+ assert.ok(env.pending('/api/v1/down').length===1);env.close();await flush();
+});
+
+test('idle carrierTimer pause rebases negotiationStartedAt on attempt >= 2',async page=>{
+ const env=environment(page),sockets=[];
+ env.context.WebSocket=class {
+  static OPEN=1;static CLOSING=2;
+  constructor(url,protocol){this.url=url;this.protocol=protocol;this.readyState=0;this.bufferedAmount=0;this.sent=[];sockets.push(this)}
+  open(){this.readyState=1;this.onopen?.()}
+  send(data){assert.equal(this.readyState,1);this.sent.push(structuredClone(data))}
+  receive(data){this.onmessage?.({data})}
+  close(){if(this.readyState>=2)return;this.readyState=3;Promise.resolve().then(()=>this.onclose?.())}
+ };
+ env.send(frame(16,0,[1]));await flush();
+ env.answer(env.pending('/api/v1/session')[0],200,frame(17),{'X-Session-Token':'B'.repeat(43),'X-Down-Cursor':'0','X-Carrier-Mode':'websocket','X-Carrier-Attempt':'1','X-Carrier-Candidate-Count':'4','X-Carrier-Deadline':'12','X-Carrier-State':'provisional','X-Telemt-Up-Window':'4'});await flush();
+ assert.equal(sockets.length,1);
+ sockets[0].close();await flush();
+ const second=env.pending('/api/v1/session')[0];assert.ok(second,'attempt 2 requested after WS upgrade failure');
+ assert.equal(second.options.headers['X-Carrier-Attempt'],'2');
+ env.answer(second,200,frame(17),{'X-Session-Token':'C'.repeat(43),'X-Down-Cursor':'0','X-Carrier-Mode':'https','X-Carrier-Attempt':'2','X-Carrier-Candidate-Count':'4','X-Carrier-Deadline':'12','X-Carrier-State':'provisional','X-Telemt-Up-Window':'4'});await flush();
+ await env.tick(15000);
+ assert.ok(!env.received.some(v=>v?.t==='close'),'attempt 2 idle wait past final deadline must not fail');
+ assert.equal(env.requests.filter(r=>r.url.endsWith('/api/v1/session')).length,2,'must not advance carrier while idle');
+ env.send(frame(1,1));await flush();
+ const up=env.pending('/api/v1/up')[0];assert.ok(up,'OPEN sent on attempt 2 HTTPS');
+ ack(env,up);await flush();
+ assert.ok(env.received.some(v=>v?.t==='status'&&v.state==='connected'));
+ assert.ok(!env.received.some(v=>v?.t==='close'));env.close();await flush();
 });
 
 (async()=>{const page=renderedPage();let failed=0;for(const {name,run} of tests){let timer;try{await Promise.race([run(page),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('test made no bounded progress')),5000)})]);console.log('ok - '+name)}catch(error){failed++;console.error('not ok - '+name+'\n'+error.stack)}finally{clearTimeout(timer)}}if(failed)process.exitCode=1})();

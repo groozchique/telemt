@@ -31,11 +31,14 @@ function create(settings){
   if(response.status===204){
    settings.cancel(response);if(transaction)throw protocol('missing replay batch');
    const cursor=response.headers.get('X-Down-Cursor');
-   if(cursor!==null&&cursor!==settings.cursor())throw protocol('changed empty cursor');
+   if(cursor===null)throw settings.failure('http','missing downlink cursor');
+   if(cursor!==settings.cursor())throw protocol('changed empty cursor');
    if(response.headers.get('X-Lane-Closed')==='1')settings.finished();
    return new ArrayBuffer(0);
   }
-  const next=response.headers.get('X-Down-Cursor')||'',base=settings.cursor();
+  const rawNext=response.headers.get('X-Down-Cursor'),base=settings.cursor();
+  if(rawNext===null){settings.cancel(response);if(!transaction)throw settings.failure('http','missing downlink cursor');throw protocol('invalid downlink cursor')}
+  const next=rawNext;
   if(!/^[1-9]\d*$/.test(next)||BigInt(next)!==BigInt(base)+1n||BigInt(next)>18446744073709551615n)throw protocol('invalid downlink cursor');
   const length=response.headers.get('Content-Length');let declared=null;
   if(length!==null){if(!/^(0|[1-9]\d*)$/.test(length))throw protocol('invalid response length');declared=Number(length);if(!Number.isSafeInteger(declared)||declared===0||declared>settings.limit())throw protocol('response body overflow');}
