@@ -105,6 +105,13 @@ pub async fn connect_socks5(
                     .await
                     .map_err(ProxyError::Io)?;
 
+                if auth_resp[0] != 0x01 {
+                    return Err(ProxyError::Proxy(format!(
+                        "Invalid SOCKS5 auth version: {}",
+                        auth_resp[0]
+                    )));
+                }
+
                 if auth_resp[1] != 0 {
                     return Err(ProxyError::Proxy(
                         "SOCKS5 authentication failed".to_string(),
@@ -145,6 +152,13 @@ pub async fn connect_socks5(
     // Response
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await.map_err(ProxyError::Io)?;
+
+    if head[0] != 0x05 {
+        return Err(ProxyError::Proxy(format!(
+            "Invalid SOCKS5 response version: {}",
+            head[0]
+        )));
+    }
 
     if head[1] != 0 {
         return Err(ProxyError::Proxy(format!(
@@ -193,4 +207,76 @@ pub async fn connect_socks5(
     };
 
     Ok(SocksBoundAddr { addr: bound_addr })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn connect_socks5_rejects_invalid_auth_reply_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let target: SocketAddr = "198.51.100.10:443".parse().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 4];
+            sock.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 2, 0, 2]);
+            sock.write_all(&[5, 2]).await.unwrap();
+
+            let mut auth_req = [0u8; 11];
+            sock.read_exact(&mut auth_req).await.unwrap();
+            assert_eq!(auth_req[0], 1);
+            // Invalid RFC 1929 auth reply version (0x05 instead of 0x01) with success status.
+            sock.write_all(&[0x05, 0x00]).await.unwrap();
+        });
+
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let err = connect_socks5(&mut stream, target, Some("user"), Some("pass"))
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert!(
+            matches!(&err, ProxyError::Proxy(msg) if msg.contains("auth version")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_socks5_rejects_invalid_connect_reply_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let target: SocketAddr = "198.51.100.10:443".parse().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            sock.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            sock.write_all(&[5, 0]).await.unwrap();
+
+            let mut req = [0u8; 10];
+            sock.read_exact(&mut req).await.unwrap();
+            assert_eq!(req[0], 5);
+            // Invalid RFC 1928 CONNECT reply version (0x04 instead of 0x05) with success REP.
+            sock.write_all(&[0x04, 0x00, 0x00, 0x01, 198, 51, 100, 1, 0x1f, 0x90])
+                .await
+                .unwrap();
+        });
+
+        let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+        let err = connect_socks5(&mut stream, target, None, None)
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert!(
+            matches!(&err, ProxyError::Proxy(msg) if msg.contains("response version")),
+            "unexpected error: {err}"
+        );
+    }
 }
