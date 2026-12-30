@@ -158,7 +158,9 @@ fn resolve_static_path<'a>(path: &str, site: &'a crate::config::WebStaticSite) -
     if !path.starts_with('/')
         || path.contains('\\')
         || path.contains("//")
-        || path.split('/').any(|part| matches!(part, "." | ".."))
+        || path
+            .split('/')
+            .any(|part| part.starts_with('.') && part != ".well-known")
     {
         return None;
     }
@@ -196,10 +198,7 @@ async fn proxy_to_upstream(
     runtime: &WebProcessRuntime,
 ) -> HttpResponse {
     let request_deadline = super::request_deadline(&request);
-    remove_hop_by_hop(request.headers_mut());
-    if let Ok(host) = HeaderValue::from_str(authority) {
-        request.headers_mut().insert(header::HOST, host);
-    }
+    prepare_upstream_headers(request.headers_mut(), authority);
     let path_and_query = request
         .uri()
         .path_and_query()
@@ -209,17 +208,24 @@ async fn proxy_to_upstream(
         return decoy_failure(runtime, WebDecoyUpstreamOutcome::RequestError);
     };
     *request.uri_mut() = uri;
-    let _deadline_lease = match lease_deadline(request_deadline.as_ref(), header_timeout) {
+    let Some(deadline) = tokio::time::Instant::now().checked_add(header_timeout) else {
+        return decoy_failure(runtime, WebDecoyUpstreamOutcome::DeadlineExhausted);
+    };
+    let _deadline_lease = match lease_deadline_until(request_deadline.as_ref(), deadline) {
         Ok(lease) => lease,
         Err(()) => {
             return decoy_failure(runtime, WebDecoyUpstreamOutcome::DeadlineExhausted);
         }
     };
-    let stream = match connect_upstream(addr, header_timeout).await {
+    let stream = match connect_upstream(
+        addr,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+    )
+    .await
+    {
         Ok(stream) => stream,
         Err(outcome) => return decoy_failure(runtime, outcome),
     };
-    drop(_deadline_lease);
     let max_header_bytes = runtime
         .active_generation()
         .config()
@@ -228,14 +234,8 @@ async fn proxy_to_upstream(
         .max_header_bytes;
     let mut builder = hyper::client::conn::http1::Builder::new();
     builder.max_buf_size(max_header_bytes);
-    let _deadline_lease = match lease_deadline(request_deadline.as_ref(), header_timeout) {
-        Ok(lease) => lease,
-        Err(()) => {
-            return decoy_failure(runtime, WebDecoyUpstreamOutcome::DeadlineExhausted);
-        }
-    };
     let (mut sender, connection) =
-        match tokio::time::timeout(header_timeout, builder.handshake(TokioIo::new(stream))).await {
+        match tokio::time::timeout_at(deadline, builder.handshake(TokioIo::new(stream))).await {
             Ok(Ok(parts)) => parts,
             Ok(Err(_)) => {
                 return decoy_failure(runtime, WebDecoyUpstreamOutcome::HttpHandshakeError);
@@ -244,26 +244,18 @@ async fn proxy_to_upstream(
                 return decoy_failure(runtime, WebDecoyUpstreamOutcome::HttpHandshakeTimeout);
             }
         };
-    drop(_deadline_lease);
     runtime.spawn_auxiliary(async move {
         let _ = connection.await;
     });
-    let _deadline_lease = match lease_deadline(request_deadline.as_ref(), header_timeout) {
-        Ok(lease) => lease,
-        Err(()) => {
-            return decoy_failure(runtime, WebDecoyUpstreamOutcome::DeadlineExhausted);
+    let mut response = match tokio::time::timeout_at(deadline, sender.send_request(request)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(_)) => {
+            return decoy_failure(runtime, WebDecoyUpstreamOutcome::RequestError);
+        }
+        Err(_) => {
+            return decoy_failure(runtime, WebDecoyUpstreamOutcome::ResponseHeadTimeout);
         }
     };
-    let mut response =
-        match tokio::time::timeout(header_timeout, sender.send_request(request)).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) => {
-                return decoy_failure(runtime, WebDecoyUpstreamOutcome::RequestError);
-            }
-            Err(_) => {
-                return decoy_failure(runtime, WebDecoyUpstreamOutcome::ResponseHeadTimeout);
-            }
-        };
     drop(_deadline_lease);
     runtime
         .telemetry()
@@ -273,6 +265,14 @@ async fn proxy_to_upstream(
         body.map_err(|error| -> BoxError { Box::new(error) })
             .boxed_unsync()
     })
+}
+
+fn prepare_upstream_headers(headers: &mut hyper::HeaderMap, authority: &str) {
+    remove_hop_by_hop(headers);
+    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    if let Ok(host) = HeaderValue::from_str(authority) {
+        headers.insert(header::HOST, host);
+    }
 }
 
 async fn connect_upstream(
@@ -297,12 +297,12 @@ fn decoy_failure(runtime: &WebProcessRuntime, outcome: WebDecoyUpstreamOutcome) 
     bad_gateway()
 }
 
-fn lease_deadline(
+fn lease_deadline_until(
     deadline: Option<&super::activity::RequestDeadlineHandle>,
-    timeout: Duration,
+    until: tokio::time::Instant,
 ) -> Result<Option<super::activity::RequestDeadlineLease>, ()> {
     match deadline {
-        Some(deadline) => deadline.lease_for(timeout).map(Some).ok_or(()),
+        Some(deadline) => deadline.lease_until(until).map(Some).ok_or(()),
         None => Ok(None),
     }
 }
@@ -321,12 +321,14 @@ fn sanitize_transport_request<B>(request: &mut Request<B>) {
         HeaderName::from_static("x-down-cursor"),
         HeaderName::from_static("x-lane-id"),
         HeaderName::from_static("x-up-seq"),
+        HeaderName::from_static("x-telemt-up-confirmed"),
+        HeaderName::from_static("x-telemt-up-window"),
+        HeaderName::from_static("x-carrier-capabilities"),
+        HeaderName::from_static("x-carrier-attempt"),
+        HeaderName::from_static("x-carrier-failure"),
     ] {
         request.headers_mut().remove(name);
     }
-    request
-        .headers_mut()
-        .insert(header::CONNECTION, HeaderValue::from_static("close"));
 }
 
 fn remove_hop_by_hop(headers: &mut hyper::HeaderMap) {
@@ -371,6 +373,102 @@ mod tests {
         };
         assert!(resolve_static_path("/../index.html", &site).is_none());
         assert!(resolve_static_path("//index.html", &site).is_none());
+    }
+
+    #[test]
+    fn static_resolver_rejects_dotfiles_except_well_known() {
+        let mut assets = std::collections::BTreeMap::new();
+        for key in [
+            "/.env",
+            "/.git/config",
+            "/.htaccess",
+            "/.DS_Store",
+            "/sub/.hidden",
+            "/.well-known/acme-challenge/token",
+            "/.well-known/.secret",
+        ] {
+            assets.insert(
+                key.to_string(),
+                crate::config::WebStaticAsset {
+                    body: Bytes::from_static(b"ok"),
+                    content_type: "text/plain",
+                    etag: "\"1\"".to_string(),
+                },
+            );
+        }
+        let site = crate::config::WebStaticSite {
+            assets,
+            index: "index.html".to_string(),
+        };
+        assert!(resolve_static_path("/.env", &site).is_none());
+        assert!(resolve_static_path("/.git/config", &site).is_none());
+        assert!(resolve_static_path("/.htaccess", &site).is_none());
+        assert!(resolve_static_path("/.DS_Store", &site).is_none());
+        assert!(resolve_static_path("/sub/.hidden", &site).is_none());
+        assert!(resolve_static_path("/.well-known/.secret", &site).is_none());
+        assert_eq!(
+            resolve_static_path("/.well-known/acme-challenge/token", &site),
+            Some("/.well-known/acme-challenge/token")
+        );
+    }
+
+    #[test]
+    fn sanitize_transport_request_strips_all_telemt_carrier_headers() {
+        let mut request = Request::builder()
+            .uri("/")
+            .header("x-telemt-up-confirmed", "1")
+            .header("x-telemt-up-window", "4")
+            .header("x-carrier-capabilities", "https")
+            .header("x-carrier-attempt", "1")
+            .header("x-carrier-failure", "timeout")
+            .header("x-keep", "ok")
+            .body(())
+            .unwrap();
+        sanitize_transport_request(&mut request);
+        for stripped in [
+            "x-telemt-up-confirmed",
+            "x-telemt-up-window",
+            "x-carrier-capabilities",
+            "x-carrier-attempt",
+            "x-carrier-failure",
+        ] {
+            assert!(
+                request.headers().get(stripped).is_none(),
+                "{stripped} should be stripped"
+            );
+        }
+        assert_eq!(
+            request.headers().get("x-keep"),
+            Some(&HeaderValue::from_static("ok"))
+        );
+    }
+
+    #[test]
+    fn prepare_upstream_headers_preserves_connection_close_after_hop_by_hop_removal() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, x-hop"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-hop"),
+            HeaderValue::from_static("1"),
+        );
+        headers.insert(
+            HeaderName::from_static("keep-alive"),
+            HeaderValue::from_static("timeout=5"),
+        );
+        prepare_upstream_headers(&mut headers, "origin.example.com");
+        assert_eq!(
+            headers.get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
+        );
+        assert_eq!(
+            headers.get(header::HOST),
+            Some(&HeaderValue::from_static("origin.example.com"))
+        );
+        assert!(headers.get("x-hop").is_none());
+        assert!(headers.get("keep-alive").is_none());
     }
 
     #[tokio::test]
