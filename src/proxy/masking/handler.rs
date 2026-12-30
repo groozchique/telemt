@@ -134,7 +134,9 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
                     debug!("Mask relay timed out (unix socket)");
                 }
                 drop(masking_permit);
-                wait_mask_outcome_budget(outcome_started, config).await;
+                if config.censorship.mask_timing_normalization_enabled {
+                    wait_mask_outcome_budget(outcome_started, config).await;
+                }
             }
             Ok(Err(e)) => {
                 drop(masking_permit);
@@ -252,7 +254,9 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
                 debug!("Mask relay timed out");
             }
             drop(masking_permit);
-            wait_mask_outcome_budget(outcome_started, config).await;
+            if config.censorship.mask_timing_normalization_enabled {
+                wait_mask_outcome_budget(outcome_started, config).await;
+            }
         }
         Ok(Err(e)) => {
             drop(masking_permit);
@@ -267,5 +271,104 @@ pub(in crate::proxy) async fn handle_bad_client_with_shared_resolver<R, W>(
             consume_mask_failure_path(reader, config, relay_timeout, idle_timeout).await;
             wait_mask_outcome_budget(outcome_started, config).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, duplex};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn completed_relay_skips_outcome_budget_when_timing_normalization_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mask_addr = listener.local_addr().unwrap();
+
+        let backend = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let _ = sock.read(&mut buf).await;
+        });
+
+        let mut config = ProxyConfig::default();
+        config.censorship.mask = true;
+        config.censorship.mask_host = Some("127.0.0.1".to_string());
+        config.censorship.mask_port = mask_addr.port();
+        config.censorship.mask_timing_normalization_enabled = false;
+        config.censorship.mask_relay_timeout_ms = 500;
+        config.censorship.mask_relay_idle_timeout_ms = 500;
+
+        let shared = ProxySharedState::new();
+        let beobachten = BeobachtenStore::new();
+        let peer: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let local_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+        let (client_reader, client_writer_end) = duplex(256);
+        let (_client_visible_reader, client_visible_writer) = duplex(256);
+        drop(client_writer_end);
+
+        let started = Instant::now();
+        handle_bad_client_with_shared(
+            client_reader,
+            client_visible_writer,
+            b"GET / HTTP/1.1\r\n\r\n",
+            peer,
+            local_addr,
+            &config,
+            &beobachten,
+            shared.as_ref(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        backend.await.unwrap();
+        assert!(
+            elapsed < MASK_TIMEOUT,
+            "completed relay with mask_timing_normalization_enabled=false should not sleep MASK_TIMEOUT ({MASK_TIMEOUT:?}), took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_connect_keeps_outcome_budget_when_timing_normalization_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut config = ProxyConfig::default();
+        config.censorship.mask = true;
+        config.censorship.mask_host = Some("127.0.0.1".to_string());
+        config.censorship.mask_port = closed_port;
+        config.censorship.mask_timing_normalization_enabled = false;
+        config.censorship.mask_relay_timeout_ms = 500;
+        config.censorship.mask_relay_idle_timeout_ms = 500;
+
+        let shared = ProxySharedState::new();
+        let beobachten = BeobachtenStore::new();
+        let peer: SocketAddr = "198.51.100.11:443".parse().unwrap();
+        let local_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
+        let (client_reader, client_writer_end) = duplex(256);
+        let (_client_visible_reader, client_visible_writer) = duplex(256);
+        drop(client_writer_end);
+
+        let started = Instant::now();
+        handle_bad_client_with_shared(
+            client_reader,
+            client_visible_writer,
+            b"GET / HTTP/1.1\r\n\r\n",
+            peer,
+            local_addr,
+            &config,
+            &beobachten,
+            shared.as_ref(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "failure path must keep outcome budget even when mask_timing_normalization_enabled=false, took {elapsed:?}"
+        );
     }
 }

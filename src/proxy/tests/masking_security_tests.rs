@@ -336,6 +336,9 @@ async fn backend_reachable_fast_response_waits_mask_outcome_budget() {
     config.censorship.mask_port = backend_addr.port();
     config.censorship.mask_unix_sock = None;
     config.censorship.mask_proxy_protocol = 0;
+    config.censorship.mask_timing_normalization_enabled = true;
+    config.censorship.mask_timing_normalization_floor_ms = 50;
+    config.censorship.mask_timing_normalization_ceiling_ms = 50;
 
     let peer: SocketAddr = "203.0.113.13:42427".parse().unwrap();
     let local_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
@@ -382,6 +385,9 @@ async fn proxy_header_write_error_on_tcp_path_still_honors_coarse_outcome_budget
     config.censorship.mask_port = backend_addr.port();
     config.censorship.mask_unix_sock = None;
     config.censorship.mask_proxy_protocol = 1;
+    config.censorship.mask_timing_normalization_enabled = true;
+    config.censorship.mask_timing_normalization_floor_ms = 50;
+    config.censorship.mask_timing_normalization_ceiling_ms = 50;
 
     let peer: SocketAddr = "203.0.113.88:42430".parse().unwrap();
     let local_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
@@ -779,6 +785,9 @@ async fn adversarial_enabled_refused_and_reachable_collapse_to_same_bucket() {
         config.censorship.mask_port = backend_addr.port();
         config.censorship.mask_unix_sock = None;
         config.censorship.mask_proxy_protocol = 0;
+        config.censorship.mask_timing_normalization_enabled = true;
+        config.censorship.mask_timing_normalization_floor_ms = 50;
+        config.censorship.mask_timing_normalization_ceiling_ms = 50;
 
         let (client_writer_side, client_reader) = duplex(256);
         drop(client_writer_side);
