@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant as TokioInstant;
 use tracing::{info, warn};
 
-use super::state::{detach_session_locked, remove_bootstrap_locked, remove_expired_locked};
+use super::state::{detach_session_locked, remove_expired_locked, take_bootstrap_locked};
 use super::{TokenHash, WebProcessRuntime};
 use crate::maestro::generation::RuntimeGeneration;
 use crate::web::session::SessionCloseReason;
@@ -120,14 +120,16 @@ impl WebProcessRuntime {
         self.conveyor_waiters.close();
         self.stream_handshakes.close();
         self.websocket_connections.close();
-        let sessions = {
+        let (sessions, dropped_bootstraps) = {
             let mut state = self.state.lock();
             state.closed = true;
-            state.bootstraps.clear();
+            let dropped_bootstraps = std::mem::take(&mut state.bootstraps);
             state.bootstrap_expiry = None;
             state.bootstraps_per_ip.clear();
-            state.sessions.values().cloned().collect::<Vec<_>>()
+            let sessions = state.sessions.values().cloned().collect::<Vec<_>>();
+            (sessions, dropped_bootstraps)
         };
+        drop(dropped_bootstraps);
         self.stream_admission.lock().closed = true;
         for session in &sessions {
             session.close(SessionCloseReason::RuntimeShutdown);
@@ -188,10 +190,11 @@ impl WebProcessRuntime {
         };
         drop(detached);
         let mut scratch = CleanupSessionsScratch::take();
-        let expired_chains = {
+        let (expired_chains, dropped_bootstraps) = {
             let mut state = self.state.lock();
             state.apply_issuance_policy(generation.id, config.enabled);
             let mut expired_chains = Vec::new();
+            let mut dropped_bootstraps = Vec::new();
             if !state.bootstraps.is_empty() {
                 let mut expired_hashes = Vec::new();
                 for (hash, bootstrap) in &state.bootstraps {
@@ -207,10 +210,13 @@ impl WebProcessRuntime {
                     }
                 }
                 for hash in expired_hashes {
-                    remove_bootstrap_locked(&mut state, hash);
+                    if let Some(bootstrap) = take_bootstrap_locked(&mut state, hash) {
+                        dropped_bootstraps.push(bootstrap);
+                    }
                 }
             }
-            let expired_recoveries = remove_expired_locked(&mut state, now);
+            let expired_recoveries =
+                remove_expired_locked(&mut state, now, &mut dropped_bootstraps);
             if expired_recoveries != 0 {
                 self.telemetry.record_bridge_recovery_count(
                     crate::web::telemetry::WebBridgeRecoveryEvent::ExpiredUnused,
@@ -218,8 +224,9 @@ impl WebProcessRuntime {
                 );
             }
             scratch.sessions.extend(state.sessions.values().cloned());
-            expired_chains
+            (expired_chains, dropped_bootstraps)
         };
+        drop(dropped_bootstraps);
         for session in expired_chains {
             session.close(SessionCloseReason::NegotiationTimeout);
         }

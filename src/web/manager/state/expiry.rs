@@ -1,11 +1,13 @@
 use std::time::Instant;
 
-use super::{ManagerState, remove_bootstrap_locked};
+use super::{Bootstrap, ManagerState, take_bootstrap_locked};
 
 /// Removes expired credentials without changing the caller's expiry boundary.
+/// Callers must drop `dropped_bootstraps` after releasing `ManagerState`.
 pub(in crate::web::manager) fn remove_expired_locked(
     state: &mut ManagerState,
     now: Instant,
+    dropped_bootstraps: &mut Vec<Bootstrap>,
 ) -> usize {
     // None implies an empty map; Some may be stale, but never later than a live deadline.
     // Deletion and bootstrap renewal only leave early hints, so one sweep repairs them.
@@ -31,7 +33,9 @@ pub(in crate::web::manager) fn remove_expired_locked(
             .filter(|(_, recovery_unused)| *recovery_unused)
             .count();
         for (hash, _) in expired {
-            remove_bootstrap_locked(state, hash);
+            if let Some(bootstrap) = take_bootstrap_locked(state, hash) {
+                dropped_bootstraps.push(bootstrap);
+            }
         }
         state.bootstrap_expiry = next_expiry;
     }
@@ -47,6 +51,13 @@ pub(in crate::web::manager) fn remove_expired_locked(
                 true
             }
         });
+        if state.closed_tokens.is_empty() {
+            state.closed_token_order.clear();
+        } else {
+            state
+                .closed_token_order
+                .retain(|hash| state.closed_tokens.contains_key(hash));
+        }
         state.closed_token_expiry = next_expiry;
     }
     // Logical-session tombstones have their own FIFO lifetime, independent of both maps.

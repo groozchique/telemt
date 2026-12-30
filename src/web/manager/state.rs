@@ -90,8 +90,6 @@ pub(super) struct Bootstrap {
     pub(super) carrier_started_at: Option<Instant>,
     /// Absolute server-side end of the automatic attempt chain.
     pub(super) carrier_deadline_at: Option<Instant>,
-    /// Failed candidates staged until one winner becomes healthy.
-    pub(super) carrier_failures: [Option<WebCarrier>; 3],
     /// Learning-policy epoch frozen by the first automatic attempt.
     pub(super) carrier_learning_epoch: u64,
     /// Frozen reason learning did or did not influence carrier ordering.
@@ -192,6 +190,8 @@ pub(super) struct ManagerState {
     pub(super) closed_session_order: VecDeque<u64>,
     /// Recently closed token hashes retained for idempotent DELETE semantics.
     pub(super) closed_tokens: HashMap<TokenHash, ClosedToken>,
+    /// Insertion order for bounded closed-token tombstones.
+    pub(super) closed_token_order: VecDeque<TokenHash>,
     /// Conservative earliest expiry, lowered on every insertion or overwrite.
     pub(super) closed_token_expiry: Option<Instant>,
     /// Live session counts by forwarded client address.
@@ -222,6 +222,7 @@ impl ManagerState {
             closed_sessions: HashMap::new(),
             closed_session_order: VecDeque::new(),
             closed_tokens: HashMap::new(),
+            closed_token_order: VecDeque::new(),
             closed_token_expiry: None,
             sessions_per_ip: HashMap::new(),
             sessions_per_profile: HashMap::new(),
@@ -358,6 +359,7 @@ pub(super) fn allow_rate(state: &mut RateState, now: Instant, per_minute: u32, b
 }
 
 /// Detaches the oldest unused bootstrap while preserving used retry state.
+#[cfg(test)]
 pub(super) fn evict_oldest_unused_bootstrap(state: &mut ManagerState) -> Option<Bootstrap> {
     let Some(hash) = state
         .bootstraps
@@ -492,11 +494,6 @@ pub(super) fn take_bootstrap_locked(
     Some(bootstrap)
 }
 
-/// Removes one bootstrap and releases its per-address issuance quota when unused.
-pub(super) fn remove_bootstrap_locked(state: &mut ManagerState, hash: TokenHash) {
-    let _ = take_bootstrap_locked(state, hash);
-}
-
 /// Retains one bounded host-bound marker for an invalidated session credential.
 pub(super) fn remember_closed_token_locked(
     state: &mut ManagerState,
@@ -513,21 +510,22 @@ pub(super) fn remember_closed_token_locked(
             .unwrap_or(expires_at)
             .min(expires_at),
     );
-    state.closed_tokens.insert(
-        hash,
-        ClosedToken {
-            expires_at,
-            host: host.to_string(),
-            carrier,
-        },
-    );
+    if state
+        .closed_tokens
+        .insert(
+            hash,
+            ClosedToken {
+                expires_at,
+                host: host.to_string(),
+                carrier,
+            },
+        )
+        .is_none()
+    {
+        state.closed_token_order.push_back(hash);
+    }
     while state.closed_tokens.len() > capacity {
-        let Some(oldest) = state
-            .closed_tokens
-            .iter()
-            .min_by_key(|(_, closed)| closed.expires_at)
-            .map(|(hash, _)| *hash)
-        else {
+        let Some(oldest) = state.closed_token_order.pop_front() else {
             break;
         };
         state.closed_tokens.remove(&oldest);

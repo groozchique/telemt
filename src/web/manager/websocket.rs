@@ -428,10 +428,22 @@ fn select_victim(
     excluded_id: Option<u64>,
     claim: bool,
 ) -> Option<Arc<WebSocketEntry>> {
+    {
+        let registry = runtime.websockets.lock();
+        if registry.entries.is_empty()
+            || (claim
+                && registry.evictions_in_flight >= runtime.limits.max_websocket_evictions_in_flight)
+        {
+            return None;
+        }
+    }
     let fairness = runtime.data_budget.fairness_snapshot(Some(owner));
     let now = runtime.websocket_tick();
     let mut registry = runtime.websockets.lock();
-    if claim && registry.evictions_in_flight >= runtime.limits.max_websocket_evictions_in_flight {
+    if registry.entries.is_empty()
+        || (claim
+            && registry.evictions_in_flight >= runtime.limits.max_websocket_evictions_in_flight)
+    {
         return None;
     }
     let selected = registry
@@ -460,6 +472,23 @@ enum PressureVictimSelection {
 fn select_pressure_victim(runtime: &WebProcessRuntime, now: u64) -> PressureVictimSelection {
     if !runtime.data_budget.has_websocket_bytes() {
         return PressureVictimSelection::None;
+    }
+    {
+        let registry = runtime.websockets.lock();
+        if registry.entries.is_empty() {
+            return PressureVictimSelection::None;
+        }
+        if registry.evictions_in_flight >= runtime.limits.max_websocket_evictions_in_flight {
+            return if registry
+                .entries
+                .values()
+                .any(|entry| !entry.closing.load(Ordering::Acquire))
+            {
+                PressureVictimSelection::Deferred
+            } else {
+                PressureVictimSelection::None
+            };
+        }
     }
     let fairness = runtime.data_budget.fairness_snapshot(None);
     let mut registry = runtime.websockets.lock();

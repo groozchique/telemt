@@ -64,7 +64,6 @@ impl Fixture {
             carrier_phase: CarrierChainPhase::Provisional,
             carrier_started_at: None,
             carrier_deadline_at: None,
-            carrier_failures: [None; 3],
             carrier_learning_epoch: 0,
             carrier_learning_disposition: WebCarrierSelectionDisposition::ProfileDisabled,
             close_requested: false,
@@ -78,7 +77,7 @@ impl Fixture {
 }
 
 fn insert_bootstrap(state: &mut ManagerState, hash: TokenHash, bootstrap: Bootstrap) {
-    remove_bootstrap_locked(state, hash);
+    let _ = take_bootstrap_locked(state, hash);
     let expires_at = bootstrap.expires_at;
     state.bootstrap_expiry = Some(state.bootstrap_expiry.unwrap_or(expires_at).min(expires_at));
     if !bootstrap.used {
@@ -89,9 +88,18 @@ fn insert_bootstrap(state: &mut ManagerState, hash: TokenHash, bootstrap: Bootst
 
 fn insert_closed_token(state: &mut ManagerState, hash: TokenHash, expires_at: Instant) {
     state.closed_token_expiry = Some(state.closed_token_expiry.unwrap_or(expires_at).min(expires_at));
-    state.closed_tokens.insert(hash, ClosedToken {
-        expires_at,
-        host: "proxy.example.com".to_string(),
-        carrier: WebCarrier::Https,
-    });
+    if state
+        .closed_tokens
+        .insert(
+            hash,
+            ClosedToken {
+                expires_at,
+                host: "proxy.example.com".to_string(),
+                carrier: WebCarrier::Https,
+            },
+        )
+        .is_none()
+    {
+        state.closed_token_order.push_back(hash);
+    }
 }

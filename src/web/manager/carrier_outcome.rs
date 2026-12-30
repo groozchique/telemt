@@ -180,10 +180,10 @@ impl WebProcessRuntime {
         };
         let learning_outcome = if let Some(context) = learning_context {
             let now = Instant::now();
-            let outcome =
-                self.learning
-                    .lock()
-                    .record_chain(now, context.epoch, context, &[], carrier);
+            let outcome = self
+                .learning
+                .lock()
+                .record_chain(now, context.epoch, context, carrier);
             match outcome {
                 super::learning::CarrierLearningRecordOutcome::Recorded => {
                     WebCarrierLearningOutcome::Recorded

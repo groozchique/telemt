@@ -19,8 +19,9 @@ impl WebProcessRuntime {
         let generation = self.active_generation();
         let config = generation.config();
         let now = Instant::now();
+        let mut dropped_bootstraps = Vec::new();
         let mut state = self.state.lock();
-        let expired_recoveries = remove_expired_locked(&mut state, now);
+        let expired_recoveries = remove_expired_locked(&mut state, now, &mut dropped_bootstraps);
         self.telemetry.record_bridge_recovery_count(
             crate::web::telemetry::WebBridgeRecoveryEvent::ExpiredUnused,
             expired_recoveries,
@@ -133,12 +134,6 @@ impl WebProcessRuntime {
         entry.carrier_attempt = replacement.attempt;
         entry.carrier_transitioning = false;
         entry.carrier_phase = CarrierChainPhase::Provisional;
-        if let Some(slot) = entry
-            .carrier_failures
-            .get_mut(usize::from(replacement.attempt.saturating_sub(2)))
-        {
-            *slot = Some(replacement.old_session.carrier());
-        }
         self.telemetry.record_session_created();
         if entry.recovery {
             self.telemetry.record_bridge_recovery(
@@ -170,6 +165,7 @@ impl WebProcessRuntime {
         let identity = session.trace_identity();
         let old_identity = replacement.old_session.trace_identity();
         drop(state);
+        drop(dropped_bootstraps);
         supersede.finish();
         self.telemetry
             .record_carrier_selection(replacement.carrier, replacement.learning_disposition);

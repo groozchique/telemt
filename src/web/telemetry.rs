@@ -308,6 +308,27 @@ pub(crate) struct WebAggregateSnapshot {
     pub(crate) limit_hits: u64,
 }
 
+#[repr(align(64))]
+struct CachePaddedAtomicU64(AtomicU64);
+
+impl CachePaddedAtomicU64 {
+    const fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    fn store(&self, value: u64, ordering: Ordering) {
+        self.0.store(value, ordering);
+    }
+
+    fn fetch_add(&self, value: u64, ordering: Ordering) -> u64 {
+        self.0.fetch_add(value, ordering)
+    }
+}
+
 /// Process-owned operational counters shared by ingress, API, and metrics.
 pub(crate) struct WebTelemetry {
     started: Instant,
@@ -324,13 +345,13 @@ pub(crate) struct WebTelemetry {
     session_closures: [AtomicU64; SESSION_CLOSE_SLOTS],
     session_observations: [AtomicU64; SESSION_OBSERVATION_SLOTS],
     bridge_recovery_events: [AtomicU64; WebBridgeRecoveryEvent::ALL.len()],
-    last_decoy: AtomicU64,
+    last_decoy: CachePaddedAtomicU64,
     sessions_created: AtomicU64,
     sessions_closed: AtomicU64,
     streams_opened: AtomicU64,
     streams_rejected: AtomicU64,
-    bytes_up: AtomicU64,
-    bytes_down: AtomicU64,
+    bytes_up: CachePaddedAtomicU64,
+    bytes_down: CachePaddedAtomicU64,
     limit_hits: AtomicU64,
 }
 
@@ -352,13 +373,13 @@ impl WebTelemetry {
             session_closures: std::array::from_fn(|_| AtomicU64::new(0)),
             session_observations: std::array::from_fn(|_| AtomicU64::new(0)),
             bridge_recovery_events: std::array::from_fn(|_| AtomicU64::new(0)),
-            last_decoy: AtomicU64::new(0),
+            last_decoy: CachePaddedAtomicU64::new(0),
             sessions_created: AtomicU64::new(0),
             sessions_closed: AtomicU64::new(0),
             streams_opened: AtomicU64::new(0),
             streams_rejected: AtomicU64::new(0),
-            bytes_up: AtomicU64::new(0),
-            bytes_down: AtomicU64::new(0),
+            bytes_up: CachePaddedAtomicU64::new(0),
+            bytes_down: CachePaddedAtomicU64::new(0),
             limit_hits: AtomicU64::new(0),
         })
     }

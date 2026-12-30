@@ -351,7 +351,6 @@ impl CarrierLearning {
         now: Instant,
         epoch: u64,
         context: CarrierLearningContext,
-        failures: &[WebCarrier],
         winner: WebCarrier,
     ) -> CarrierLearningRecordOutcome {
         let Some(policy) = self.policy.filter(|policy| policy.enabled) else {
@@ -361,7 +360,6 @@ impl CarrierLearning {
             return CarrierLearningRecordOutcome::StaleEpoch;
         }
         let mut deltas = [0i8; 4];
-        let _ = failures;
         deltas[winner.index()] = deltas[winner.index()].saturating_add(1);
         let thresholds = Thresholds::for_aggressiveness(policy.aggressiveness);
         let keys = [
@@ -374,6 +372,7 @@ impl CarrierLearning {
             (context.ip_learning_eligible && thresholds.ip.is_some())
                 .then_some(EvidenceKey::Ip(context.profile_key, context.client_ip)),
         ];
+        let total_keys = keys.iter().flatten().count();
         let missing = keys
             .iter()
             .flatten()
@@ -391,15 +390,14 @@ impl CarrierLearning {
             .len()
             .saturating_add(missing)
             .saturating_sub(self.capacity);
-        let evictable = self
-            .entries
-            .keys()
-            .filter(|key| !keys.contains(&Some(**key)))
-            .count();
+        let present = total_keys.saturating_sub(missing);
+        let evictable = self.entries.len().saturating_sub(present);
         if evictions_needed > evictable {
             return CarrierLearningRecordOutcome::CapacityRejected;
         }
-        self.make_room(&keys);
+        if evictions_needed > 0 {
+            self.make_room(&keys, missing);
+        }
         let slot = bucket_slot(self.policy_started_at, now, policy.lifetime);
         let cohort = cohort_hash(context);
         for (index, key) in keys.into_iter().enumerate() {
@@ -437,12 +435,7 @@ impl CarrierLearning {
         }
     }
 
-    fn make_room(&mut self, keys: &[Option<EvidenceKey>; 3]) {
-        let missing = keys
-            .iter()
-            .flatten()
-            .filter(|key| !self.entries.contains_key(key))
-            .count();
+    fn make_room(&mut self, keys: &[Option<EvidenceKey>; 3], missing: usize) {
         let mut remaining = self.insertion_order.len();
         while self.entries.len().saturating_add(missing) > self.capacity && remaining > 0 {
             remaining -= 1;

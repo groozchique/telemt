@@ -433,27 +433,48 @@ impl WebProcessRuntime {
         let mut candidates = Vec::with_capacity(request.limit);
         let mut scanned = 0usize;
         let mut last_scanned = request.cursor;
-        for (&trace_session_id, index) in state
-            .session_index
-            .range((request.cursor.map_or(Unbounded, Excluded), Unbounded))
-        {
-            if scanned >= MAX_SESSION_SCAN || candidates.len() >= request.limit {
-                break;
+        let mut has_more = false;
+        if let Some(target_id) = request.filter.trace_session_id {
+            if request.limit > 0
+                && request.cursor.is_none_or(|cursor| target_id > cursor)
+                && let Some(index) = state.session_index.get(&target_id)
+            {
+                scanned = 1;
+                if let Some(session) = state.sessions.get(&index.session_hash).cloned()
+                    && immutable_matches(&session, index, &request.filter)
+                {
+                    candidates.push(Candidate {
+                        trace_session_id: target_id,
+                        session,
+                        user_agent: index.user_agent.clone(),
+                        user_agent_id: index.user_agent_id,
+                    });
+                }
             }
-            scanned += 1;
-            last_scanned = Some(trace_session_id);
-            let Some(session) = state.sessions.get(&index.session_hash).cloned() else {
-                continue;
-            };
-            if !immutable_matches(&session, index, &request.filter) {
-                continue;
+        } else {
+            for (&trace_session_id, index) in state
+                .session_index
+                .range((request.cursor.map_or(Unbounded, Excluded), Unbounded))
+            {
+                if scanned >= MAX_SESSION_SCAN || candidates.len() >= request.limit {
+                    has_more = true;
+                    break;
+                }
+                scanned += 1;
+                last_scanned = Some(trace_session_id);
+                let Some(session) = state.sessions.get(&index.session_hash).cloned() else {
+                    continue;
+                };
+                if !immutable_matches(&session, index, &request.filter) {
+                    continue;
+                }
+                candidates.push(Candidate {
+                    trace_session_id,
+                    session,
+                    user_agent: index.user_agent.clone(),
+                    user_agent_id: index.user_agent_id,
+                });
             }
-            candidates.push(Candidate {
-                trace_session_id,
-                session,
-                user_agent: index.user_agent.clone(),
-                user_agent_id: index.user_agent_id,
-            });
         }
         drop(state);
         let mut rows = Vec::with_capacity(candidates.len());
@@ -474,10 +495,10 @@ impl WebProcessRuntime {
             }
             rows.push(self.row(candidate, status));
         }
-        let scan_truncated = scanned >= MAX_SESSION_SCAN;
+        let scan_truncated = has_more && scanned >= MAX_SESSION_SCAN;
         SessionPage {
             sessions: rows,
-            next_cursor: (scan_truncated || scanned >= request.limit)
+            next_cursor: has_more
                 .then(|| last_scanned.map(|id| self.session_ref(id)))
                 .flatten(),
             scanned,

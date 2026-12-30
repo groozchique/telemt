@@ -52,7 +52,7 @@ fn policy_epoch_rejects_late_outcomes_and_clears_state() {
         WebCarrierNegotiationAggressiveness::Aggressive,
         Duration::from_secs(10),
     );
-    learning.record_chain(now, epoch, context(1), &[], WebCarrier::Websocket);
+    learning.record_chain(now, epoch, context(1), WebCarrier::Websocket);
     assert_eq!(learning.entries.len(), 3);
     let next = apply_epoch(
         &mut learning,
@@ -62,7 +62,7 @@ fn policy_epoch_rejects_late_outcomes_and_clears_state() {
         Duration::from_secs(10),
     );
     assert_ne!(epoch, next);
-    learning.record_chain(now, epoch, context(1), &[], WebCarrier::Https);
+    learning.record_chain(now, epoch, context(1), WebCarrier::Https);
     assert!(learning.entries.is_empty());
 }
 
@@ -77,7 +77,7 @@ fn aggressive_policy_ranks_one_atomic_chain_sample() {
         WebCarrierNegotiationAggressiveness::Aggressive,
         Duration::from_secs(10),
     );
-    learning.record_chain(now, epoch, context(2), &[], WebCarrier::Websocket);
+    learning.record_chain(now, epoch, context(2), WebCarrier::Websocket);
     let (ranked, scores) = learning.rank(
         now,
         &[
@@ -112,12 +112,11 @@ fn two_half_windows_expire_without_sliding_updates() {
         WebCarrierNegotiationAggressiveness::Aggressive,
         Duration::from_secs(10),
     );
-    learning.record_chain(start, epoch, context(3), &[], WebCarrier::Websocket);
+    learning.record_chain(start, epoch, context(3), WebCarrier::Websocket);
     learning.record_chain(
         start + Duration::from_secs(6),
         epoch,
         context(3),
-        &[],
         WebCarrier::Websocket,
     );
     learning.prune(start + Duration::from_secs(11));
@@ -142,7 +141,7 @@ fn exhausted_epoch_and_insertion_identifiers_fail_closed() {
     assert_eq!(exhausted.epoch, None);
     drop(exhausted.detached);
     assert_eq!(
-        learning.record_chain(now, u64::MAX, context(4), &[], WebCarrier::Https),
+        learning.record_chain(now, u64::MAX, context(4), WebCarrier::Https),
         CarrierLearningRecordOutcome::StaleEpoch
     );
     assert!(learning.entries.is_empty());
@@ -150,7 +149,7 @@ fn exhausted_epoch_and_insertion_identifiers_fail_closed() {
     learning.epoch = Some(1);
     learning.insertion_sequence = u64::MAX;
     assert_eq!(
-        learning.record_chain(now, 1, context(4), &[], WebCarrier::Https),
+        learning.record_chain(now, 1, context(4), WebCarrier::Https),
         CarrierLearningRecordOutcome::SequenceExhausted
     );
     assert!(learning.entries.is_empty());
@@ -168,13 +167,7 @@ fn client_reported_failures_do_not_create_negative_evidence() {
         WebCarrierNegotiationAggressiveness::Aggressive,
         Duration::from_secs(10),
     );
-    learning.record_chain(
-        now,
-        epoch,
-        context(5),
-        &[WebCarrier::Websocket],
-        WebCarrier::Https,
-    );
+    learning.record_chain(now, epoch, context(5), WebCarrier::Https);
     let (_, scores) = learning.rank(
         now,
         &[WebCarrier::Websocket, WebCarrier::HttpsLanes],
@@ -215,16 +208,16 @@ fn old_new_old_policy_rejects_both_stale_epochs() {
     assert_ne!(middle, current);
     assert_ne!(old, current);
     assert_eq!(
-        learning.record_chain(now, old, context(6), &[], WebCarrier::Https),
+        learning.record_chain(now, old, context(6), WebCarrier::Https),
         CarrierLearningRecordOutcome::StaleEpoch
     );
     assert_eq!(
-        learning.record_chain(now, middle, context(6), &[], WebCarrier::Https),
+        learning.record_chain(now, middle, context(6), WebCarrier::Https),
         CarrierLearningRecordOutcome::StaleEpoch
     );
     assert!(learning.entries.is_empty());
     assert_eq!(
-        learning.record_chain(now, current, context(6), &[], WebCarrier::Https),
+        learning.record_chain(now, current, context(6), WebCarrier::Https),
         CarrierLearningRecordOutcome::Recorded
     );
     assert_eq!(learning.entries.len(), 3);
@@ -246,7 +239,7 @@ fn generation_rollover_preserves_same_policy_evidence() {
     assert!(first.detached.is_some());
     drop(first.detached);
     assert_eq!(
-        learning.record_chain(now, epoch, context(8), &[], WebCarrier::Https),
+        learning.record_chain(now, epoch, context(8), WebCarrier::Https),
         CarrierLearningRecordOutcome::Recorded
     );
 
@@ -337,7 +330,7 @@ fn health_window_change_starts_a_new_empty_epoch() {
     let epoch = first.epoch.unwrap();
     drop(first.detached);
     assert_eq!(
-        learning.record_chain(now, epoch, context(9), &[], WebCarrier::Https),
+        learning.record_chain(now, epoch, context(9), WebCarrier::Https),
         CarrierLearningRecordOutcome::Recorded
     );
 
@@ -376,7 +369,7 @@ fn capacity_rejection_does_not_partially_mutate_the_store() {
     let sequence = learning.insertion_sequence;
 
     assert_eq!(
-        learning.record_chain(now, epoch, context(10), &[], WebCarrier::Https),
+        learning.record_chain(now, epoch, context(10), WebCarrier::Https),
         CarrierLearningRecordOutcome::CapacityRejected
     );
     assert!(learning.entries.is_empty());
@@ -396,7 +389,7 @@ fn fifo_metadata_stays_within_the_entry_capacity() {
         Duration::from_secs(10),
     );
     for hash in 1..=32 {
-        learning.record_chain(now, epoch, context(hash), &[], WebCarrier::Https);
+        learning.record_chain(now, epoch, context(hash), WebCarrier::Https);
         assert!(learning.entries.len() <= 3);
         assert!(learning.insertion_order.len() <= 3);
     }
@@ -418,13 +411,7 @@ async fn runtime_activation_publishes_matching_policy_and_generation() {
         let mut learning = runtime.learning.lock();
         let epoch = learning.status(Instant::now()).epoch.unwrap();
         assert_eq!(
-            learning.record_chain(
-                Instant::now(),
-                epoch,
-                context(11),
-                &[],
-                WebCarrier::Websocket,
-            ),
+            learning.record_chain(Instant::now(), epoch, context(11), WebCarrier::Websocket,),
             CarrierLearningRecordOutcome::Recorded
         );
         epoch
@@ -472,20 +459,14 @@ async fn explicit_reset_preserves_policy_and_rejects_old_epoch_outcomes() {
         );
         let epoch = outcome.epoch.unwrap();
         drop(outcome.detached);
-        learning.record_chain(now, epoch, context(7), &[], WebCarrier::Websocket);
+        learning.record_chain(now, epoch, context(7), WebCarrier::Websocket);
         epoch
     };
 
     let outcome = runtime.reset_carrier_learning().unwrap();
     {
         let mut learning = runtime.learning.lock();
-        learning.record_chain(
-            Instant::now(),
-            old_epoch,
-            context(7),
-            &[],
-            WebCarrier::Https,
-        );
+        learning.record_chain(Instant::now(), old_epoch, context(7), WebCarrier::Https);
         let status = learning.status(Instant::now());
         assert!(status.enabled);
         assert_eq!(

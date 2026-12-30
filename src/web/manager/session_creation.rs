@@ -56,8 +56,9 @@ impl WebProcessRuntime {
         let generation = self.active_generation();
         let config = generation.config();
         let now = Instant::now();
+        let mut dropped_bootstraps = Vec::new();
         let mut state = self.state.lock();
-        let expired_recoveries = remove_expired_locked(&mut state, now);
+        let expired_recoveries = remove_expired_locked(&mut state, now, &mut dropped_bootstraps);
         self.telemetry.record_bridge_recovery_count(
             crate::web::telemetry::WebBridgeRecoveryEvent::ExpiredUnused,
             expired_recoveries,
@@ -388,7 +389,6 @@ impl WebProcessRuntime {
             entry.carrier_phase = CarrierChainPhase::Provisional;
             entry.carrier_started_at = carrier_request.is_automatic().then_some(now);
             entry.carrier_deadline_at = carrier_deadline_at;
-            entry.carrier_failures = [None; 3];
             entry.carrier_learning_epoch = learning_epoch.unwrap_or(0);
             entry.carrier_learning_disposition = learning_disposition;
             entry.expires_at = now + Duration::from_secs(issued_timeouts.bootstrap_lifetime_secs);

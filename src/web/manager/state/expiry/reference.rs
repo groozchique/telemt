@@ -15,7 +15,7 @@ pub(super) fn exhaustive(state: &mut ManagerState, now: Instant) -> usize {
         .filter(|(_, recovery_unused)| *recovery_unused)
         .count();
     for (hash, _) in expired {
-        remove_bootstrap_locked(state, hash);
+        let _ = take_bootstrap_locked(state, hash);
     }
     state
         .closed_tokens

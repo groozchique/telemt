@@ -55,7 +55,7 @@ fn compare_registry_sweep_latency() {
                     let state = Mutex::new(populated(&fixture, entries, now));
                     let barrier = Barrier::new(workers);
                     let sweep = if hinted {
-                        remove_expired_locked
+                        remove_expired
                     } else {
                         reference::exhaustive
                     };
@@ -94,7 +94,7 @@ fn compare_registry_sweep_latency() {
             }
             for hinted in [false, true] {
                 let sweep = if hinted {
-                    remove_expired_locked
+                    remove_expired
                 } else {
                     reference::exhaustive
                 };

@@ -6,9 +6,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use super::state::{
-    Bootstrap, CarrierChainPhase, allow_rate, evict_oldest_unused_bootstrap,
-    evict_unused_bootstrap_by_hash, find_oldest_stale_unused_bootstrap_for_ip, matching_profile,
-    new_unique_token, profile_key, remove_expired_locked,
+    Bootstrap, CarrierChainPhase, allow_rate, evict_unused_bootstrap_by_hash,
+    find_oldest_stale_unused_bootstrap_for_ip, matching_profile, new_unique_token, profile_key,
+    remove_expired_locked,
 };
 use super::{BootstrapResult, ManagerError, TOKEN_BYTES, TokenHash, TokenKind, WebProcessRuntime};
 use crate::config::WebRuntimeProfile;
@@ -92,8 +92,9 @@ impl WebProcessRuntime {
         }
         let _operator_admission = self.try_operator_admission()?;
         let now = Instant::now();
+        let mut dropped_bootstraps = Vec::new();
         let mut state = self.state.lock();
-        let expired_recoveries = remove_expired_locked(&mut state, now);
+        let expired_recoveries = remove_expired_locked(&mut state, now, &mut dropped_bootstraps);
         self.telemetry.record_bridge_recovery_count(
             WebBridgeRecoveryEvent::ExpiredUnused,
             expired_recoveries,
@@ -127,16 +128,25 @@ impl WebProcessRuntime {
         } else {
             None
         };
-        let global_capacity_full = state.bootstraps.len() >= self.limits.max_bootstraps_global;
-        if global_capacity_full
-            && ip_eviction_candidate.is_none()
-            && !state.bootstraps.values().any(|bootstrap| !bootstrap.used)
-        {
-            self.record_limit_hit();
-            self.telemetry
-                .record_rejection(WebRejectionReason::BootstrapCapacity);
-            return Err(ManagerError::Limit);
-        }
+        let eviction_candidate = if let Some(stale_hash) = ip_eviction_candidate {
+            Some(stale_hash)
+        } else if state.bootstraps.len() >= self.limits.max_bootstraps_global {
+            let Some(oldest_hash) = state
+                .bootstraps
+                .iter()
+                .filter(|(_, bootstrap)| !bootstrap.used)
+                .min_by_key(|(_, bootstrap)| bootstrap.issued_at)
+                .map(|(hash, _)| *hash)
+            else {
+                self.record_limit_hit();
+                self.telemetry
+                    .record_rejection(WebRejectionReason::BootstrapCapacity);
+                return Err(ManagerError::Limit);
+            };
+            Some(oldest_hash)
+        } else {
+            None
+        };
         let Some((token, hash)) = new_unique_token(
             generation,
             &state,
@@ -170,15 +180,9 @@ impl WebProcessRuntime {
                 .record_rejection(WebRejectionReason::BootstrapRate);
             return Err(ManagerError::Limit);
         }
-        let evicted_bootstrap = if let Some(stale_hash) = ip_eviction_candidate {
-            evict_unused_bootstrap_by_hash(&mut state, stale_hash)
-        } else if global_capacity_full {
-            evict_oldest_unused_bootstrap(&mut state)
-        } else {
-            None
-        };
-        if (ip_eviction_candidate.is_some() || global_capacity_full) && evicted_bootstrap.is_none()
-        {
+        let evicted_bootstrap = eviction_candidate
+            .and_then(|evict_hash| evict_unused_bootstrap_by_hash(&mut state, evict_hash));
+        if eviction_candidate.is_some() && evicted_bootstrap.is_none() {
             return Err(ManagerError::Limit);
         }
         let trace_session_id = self.trace.next_session_id();
@@ -212,7 +216,6 @@ impl WebProcessRuntime {
                 carrier_phase: CarrierChainPhase::Provisional,
                 carrier_started_at: None,
                 carrier_deadline_at: None,
-                carrier_failures: [None; 3],
                 carrier_learning_epoch: 0,
                 carrier_learning_disposition:
                     crate::web::telemetry::WebCarrierSelectionDisposition::ProfileDisabled,
@@ -228,6 +231,7 @@ impl WebProcessRuntime {
         user_publication.commit();
         drop(state);
         drop(evicted_bootstrap);
+        drop(dropped_bootstraps);
         if recovery {
             self.telemetry
                 .record_bridge_recovery(WebBridgeRecoveryEvent::BootstrapIssued);
@@ -359,28 +363,30 @@ impl WebProcessRuntime {
             .filter(|session| session.matches_host(host))
             .cloned();
         let mut failure_phase = None;
-        if let Some(session) = &session {
-            for bootstrap in state.bootstraps.values_mut() {
-                if bootstrap
-                    .session
-                    .as_ref()
-                    .is_some_and(|current| current.token_hash() == hash)
+        if let Some(session) = &session
+            && let Some(bootstrap_hash) = state
+                .session_index
+                .get(&session.trace_session_id())
+                .filter(|index| index.session_hash == hash)
+                .map(|index| index.bootstrap_hash)
+            && let Some(bootstrap) = state.bootstraps.get_mut(&bootstrap_hash)
+            && bootstrap
+                .session
+                .as_ref()
+                .is_some_and(|current| current.token_hash() == hash)
+        {
+            bootstrap.close_requested = true;
+            failure_phase = Some(
+                if matches!(
+                    bootstrap.carrier_phase,
+                    CarrierChainPhase::CommittedPendingHealth | CarrierChainPhase::Healthy
+                ) || session.is_carrier_committed()
                 {
-                    bootstrap.close_requested = true;
-                    failure_phase = Some(
-                        if matches!(
-                            bootstrap.carrier_phase,
-                            CarrierChainPhase::CommittedPendingHealth | CarrierChainPhase::Healthy
-                        ) || session.is_carrier_committed()
-                        {
-                            crate::web::telemetry::WebCarrierFailurePhase::Committed
-                        } else {
-                            crate::web::telemetry::WebCarrierFailurePhase::Provisional
-                        },
-                    );
-                    break;
-                }
-            }
+                    crate::web::telemetry::WebCarrierFailurePhase::Committed
+                } else {
+                    crate::web::telemetry::WebCarrierFailurePhase::Provisional
+                },
+            );
         }
         let closed = state
             .closed_tokens

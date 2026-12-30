@@ -10,6 +10,11 @@ mod production_tests;
 #[path = "reference.rs"]
 mod reference;
 
+fn remove_expired(state: &mut ManagerState, now: Instant) -> usize {
+    let mut dropped = Vec::new();
+    remove_expired_locked(state, now, &mut dropped)
+}
+
 fn assert_equivalent(actual: &ManagerState, expected: &ManagerState) {
     let bootstraps = |state: &ManagerState| {
         state
@@ -92,7 +97,7 @@ fn exact_expiry_boundary_and_recovery_accounting_match_exhaustive_sweep() {
         (deadline + Duration::from_secs(1), 0),
         (deadline + Duration::from_secs(3), 0),
     ] {
-        assert_eq!(remove_expired_locked(&mut actual, time), count);
+        assert_eq!(remove_expired(&mut actual, time), count);
         assert_eq!(reference::exhaustive(&mut expected, time), count);
         assert_equivalent(&actual, &expected);
     }
@@ -130,7 +135,7 @@ fn independent_hints_do_not_skip_logical_session_tombstones() {
             },
         );
         state.closed_session_order.push_back(3);
-        remove_expired_locked(&mut state, now);
+        remove_expired(&mut state, now);
         assert_eq!(state.bootstraps.is_empty(), bootstrap_due);
         assert_eq!(state.closed_tokens.is_empty(), !bootstrap_due);
         assert!(state.closed_sessions.is_empty());
@@ -147,7 +152,7 @@ fn independent_hints_do_not_skip_logical_session_tombstones() {
         1,
     );
     let time = state.closed_sessions[&1].expires_at + Duration::from_nanos(1);
-    remove_expired_locked(&mut state, time);
+    remove_expired(&mut state, time);
     assert!(state.closed_sessions.is_empty());
 }
 
@@ -169,9 +174,9 @@ fn closed_token_overwrite_and_capacity_eviction_keep_a_conservative_hint() {
         }
     }
     let deadline = state.closed_tokens[&[1; 32]].expires_at;
-    remove_expired_locked(&mut state, deadline);
+    remove_expired(&mut state, deadline);
     assert_eq!(state.closed_tokens.len(), 1);
-    remove_expired_locked(&mut state, deadline + Duration::from_nanos(1));
+    remove_expired(&mut state, deadline + Duration::from_nanos(1));
     assert!(state.closed_tokens.is_empty());
 
     for (key, lifetime) in [(1, 1), (2, 60), (3, 120)] {
@@ -195,7 +200,7 @@ fn closed_token_overwrite_and_capacity_eviction_keep_a_conservative_hint() {
         .min()
         .unwrap();
     assert!(stale_hint < survivor_min);
-    remove_expired_locked(&mut state, stale_hint + Duration::from_nanos(1));
+    remove_expired(&mut state, stale_hint + Duration::from_nanos(1));
     assert_eq!(state.closed_tokens.len(), 2);
     assert_eq!(state.closed_token_expiry, Some(survivor_min));
 }
@@ -225,7 +230,7 @@ fn concurrent_due_sweeps_match_exhaustive_accounting() {
                     insert_closed_token(actual, [worker; 32], expired);
                     insert_closed_token(expected, [worker; 32], expired);
                     assert_eq!(
-                        remove_expired_locked(actual, now),
+                        remove_expired(actual, now),
                         reference::exhaustive(expected, now),
                     );
                     assert_equivalent(actual, expected);
@@ -256,7 +261,9 @@ proptest! {
                     0 => insert_bootstrap(state, hash, fixture.bootstrap(
                         start + Duration::from_nanos(step as u64), expiry, key % 4,
                     )),
-                    1 => remove_bootstrap_locked(state, hash),
+                    1 => {
+                        let _ = take_bootstrap_locked(state, hash);
+                    }
                     2 => {
                         if let Some(b) = state.bootstraps.get_mut(&hash) {
                             if !b.used {
@@ -293,7 +300,7 @@ proptest! {
                 now += Duration::from_millis(u64::from(ttl));
             }
             assert_eq!(
-                remove_expired_locked(&mut actual, now),
+                remove_expired(&mut actual, now),
                 reference::exhaustive(&mut expected, now),
             );
             assert_equivalent(&actual, &expected);
