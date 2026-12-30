@@ -89,6 +89,19 @@ fn aliases_authorization_and_request_bodies_are_rejected_before_upgrade() {
         .body(())
         .unwrap();
     assert!(parse_upgrade(&with_body).is_none());
+
+    let http_10 = Request::builder()
+        .version(hyper::Version::HTTP_10)
+        .method(Method::GET)
+        .uri("/api/v1/ws")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-protocol", format!("tproxy-v1.{token}"))
+        .body(())
+        .unwrap();
+    assert!(parse_upgrade(&http_10).is_none());
 }
 
 struct LiveRuntime {
@@ -547,4 +560,42 @@ async fn connection_io_readable_returns_unexpected_eof_on_peer_close() {
 
     let err = io.readable().await.unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test]
+async fn uplink_backpressure_does_not_block_downlink_delivery() {
+    let mut config = runtime_config([31; 32], WebCarrier::Websocket);
+    config.web.limits.pending_bytes_per_session = 512;
+    config.web.timeouts.long_poll_secs = 1;
+    config.web.timeouts.websocket_write_secs = 2;
+    config.web.timeouts.websocket_backpressure_secs = 5;
+    config.web.timeouts.websocket_eviction_secs = 1;
+    let generation = test_runtime_generation(1, config);
+    let runtime = WebProcessRuntime::start(Arc::new(ArcSwap::from(Arc::clone(&generation))));
+    let live = LiveRuntime {
+        runtime,
+        generation,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (session, _) = create_session(&live.runtime);
+    let mut socket = upgrade(&listener, &live.runtime, &format!("tproxy-v1.{session}")).await;
+
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&frame::encode(FrameType::Open, 1, &[]));
+    batch.extend_from_slice(&frame::encode(FrameType::Data, 1, &[0xAB; 1024]));
+    socket
+        .send(Message::Binary(Bytes::from(batch)))
+        .await
+        .unwrap();
+
+    // Downlink / liveness delivery must proceed within 2s despite the 5s uplink backpressure window.
+    let response = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .expect("uplink backpressure blocked downlink / liveness delivery")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(response, Message::Ping(_) | Message::Binary(_)));
+
+    let _ = socket.close(None).await;
+    live.shutdown().await;
 }

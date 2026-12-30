@@ -73,6 +73,12 @@ impl ConnectionIo {
             .as_ref()
             .is_some_and(WebSocketReadBoundary::fragmented_message)
     }
+
+    fn websocket_has_inflight_read(&self) -> bool {
+        self.websocket_read
+            .as_ref()
+            .is_some_and(WebSocketReadBoundary::has_inflight_read)
+    }
 }
 
 // Frame-boundary reads keep the kernel readiness gate authoritative even when
@@ -109,6 +115,11 @@ impl WebSocketReadBoundary {
 
     fn fragmented_message(&self) -> bool {
         self.fragmented_message
+    }
+
+    fn has_inflight_read(&self) -> bool {
+        self.fragmented_message
+            || !matches!(self.state, WebSocketReadState::Header { filled: 0, .. })
     }
 
     fn maximum_read(&self, requested: usize) -> usize {
@@ -405,7 +416,8 @@ pub(super) async fn handle(
 }
 
 fn parse_upgrade<B>(request: &Request<B>) -> Option<ParsedUpgrade> {
-    if request.method() != Method::GET
+    if request.version() != hyper::Version::HTTP_11
+        || request.method() != Method::GET
         || request.uri().query().is_some()
         || request.headers().contains_key(header::AUTHORIZATION)
         || request.headers().contains_key(header::CONTENT_LENGTH)

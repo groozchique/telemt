@@ -339,7 +339,10 @@ impl WebProcessRuntime {
         let weak = Arc::downgrade(&runtime);
         let shutdown = runtime.shutdown.clone();
         runtime.tasks.spawn(async move {
-            let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + CLEANUP_INTERVAL,
+                CLEANUP_INTERVAL,
+            );
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {

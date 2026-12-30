@@ -10,6 +10,7 @@ use crate::web::manager::{ManagerError, WebProcessRuntime, WebSocketBudgetLease}
 use crate::web::session::{WebSession, WebSocketLaneReservation};
 use crate::web::trace::{TraceDirection, TraceWebSocketContext};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn read_message(
     socket: &mut CarrierSocket,
     runtime: &Arc<WebProcessRuntime>,
@@ -18,6 +19,7 @@ pub(super) async fn read_message(
     retained_budget: &mut Option<WebSocketBudgetLease>,
     maximum: usize,
     backpressure_timeout: Duration,
+    inflight_deadline: Option<tokio::time::Instant>,
 ) -> Result<(Message, Option<WebSocketBudgetLease>), ()> {
     tokio::select! {
         biased;
@@ -28,10 +30,14 @@ pub(super) async fn read_message(
         *retained_budget =
             Some(reserve_data(runtime, owner, maximum, cancellation, backpressure_timeout).await?);
     }
+    let deadline =
+        inflight_deadline.unwrap_or_else(|| tokio::time::Instant::now() + backpressure_timeout);
     let message = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(()),
-        message = socket.next() => message.ok_or(())?.map_err(|_| ())?,
+        message = tokio::time::timeout_at(deadline, socket.next()) => {
+            message.map_err(|_| ())?.ok_or(())?.map_err(|_| ())?
+        }
     };
     if socket.get_ref().websocket_fragmented_message() {
         return Ok((message, None));
@@ -41,7 +47,7 @@ pub(super) async fn read_message(
     Ok((message, Some(budget)))
 }
 
-pub(super) async fn reserve_data(
+async fn reserve_data(
     runtime: &Arc<WebProcessRuntime>,
     owner: crate::web::manager::ProfileKey,
     bytes: usize,
@@ -79,86 +85,35 @@ pub(super) async fn reserve_data(
     }
 }
 
-pub(super) async fn process_multiplex(
-    runtime: &Arc<WebProcessRuntime>,
+pub(super) enum UplinkStep {
+    Applied(bool),
+    Backpressure,
+    Failed,
+}
+
+pub(super) fn try_process_multiplex(
     session: &Arc<WebSession>,
     sequence: u64,
     body: &[u8],
-    cancellation: &CancellationToken,
-    timeout: Duration,
-) -> Result<bool, ()> {
-    retry_backpressure(runtime, cancellation, timeout, || {
-        session.process_websocket_multiplex(sequence, body)
-    })
-    .await
+) -> UplinkStep {
+    classify_uplink(session.process_websocket_multiplex(sequence, body))
 }
 
-pub(super) async fn process_lane(
-    runtime: &Arc<WebProcessRuntime>,
+pub(super) fn try_process_lane(
     session: &Arc<WebSession>,
     reservation: &mut WebSocketLaneReservation,
     sequence: u64,
     body: &[u8],
-    cancellation: &CancellationToken,
-    timeout: Duration,
-) -> Result<bool, ()> {
-    tokio::time::timeout(timeout, async {
-        loop {
-            if cancellation.is_cancelled() {
-                return Err(());
-            }
-            let notify = runtime.budget_notify();
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match session.process_websocket_lane(reservation, sequence, body) {
-                Ok(progressed) => return Ok(progressed),
-                Err(ManagerError::Backpressure) => {}
-                Err(_) => return Err(()),
-            }
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(()),
-                _ = notified => {}
-            }
-        }
-    })
-    .await
-    .map_err(|_| ())?
+) -> UplinkStep {
+    classify_uplink(session.process_websocket_lane(reservation, sequence, body))
 }
 
-async fn retry_backpressure<F, T>(
-    runtime: &Arc<WebProcessRuntime>,
-    cancellation: &CancellationToken,
-    timeout: Duration,
-    mut operation: F,
-) -> Result<T, ()>
-where
-    F: FnMut() -> Result<T, ManagerError>,
-{
-    tokio::time::timeout(timeout, async {
-        loop {
-            if cancellation.is_cancelled() {
-                return Err(());
-            }
-            let notify = runtime.budget_notify();
-            let notified = notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match operation() {
-                Ok(value) => return Ok(value),
-                Err(ManagerError::Backpressure) => {}
-                Err(_) => return Err(()),
-            }
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(()),
-                _ = notified => {}
-            }
-        }
-    })
-    .await
-    .map_err(|_| ())?
+fn classify_uplink(result: Result<bool, ManagerError>) -> UplinkStep {
+    match result {
+        Ok(progressed) => UplinkStep::Applied(progressed),
+        Err(ManagerError::Backpressure) => UplinkStep::Backpressure,
+        Err(_) => UplinkStep::Failed,
+    }
 }
 
 pub(super) async fn send(
