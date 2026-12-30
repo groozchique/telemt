@@ -113,9 +113,23 @@ pub(super) fn bounded_text(value: &[u8], limit: usize) -> String {
 pub(super) fn scrub_body(body: &mut [u8], redactions: &[Zeroizing<Vec<u8>>]) {
     for secret in redactions.iter().filter(|secret| !secret.is_empty()) {
         if secret.len() <= body.len() {
-            for offset in 0..=body.len() - secret.len() {
-                if body[offset..].starts_with(secret) {
-                    body[offset..offset + secret.len()].fill(b'*');
+            let first = secret[0];
+            let end = body.len() - secret.len() + 1;
+            let mut pos = 0;
+            while pos < end {
+                let Some(rel) = body[pos..end].iter().position(|&b| b == first) else {
+                    break;
+                };
+                let idx = pos + rel;
+                if &body[idx..idx + secret.len()] == secret.as_slice() {
+                    body[idx..idx + secret.len()].fill(b'*');
+                    pos = if first == b'*' {
+                        idx + 1
+                    } else {
+                        idx + secret.len()
+                    };
+                } else {
+                    pos = idx + 1;
                 }
             }
         }

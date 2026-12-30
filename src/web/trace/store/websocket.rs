@@ -74,15 +74,14 @@ impl WebTraceStore {
         )
         .unwrap_or(0);
         let capture_bytes = payload.len().min(capture_limit);
-        let frame_reservation = if policy.capture_frames {
-            payload
-                .len()
-                .div_ceil(frame::HEADER_BYTES)
-                .clamp(1, self.frame_limits.max_frames_per_body)
-                .saturating_mul(std::mem::size_of::<TraceFrame>())
+        let frames = if policy.capture_frames && message_type == "binary" {
+            websocket_frames(direction, payload, &self.frame_limits)
         } else {
-            0
+            Vec::new()
         };
+        let frame_reservation = frames
+            .len()
+            .saturating_mul(std::mem::size_of::<TraceFrame>());
         let identity_bytes = context
             .identity
             .user
@@ -115,11 +114,6 @@ impl WebTraceStore {
         {
             super::super::wildcard::scrub_bytes(&mut body.captured, body.truncated);
         }
-        let frames = if policy.capture_frames && message_type == "binary" {
-            websocket_frames(direction, payload, &self.frame_limits)
-        } else {
-            Vec::new()
-        };
         let record = TraceRecord {
             seq: self.next_record_seq(),
             epoch_millis: epoch_millis(),

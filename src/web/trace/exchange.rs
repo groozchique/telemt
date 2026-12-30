@@ -272,26 +272,25 @@ impl HttpTraceExchange {
         else {
             return;
         };
-        let body = selected_body(&mut state, direction);
-        if body.captured.len() >= limit {
-            if !data.is_empty() && !body.truncated {
-                self.store.record_truncation();
-            }
-            body.truncated |= !data.is_empty();
+        if selected_body(&mut state, direction).truncated {
             return;
         }
-        let needs_reservation = body.captured.capacity() == 0;
-        if needs_reservation {
-            if !self.reserve_locked(&mut state, limit) {
-                let body = selected_body(&mut state, direction);
-                body.truncated = true;
-                return;
-            }
+        let remaining = limit.saturating_sub(selected_body(&mut state, direction).captured.len());
+        if remaining == 0 {
             let body = selected_body(&mut state, direction);
-            body.captured = Vec::with_capacity(limit);
+            if !body.truncated {
+                self.store.record_truncation();
+            }
+            body.truncated = true;
+            return;
+        }
+        let take = data.len().min(remaining);
+        if !self.reserve_locked(&mut state, take) {
+            let body = selected_body(&mut state, direction);
+            body.truncated = true;
+            return;
         }
         let body = selected_body(&mut state, direction);
-        let take = data.len().min(limit - body.captured.len());
         body.captured.extend_from_slice(&data[..take]);
         if take < data.len() {
             if !body.truncated {
@@ -338,15 +337,6 @@ impl HttpTraceExchange {
         if !self.policy.capture_frames {
             return;
         }
-        let estimated_frames = body
-            .len()
-            .div_ceil(frame::HEADER_BYTES)
-            .clamp(1, limits.max_frames_per_body);
-        let reservation = estimated_frames.saturating_mul(std::mem::size_of::<TraceFrame>());
-        let mut state = self.state.lock();
-        if state.phase != ExchangePhase::Open || !self.reserve_locked(&mut state, reservation) {
-            return;
-        }
         let frames = match frame::parse_all(body, limits) {
             Ok(frames) => frames
                 .into_iter()
@@ -370,6 +360,13 @@ impl HttpTraceExchange {
                 parse_error: Some(frame_error_name(error)),
             }],
         };
+        let reservation = frames
+            .len()
+            .saturating_mul(std::mem::size_of::<TraceFrame>());
+        let mut state = self.state.lock();
+        if state.phase != ExchangePhase::Open || !self.reserve_locked(&mut state, reservation) {
+            return;
+        }
         state.frames.extend(frames);
     }
 
@@ -467,11 +464,15 @@ impl Drop for HttpTraceExchange {
 }
 
 fn body_snapshot(policy: &WebDebugConfig, body: &mut BodyCapture) -> Option<TraceBodySnapshot> {
-    (policy.body_capture != WebDebugBodyCapture::Off).then(|| TraceBodySnapshot {
-        observed_bytes: body.observed_bytes,
-        captured: std::mem::take(&mut body.captured),
-        truncated: body.truncated,
-        state: body.state.unwrap_or(TraceBodyState::Aborted),
+    (policy.body_capture != WebDebugBodyCapture::Off).then(|| {
+        let mut captured = std::mem::take(&mut body.captured);
+        captured.shrink_to_fit();
+        TraceBodySnapshot {
+            observed_bytes: body.observed_bytes,
+            captured,
+            truncated: body.truncated,
+            state: body.state.unwrap_or(TraceBodyState::Aborted),
+        }
     })
 }
 

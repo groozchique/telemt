@@ -445,12 +445,7 @@ impl WebTraceStore {
 
     /// Atomically reserves debug bytes or records one truncation.
     pub(super) fn try_reserve(&self, bytes: usize) -> bool {
-        if self.try_reserve_inner(bytes) {
-            true
-        } else {
-            self.byte_truncations.fetch_add(1, Ordering::Relaxed);
-            false
-        }
+        self.try_reserve_record(bytes)
     }
 
     fn try_reserve_inner(&self, bytes: usize) -> bool {
@@ -475,6 +470,10 @@ impl WebTraceStore {
     }
 
     fn try_reserve_record(&self, bytes: usize) -> bool {
+        if bytes > self.bytes_capacity {
+            self.byte_truncations.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         if self.try_reserve_inner(bytes) {
             return true;
         }

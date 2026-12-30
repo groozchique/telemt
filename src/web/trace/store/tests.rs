@@ -158,3 +158,124 @@ fn lifecycle_context_retains_only_bounded_non_secret_correlations() {
     assert_eq!(event.peer_gap_ms, Some(125_000));
     assert_eq!(event.predecessor_session_id, Some(41));
 }
+
+#[test]
+fn try_reserve_evicts_aged_ring_records_when_byte_budget_is_full() {
+    let policy = WebDebugConfig {
+        enabled: true,
+        body_capture: crate::config::WebDebugBodyCapture::Prefix,
+        body_prefix_bytes: 512,
+        ..Default::default()
+    };
+    let limits = WebLimitsConfig {
+        debug_records_capacity: 16,
+        debug_bytes_global: 3 * BASE_RECORD_RESERVATION,
+        ..Default::default()
+    };
+    let store = WebTraceStore::new(policy, &limits);
+    for _ in 0..3 {
+        store.record_lifecycle(
+            None,
+            Some("192.0.2.50".parse().unwrap()),
+            TraceIdentity::default(),
+            TraceLifecycleEvent::BridgeIssued,
+            None,
+            None,
+        );
+    }
+    assert_eq!(store.status().used_bytes, 3 * BASE_RECORD_RESERVATION);
+
+    assert!(!store.try_reserve(limits.debug_bytes_global + 1));
+    assert_eq!(store.status().records, 3);
+    assert_eq!(store.status().evictions, 0);
+
+    let request = hyper::Request::builder()
+        .uri("/uplink")
+        .header(hyper::header::USER_AGENT, "steady-state-client")
+        .body(())
+        .unwrap();
+    let exchange = store
+        .begin_http(&request, "192.0.2.51".parse().unwrap())
+        .unwrap();
+    exchange.set_route(super::super::types::TraceRoute::Uplink);
+    exchange.body_data(super::super::types::TraceDirection::Request, b"hello123");
+    exchange.body_finished(
+        super::super::types::TraceDirection::Request,
+        super::super::types::TraceBodyState::Complete,
+    );
+    exchange.body_finished(
+        super::super::types::TraceDirection::Response,
+        super::super::types::TraceBodyState::Complete,
+    );
+
+    let status = store.status();
+    assert!(status.evictions >= 2);
+    assert_eq!(status.byte_truncations, 1);
+
+    let records = store.snapshot_matching(|record| matches!(record.kind, TraceRecordKind::Http(_)));
+    assert_eq!(records.len(), 1);
+    let TraceRecordKind::Http(http) = &records[0].record.kind else {
+        panic!("expected HTTP debug record");
+    };
+    assert_eq!(
+        http.request_body.as_ref().unwrap().captured.as_slice(),
+        b"hello123"
+    );
+}
+
+#[test]
+fn websocket_frame_reservation_uses_actual_frame_count_and_skips_non_binary() {
+    let policy = WebDebugConfig {
+        enabled: true,
+        capture_frames: true,
+        body_capture: crate::config::WebDebugBodyCapture::Off,
+        ..Default::default()
+    };
+    let limits = WebLimitsConfig {
+        debug_records_capacity: 8,
+        debug_bytes_global: 16 * 1024,
+        max_frame_payload_bytes: 64 * 1024,
+        max_frames_per_body: 4096,
+        ..Default::default()
+    };
+    let store = WebTraceStore::new(policy, &limits);
+    let request = hyper::Request::builder().body(()).unwrap();
+    let context = store
+        .websocket_context(
+            &request,
+            "127.0.0.1".parse().unwrap(),
+            "192.0.2.52".parse().unwrap(),
+            1,
+            None,
+            TraceIdentity::default,
+        )
+        .unwrap();
+
+    let frame_payload =
+        crate::web::frame::encode(crate::web::frame::FrameType::Data, 1, &[0x5a; 32 * 1024]);
+    store.record_websocket_message(
+        &context,
+        super::super::types::TraceDirection::Request,
+        "binary",
+        &frame_payload,
+        10,
+    );
+    let after_binary = store.status().used_bytes;
+    assert_eq!(
+        after_binary,
+        BASE_RECORD_RESERVATION + std::mem::size_of::<super::super::types::TraceFrame>()
+    );
+
+    let text_payload = [b'a'; 32 * 1024];
+    store.record_websocket_message(
+        &context,
+        super::super::types::TraceDirection::Request,
+        "text",
+        &text_payload,
+        10,
+    );
+    assert_eq!(
+        store.status().used_bytes,
+        after_binary + BASE_RECORD_RESERVATION
+    );
+}

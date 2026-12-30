@@ -102,3 +102,84 @@ fn late_capture_after_commit_cannot_leak_debug_byte_budget() {
     drop(exchange);
     assert_eq!(store.clear().leased_bytes, 0);
 }
+
+#[test]
+fn full_body_capture_reserves_actual_chunk_bytes_not_carrier_ceiling() {
+    let policy = WebDebugConfig {
+        enabled: true,
+        capture_headers: false,
+        body_capture: WebDebugBodyCapture::Full,
+        ..Default::default()
+    };
+    let limits = WebLimitsConfig {
+        debug_records_capacity: 4,
+        debug_bytes_global: 64 * 1024,
+        max_body_bytes: 2 * 1024 * 1024,
+        carrier_batch_bytes: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    let store = WebTraceStore::new(policy, &limits);
+    let request = hyper::Request::builder().uri("/").body(()).unwrap();
+    let exchange = store
+        .begin_http(&request, "192.0.2.32".parse().unwrap())
+        .unwrap();
+    exchange.set_route(TraceRoute::Uplink);
+    let before_body = store.status().used_bytes;
+
+    exchange.body_data(TraceDirection::Request, b"HELLO123");
+    assert_eq!(store.status().used_bytes, before_body + 8);
+
+    exchange.body_finished(TraceDirection::Request, TraceBodyState::Complete);
+    exchange.body_finished(TraceDirection::Response, TraceBodyState::Complete);
+
+    let records = store.snapshot_matching(|_| true);
+    assert_eq!(records.len(), 1);
+    let TraceRecordKind::Http(http) = &records[0].record.kind else {
+        panic!("expected HTTP debug record");
+    };
+    let body = http.request_body.as_ref().unwrap();
+    assert_eq!(body.captured.as_slice(), b"HELLO123");
+    assert!(!body.truncated);
+    assert_eq!(store.status().used_bytes, before_body + 8);
+}
+
+#[test]
+fn record_frames_reserves_exact_parsed_frame_bytes() {
+    let policy = WebDebugConfig {
+        enabled: true,
+        capture_headers: false,
+        capture_frames: true,
+        body_capture: WebDebugBodyCapture::Off,
+        ..Default::default()
+    };
+    let limits = WebLimitsConfig {
+        debug_records_capacity: 4,
+        debug_bytes_global: 16 * 1024,
+        max_frame_payload_bytes: 64 * 1024,
+        max_frames_per_body: 4096,
+        ..Default::default()
+    };
+    let store = WebTraceStore::new(policy, &limits);
+    let request = hyper::Request::builder().uri("/").body(()).unwrap();
+    let exchange = store
+        .begin_http(&request, "192.0.2.33".parse().unwrap())
+        .unwrap();
+    let before_frames = store.status().used_bytes;
+
+    let body = frame::encode(FrameType::Data, 1, &[0x5a; 32 * 1024]);
+    exchange.record_frames(TraceDirection::Request, &body, &limits);
+    assert_eq!(
+        store.status().used_bytes,
+        before_frames + std::mem::size_of::<TraceFrame>()
+    );
+
+    exchange.commit();
+    let records = store.snapshot_matching(|_| true);
+    assert_eq!(records.len(), 1);
+    let TraceRecordKind::Http(http) = &records[0].record.kind else {
+        panic!("expected HTTP debug record");
+    };
+    assert_eq!(http.frames.len(), 1);
+    assert_eq!(http.frames[0].frame_type, Some("DATA"));
+    assert_eq!(http.frames[0].payload_len, Some(32 * 1024));
+}
