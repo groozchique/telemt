@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(not(test))]
+const ME_SUPERVISOR_OK_RESTART_BACKOFF: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const ME_SUPERVISOR_OK_RESTART_BACKOFF: Duration = Duration::from_millis(50);
+
 pub(super) async fn supervise_me_task<F, Fut>(task_name: &'static str, mut task: F)
 where
     F: FnMut() -> Fut,
@@ -8,10 +13,13 @@ where
     loop {
         let result = AbortOnDropHandle::new(tokio::spawn(task())).await;
         match result {
-            Ok(()) => warn!(
-                task = task_name,
-                "Middle-End supervisor task exited unexpectedly, restarting"
-            ),
+            Ok(()) => {
+                warn!(
+                    task = task_name,
+                    "Middle-End supervisor task exited unexpectedly, restarting after backoff"
+                );
+                tokio::time::sleep(ME_SUPERVISOR_OK_RESTART_BACKOFF).await;
+            }
             Err(error) => {
                 error!(task = task_name, error = %error, "Middle-End supervisor task panicked, restarting in 1s");
                 tokio::time::sleep(Duration::from_secs(1)).await;

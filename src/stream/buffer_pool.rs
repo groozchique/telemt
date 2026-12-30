@@ -130,6 +130,12 @@ impl BufferPool {
     fn return_buffer(&self, mut buffer: BytesMut) {
         const MAX_RETAINED_BUFFER_FACTOR: usize = 2;
 
+        if self.buffers.is_full() {
+            self.dropped_pool_full.fetch_add(1, Ordering::Relaxed);
+            self.decrement_allocated();
+            return;
+        }
+
         // Clear the buffer but keep capacity.
         buffer.clear();
         let max_retained_capacity = self
@@ -488,6 +494,24 @@ mod tests {
 
         let buf = pool.get();
         assert!(buf.capacity() <= 2048);
+    }
+
+    #[test]
+    fn test_pool_full_drops_oversized_without_replacing() {
+        let pool = Arc::new(BufferPool::with_config(1024, 1));
+
+        let buf1 = pool.get();
+        let mut buf2 = pool.get();
+        buf2.reserve(8192);
+        assert!(buf2.capacity() > 2048);
+
+        drop(buf1);
+        drop(buf2);
+
+        let stats = pool.stats();
+        assert_eq!(stats.pooled, 1);
+        assert_eq!(stats.dropped_pool_full, 1);
+        assert_eq!(stats.replaced_nonstandard, 0);
     }
 
     #[test]

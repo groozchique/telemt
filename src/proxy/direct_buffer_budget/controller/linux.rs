@@ -43,7 +43,15 @@ pub(super) fn read_sample(root: &Path) -> SystemMemorySample {
             };
             total = Some(total.unwrap_or(limit).min(limit));
             if let Some(usage) = read_number(&dir.join(usage_file)) {
-                let free = limit.saturating_sub(usage);
+                let effective_usage = match group.hierarchy {
+                    Hierarchy::V2 => {
+                        let reclaimable =
+                            read_stat_field(&dir.join("memory.stat"), "inactive_file").unwrap_or(0);
+                        usage.saturating_sub(reclaimable)
+                    }
+                    Hierarchy::V1 => usage,
+                };
+                let free = limit.saturating_sub(effective_usage);
                 available = Some(available.unwrap_or(free).min(free));
             }
         }
@@ -59,6 +67,23 @@ pub(super) fn read_sample(root: &Path) -> SystemMemorySample {
 
 fn read_number(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn read_stat_field(path: &Path, key: &str) -> Option<u64> {
+    let raw = fs::read_to_string(path).ok()?;
+    stat_field(&raw, key)
+}
+
+fn stat_field(raw: &str, key: &str) -> Option<u64> {
+    raw.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let name = fields.next()?;
+        if name == key {
+            fields.next()?.parse::<u64>().ok()
+        } else {
+            None
+        }
+    })
 }
 
 fn kib_field(raw: &str, key: &str) -> Option<u64> {
@@ -185,3 +210,64 @@ fn mount_path(mut raw: &[u8]) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stat_tests {
+    use super::*;
+
+    #[test]
+    fn parses_cgroup_v2_memory_stat_inactive_file() {
+        let sample = "\
+anon 134217728
+file 536870912
+active_file 134217728
+inactive_file 402653184
+slab 33554432
+";
+        assert_eq!(stat_field(sample, "inactive_file"), Some(402_653_184));
+        assert_eq!(stat_field(sample, "active_file"), Some(134_217_728));
+        assert_eq!(stat_field(sample, "missing_field"), None);
+    }
+
+    #[test]
+    fn v2_headroom_subtracts_inactive_file_from_memory_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |rel: &str, data: &str| {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        };
+
+        let mib: u64 = 1024 * 1024;
+        write("proc/self/cgroup", "0::/\n");
+        write(
+            "proc/self/mountinfo",
+            "32 24 0:27 / /sys/fs/cgroup rw shared:8 - cgroup2 cgroup rw\n",
+        );
+        write(
+            "proc/meminfo",
+            "MemTotal: 4194304 kB\nMemAvailable: 3145728 kB\n",
+        );
+        write("proc/self/status", "VmRSS: 512 kB\n");
+        write("sys/fs/cgroup/memory.max", &(1024 * mib).to_string());
+        write("sys/fs/cgroup/memory.current", &(900 * mib).to_string());
+        write(
+            "sys/fs/cgroup/memory.stat",
+            &format!("anon {}\ninactive_file {}\n", 200 * mib, 400 * mib),
+        );
+
+        let sample = read_sample(root);
+        assert_eq!(sample.total_bytes, Some(1024 * mib));
+        // Effective usage = 900 - 400 = 500 MiB => headroom = 1024 - 500 = 524 MiB.
+        assert_eq!(sample.available_bytes, 524 * mib);
+
+        // saturating_sub prevents underflow if inactive_file exceeds memory.current.
+        write(
+            "sys/fs/cgroup/memory.stat",
+            &format!("inactive_file {}\n", 1200 * mib),
+        );
+        let sample = read_sample(root);
+        assert_eq!(sample.available_bytes, 1024 * mib);
+    }
+}
