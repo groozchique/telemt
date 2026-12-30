@@ -302,7 +302,9 @@ impl WebDataBudget {
             || queue_data_bytes.saturating_add(state.websocket_bytes)
                 > data_byte_limit.saturating_sub(bytes)
         {
-            self.pressured.store(true, Ordering::Release);
+            if state.websocket_bytes != 0 {
+                self.pressured.store(true, Ordering::Release);
+            }
             return None;
         }
         state.websocket_bytes += bytes;
@@ -329,6 +331,10 @@ impl WebDataBudget {
 
     pub(super) fn restore_pressure(&self) {
         self.pressured.store(true, Ordering::Release);
+    }
+
+    pub(super) fn has_websocket_bytes(&self) -> bool {
+        self.state.lock().websocket_bytes != 0
     }
 
     pub(super) fn fairness_snapshot(

@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicUsize;
 use super::policy::{VictimClass, admission_key, pressure_key, victim_class};
 use crate::config::ProxyConfig;
 use crate::maestro::generation::test_runtime_generation;
-use crate::web::manager::budget::WebSocketFairnessSnapshot;
+use crate::web::manager::budget::{WebSocketBudgetClass, WebSocketFairnessSnapshot};
 use arc_swap::ArcSwap;
 
 #[allow(clippy::too_many_arguments)]
@@ -343,6 +343,60 @@ async fn concurrent_health_claims_publish_one_exact_live_owner() {
     assert!(!runtime.claim_websocket_health(1, [0; 32]));
     assert!(!runtime.claim_websocket_health(2, [0; 32]));
     assert!(!runtime.claim_websocket_health(1, [1; 32]));
+
+    drop(connection);
+    runtime.shutdown().await;
+    generation.stop_sessions().await;
+    generation.stop_background_tasks().await;
+}
+
+#[tokio::test]
+async fn cleanup_websockets_on_empty_registry_clears_pressure_and_preserves_next_connection() {
+    let generation = test_runtime_generation(1, ProxyConfig::default());
+    let runtime = WebProcessRuntime::start(Arc::new(ArcSwap::from(Arc::clone(&generation))));
+
+    runtime.data_budget.restore_pressure();
+    runtime.cleanup_websockets();
+    assert!(!runtime.data_budget.take_pressure());
+
+    let now = runtime.websocket_tick();
+    let healthy = Arc::new(entry(
+        1,
+        [1; 32],
+        1,
+        "192.0.2.10",
+        WebSocketKind::Multiplex,
+        WebSocketPhase::Active,
+        now,
+        now,
+    ));
+    let lease = runtime
+        .data_budget
+        .try_reserve_websocket([1; 32], 64, WebSocketBudgetClass::Base)
+        .unwrap();
+    let connection = WebSocketConnection {
+        runtime: Arc::downgrade(&runtime),
+        entry: Arc::clone(&healthy),
+        slot: None,
+        base_budget: Some(lease),
+    };
+    {
+        let mut registry = runtime.websockets.lock();
+        registry.claims.insert(healthy.claim, healthy.id);
+        registry.entries.insert(healthy.id, Arc::clone(&healthy));
+    }
+
+    runtime.cleanup_websockets();
+    assert!(!healthy.cancel.is_cancelled());
+    assert!(!healthy.closing.load(Ordering::Acquire));
+
+    runtime.websockets.lock().evictions_in_flight =
+        runtime.limits.max_websocket_evictions_in_flight;
+    runtime.data_budget.restore_pressure();
+    runtime.cleanup_websockets();
+    assert!(!healthy.cancel.is_cancelled());
+    assert!(runtime.data_budget.take_pressure());
+    runtime.websockets.lock().evictions_in_flight = 0;
 
     drop(connection);
     runtime.shutdown().await;

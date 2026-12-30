@@ -223,6 +223,10 @@ impl WebProcessRuntime {
         self.update_operation(sequence, |status| {
             status.state = ControlOperationState::Running
         });
+        let Some(high_water) = high_water else {
+            self.finish_operation(sequence, ControlOperationState::Completed, None);
+            return;
+        };
         let refs = match &selector {
             CloseOperationSelector::Refs(refs) => {
                 Some(refs.iter().copied().collect::<BTreeSet<_>>())
@@ -256,7 +260,7 @@ impl WebProcessRuntime {
                     .map(|(id, _)| *id)
                     .collect::<Vec<_>>();
                 for trace_session_id in ids {
-                    if high_water.is_some_and(|high_water| trace_session_id > high_water) {
+                    if trace_session_id > high_water {
                         break;
                     }
                     scanned += 1;

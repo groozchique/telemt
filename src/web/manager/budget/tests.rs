@@ -199,5 +199,34 @@ fn websocket_reservation_rejects_request_exceeding_limit_on_empty_budget() {
             .is_none()
     );
     assert_eq!(budget.snapshot().websocket_bytes, 0);
+    assert!(!budget.take_pressure());
+}
+
+#[test]
+fn websocket_reservation_failure_sets_pressure_only_when_websocket_bytes_nonzero() {
+    let limits = WebLimitsConfig::default();
+    let data_limit = watermark(
+        limits.websocket_bytes_global,
+        limits.websocket_eviction_watermark_pct,
+    );
+    let budget = WebDataBudget::new(limits);
+
+    assert!(
+        budget
+            .try_reserve_websocket([1; 32], data_limit + 1, WebSocketBudgetClass::Data)
+            .is_none()
+    );
+    assert!(!budget.has_websocket_bytes());
+    assert!(!budget.take_pressure());
+
+    let _held = budget
+        .try_reserve_websocket([1; 32], 1, WebSocketBudgetClass::Data)
+        .unwrap();
+    assert!(budget.has_websocket_bytes());
+    assert!(
+        budget
+            .try_reserve_websocket([2; 32], data_limit, WebSocketBudgetClass::Data)
+            .is_none()
+    );
     assert!(budget.take_pressure());
 }

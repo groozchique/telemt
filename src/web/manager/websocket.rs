@@ -397,10 +397,10 @@ impl WebProcessRuntime {
         let now = self.websocket_tick();
         let mut victims = claim_stale_victims(self, now);
         if victims.is_empty() && self.data_budget.take_pressure() {
-            if let Some(victim) = select_pressure_victim(self, now, true) {
-                victims.push(victim);
-            } else {
-                self.data_budget.restore_pressure();
+            match select_pressure_victim(self, now) {
+                PressureVictimSelection::Claimed(victim) => victims.push(victim),
+                PressureVictimSelection::Deferred => self.data_budget.restore_pressure(),
+                PressureVictimSelection::None => {}
             }
         }
         for victim in victims {
@@ -451,17 +451,30 @@ fn select_victim(
     Some(selected)
 }
 
-fn select_pressure_victim(
-    runtime: &WebProcessRuntime,
-    now: u64,
-    claim: bool,
-) -> Option<Arc<WebSocketEntry>> {
+enum PressureVictimSelection {
+    Claimed(Arc<WebSocketEntry>),
+    Deferred,
+    None,
+}
+
+fn select_pressure_victim(runtime: &WebProcessRuntime, now: u64) -> PressureVictimSelection {
+    if !runtime.data_budget.has_websocket_bytes() {
+        return PressureVictimSelection::None;
+    }
     let fairness = runtime.data_budget.fairness_snapshot(None);
     let mut registry = runtime.websockets.lock();
-    if claim && registry.evictions_in_flight >= runtime.limits.max_websocket_evictions_in_flight {
-        return None;
+    if registry.evictions_in_flight >= runtime.limits.max_websocket_evictions_in_flight {
+        return if registry
+            .entries
+            .values()
+            .any(|entry| !entry.closing.load(Ordering::Acquire))
+        {
+            PressureVictimSelection::Deferred
+        } else {
+            PressureVictimSelection::None
+        };
     }
-    let selected = registry
+    let Some(selected) = registry
         .entries
         .values()
         .filter(|entry| !entry.closing.load(Ordering::Acquire))
@@ -472,11 +485,21 @@ fn select_pressure_victim(
             )
         })
         .min_by_key(|(key, _)| *key)
-        .map(|(_, entry)| entry)?;
-    if claim && !claim_entry(&mut registry, &selected, runtime) {
-        return None;
+        .map(|(_, entry)| entry)
+    else {
+        return PressureVictimSelection::None;
+    };
+    if claim_entry(&mut registry, &selected, runtime) {
+        PressureVictimSelection::Claimed(selected)
+    } else if registry
+        .entries
+        .values()
+        .any(|entry| !entry.closing.load(Ordering::Acquire))
+    {
+        PressureVictimSelection::Deferred
+    } else {
+        PressureVictimSelection::None
     }
-    Some(selected)
 }
 
 fn claim_stale_victims(runtime: &WebProcessRuntime, now: u64) -> Vec<Arc<WebSocketEntry>> {
