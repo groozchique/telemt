@@ -57,7 +57,7 @@ use std::io::{self, ErrorKind, Result};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tracing::{debug, trace};
+use tracing::trace;
 
 use super::state::{StreamState, YieldBuffer};
 use crate::crypto::AesCtr;
@@ -746,16 +746,15 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CryptoWriter<W> {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let this = self.get_mut();
 
-        // Best-effort flush pending ciphertext before shutdown
+        if matches!(this.state, CryptoWriterState::Poisoned { .. }) {
+            let err = this.take_poison_error();
+            return Poll::Ready(Err(err));
+        }
+
         match this.poll_flush_pending(cx) {
-            Poll::Pending => {
-                debug!(
-                    pending_len = this.pending_len(),
-                    "CryptoWriter: shutdown with pending ciphertext (upstream Pending)"
-                );
-            }
-            Poll::Ready(Err(_)) => {}
+            Poll::Pending => return Poll::Pending,
             Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
         }
 
         Pin::new(&mut this.upstream).poll_shutdown(cx)
@@ -1353,5 +1352,118 @@ mod tests {
             Pin::new(&mut writer).poll_write(&mut cx, b"next"),
             Poll::Ready(Err(e)) if e.kind() == ErrorKind::Interrupted
         ));
+    }
+
+    #[test]
+    fn crypto_writer_poll_shutdown_flushes_pending_and_preserves_poisoned() {
+        use std::task::Waker;
+
+        struct ShutdownBackpressureSink {
+            bytes: Vec<u8>,
+            allowance: usize,
+            fail_write: bool,
+            shutdown_called: bool,
+        }
+
+        impl AsyncWrite for ShutdownBackpressureSink {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize>> {
+                let this = self.get_mut();
+                if this.fail_write {
+                    return Poll::Ready(Err(io::Error::new(
+                        ErrorKind::BrokenPipe,
+                        "simulated write error",
+                    )));
+                }
+                if this.allowance == 0 {
+                    return Poll::Pending;
+                }
+                let n = buf.len().min(this.allowance);
+                this.bytes.extend_from_slice(&buf[..n]);
+                this.allowance -= n;
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+                self.get_mut().shutdown_called = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let payload = b"flush-pending-ciphertext-before-shutdown";
+
+        // 1. Backpressure during shutdown flushes pending ciphertext before upstream shutdown.
+        let mut writer = CryptoWriter::new(
+            ShutdownBackpressureSink {
+                bytes: Vec::new(),
+                allowance: 8,
+                fail_write: false,
+                shutdown_called: false,
+            },
+            test_ctr(),
+            64 * 1024,
+        );
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, payload),
+            Poll::Ready(Ok(n)) if n == payload.len()
+        ));
+        assert!(writer.has_pending());
+
+        assert!(matches!(
+            Pin::new(&mut writer).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+        assert!(writer.has_pending());
+        assert!(!writer.get_ref().shutdown_called);
+
+        writer.get_mut().allowance = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut writer).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!writer.has_pending());
+        assert!(writer.get_ref().shutdown_called);
+
+        let mut decrypted = writer.get_ref().bytes.clone();
+        test_ctr().apply(&mut decrypted);
+        assert_eq!(decrypted, payload);
+
+        // 2. Write error during shutdown poisons writer and preserves Poisoned state.
+        let mut err_writer = CryptoWriter::new(
+            ShutdownBackpressureSink {
+                bytes: Vec::new(),
+                allowance: 8,
+                fail_write: false,
+                shutdown_called: false,
+            },
+            test_ctr(),
+            64 * 1024,
+        );
+        assert!(matches!(
+            Pin::new(&mut err_writer).poll_write(&mut cx, payload),
+            Poll::Ready(Ok(n)) if n == payload.len()
+        ));
+        err_writer.get_mut().fail_write = true;
+        assert!(matches!(
+            Pin::new(&mut err_writer).poll_shutdown(&mut cx),
+            Poll::Ready(Err(e)) if e.kind() == ErrorKind::BrokenPipe
+        ));
+        assert!(err_writer.is_poisoned());
+        assert!(!err_writer.get_ref().shutdown_called);
+
+        assert!(matches!(
+            Pin::new(&mut err_writer).poll_shutdown(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        assert!(err_writer.is_poisoned());
+        assert!(!err_writer.get_ref().shutdown_called);
     }
 }

@@ -761,7 +761,7 @@ impl<R: AsyncRead + Unpin> FakeTlsReader<R> {
 }
 
 /// Fill an empty read-ahead buffer with up to `TLS_READ_AHEAD_BYTES` from upstream.
-/// Releases the backing buffer on Pending/EOF/Error so idle connections retain 0 bytes.
+/// Releases the backing buffer on Pending/EOF/Error so idle connections do not pin memory.
 fn poll_fill_raw_buf<R: AsyncRead + Unpin>(
     upstream: &mut R,
     raw_buf: &mut BytesMut,
@@ -1371,21 +1371,39 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for FakeTlsWriter<W> {
         let state = std::mem::replace(&mut this.state, TlsWriterState::Idle);
 
         match state {
+            TlsWriterState::Poisoned { error } => {
+                this.state = TlsWriterState::Poisoned { error: None };
+                let err = error.unwrap_or_else(|| Error::other("stream previously poisoned"));
+                return Poll::Ready(Err(err));
+            }
+
             TlsWriterState::WritingRecord {
                 mut position,
-                payload_size: _,
-            } => {
-                // Best-effort flush (do not block shutdown forever).
-                let _ = Self::poll_flush_record_inner(
-                    &mut this.upstream,
-                    cx,
-                    &this.record_buffer,
-                    &mut position,
-                );
-                this.recycle_record_buffer();
-                this.state = TlsWriterState::Idle;
-            }
-            _ => {
+                payload_size,
+            } => match Self::poll_flush_record_inner(
+                &mut this.upstream,
+                cx,
+                &this.record_buffer,
+                &mut position,
+            ) {
+                FlushResult::Pending => {
+                    this.state = TlsWriterState::WritingRecord {
+                        position,
+                        payload_size,
+                    };
+                    return Poll::Pending;
+                }
+                FlushResult::Error(e) => {
+                    this.poison(Error::new(e.kind(), e.to_string()));
+                    return Poll::Ready(Err(e));
+                }
+                FlushResult::Complete(_) => {
+                    this.recycle_record_buffer();
+                    this.state = TlsWriterState::Idle;
+                }
+            },
+
+            TlsWriterState::Idle => {
                 this.state = TlsWriterState::Idle;
             }
         }
@@ -2473,6 +2491,111 @@ mod tests {
         let mut remaining = Vec::new();
         inner.read_to_end(&mut remaining).await.unwrap();
         assert_eq!(remaining, trailing);
+    }
+
+    #[test]
+    fn test_tls_writer_poll_shutdown_flushes_pending_and_preserves_poisoned() {
+        use std::task::Waker;
+
+        struct ShutdownBackpressureWriter {
+            written: Vec<u8>,
+            allowance: usize,
+            fail_write: bool,
+            shutdown_called: bool,
+        }
+
+        impl AsyncWrite for ShutdownBackpressureWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<Result<usize>> {
+                if self.fail_write {
+                    return Poll::Ready(Err(Error::new(
+                        ErrorKind::BrokenPipe,
+                        "simulated write error",
+                    )));
+                }
+                if self.allowance == 0 {
+                    return Poll::Pending;
+                }
+                let n = buf.len().min(self.allowance);
+                self.written.extend_from_slice(&buf[..n]);
+                self.allowance -= n;
+                Poll::Ready(Ok(n))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<()>> {
+                self.shutdown_called = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let payload = b"flush-this-tls-record-before-shutdown";
+
+        // 1. Pending backpressure during shutdown must flush record before calling upstream shutdown.
+        let mut writer = FakeTlsWriter::new(ShutdownBackpressureWriter {
+            written: Vec::new(),
+            allowance: 7,
+            fail_write: false,
+            shutdown_called: false,
+        });
+        assert!(matches!(
+            Pin::new(&mut writer).poll_write(&mut cx, payload),
+            Poll::Ready(Ok(n)) if n == payload.len()
+        ));
+        assert!(writer.has_pending());
+
+        // Upstream is pending -> poll_shutdown returns Pending without shutting down upstream.
+        assert!(matches!(
+            Pin::new(&mut writer).poll_shutdown(&mut cx),
+            Poll::Pending
+        ));
+        assert!(writer.has_pending());
+        assert!(!writer.get_ref().shutdown_called);
+
+        // Once upstream accepts remaining bytes, poll_shutdown completes and delivers full record.
+        writer.get_mut().allowance = usize::MAX;
+        assert!(matches!(
+            Pin::new(&mut writer).poll_shutdown(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!writer.has_pending());
+        assert!(writer.get_ref().shutdown_called);
+        let (_, decoded) = parse_tls_application_records(&writer.get_ref().written);
+        assert_eq!(decoded, payload);
+
+        // 2. Write error during shutdown poisons writer and preserves Poisoned state.
+        let mut err_writer = FakeTlsWriter::new(ShutdownBackpressureWriter {
+            written: Vec::new(),
+            allowance: 7,
+            fail_write: false,
+            shutdown_called: false,
+        });
+        assert!(matches!(
+            Pin::new(&mut err_writer).poll_write(&mut cx, payload),
+            Poll::Ready(Ok(n)) if n == payload.len()
+        ));
+        err_writer.get_mut().fail_write = true;
+        assert!(matches!(
+            Pin::new(&mut err_writer).poll_shutdown(&mut cx),
+            Poll::Ready(Err(e)) if e.kind() == ErrorKind::BrokenPipe
+        ));
+        assert!(err_writer.is_poisoned());
+        assert!(!err_writer.get_ref().shutdown_called);
+
+        // Subsequent poll_shutdown must still return Err and keep Poisoned state.
+        assert!(matches!(
+            Pin::new(&mut err_writer).poll_shutdown(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        assert!(err_writer.is_poisoned());
+        assert!(!err_writer.get_ref().shutdown_called);
     }
 }
 

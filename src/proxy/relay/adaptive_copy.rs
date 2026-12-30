@@ -330,8 +330,13 @@ where
         }
     };
 
-    let _ = client_writer.shutdown().await;
-    let _ = server_writer.shutdown().await;
+    if !matches!(relay_outcome, AdaptiveRelayOutcome::UserDisabled) {
+        const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+        let _ = tokio::join!(
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, client_writer.shutdown()),
+            tokio::time::timeout(SHUTDOWN_TIMEOUT, server_writer.shutdown()),
+        );
+    }
     let c2s_ops = counters.c2s_ops.load(Ordering::Relaxed);
     let s2c_ops = counters.s2c_ops.load(Ordering::Relaxed);
     let duration = epoch.elapsed();
