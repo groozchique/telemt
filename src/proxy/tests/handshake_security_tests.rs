@@ -2372,7 +2372,8 @@ fn mode_policy_matrix_is_stable_for_all_tag_transport_mode_combinations() {
                         let expected = match (tag, is_tls) {
                             (ProtoTag::Secure, true) => tls,
                             (ProtoTag::Secure, false) => secure,
-                            (ProtoTag::Intermediate | ProtoTag::Abridged, _) => classic,
+                            (ProtoTag::Intermediate | ProtoTag::Abridged, true) => classic && tls,
+                            (ProtoTag::Intermediate | ProtoTag::Abridged, false) => classic,
                         };
 
                         assert_eq!(

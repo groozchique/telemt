@@ -241,6 +241,24 @@ where
         debug!(peer = %real_peer, is_tls = is_tls, "Handshake type detected");
 
         if is_tls {
+            if !config.general.modes.tls {
+                debug!(peer = %real_peer, "TLS mode disabled");
+                stats.increment_connects_bad_with_class("tls_mode_disabled");
+                maybe_apply_mask_reject_delay(&config).await;
+                let (reader, writer) = tokio::io::split(stream);
+                return Ok(masking_outcome(
+                    reader,
+                    writer,
+                    first_bytes.to_vec(),
+                    real_peer,
+                    local_addr,
+                    config.clone(),
+                    upstream_manager.clone(),
+                    beobachten.clone(),
+                    shared.clone(),
+                ));
+            }
+
             let tls_len = u16::from_be_bytes([first_bytes[3], first_bytes[4]]) as usize;
 
             // RFC 8446 §5.1: TLS record payload MUST NOT exceed 2^14 (16_384) bytes.

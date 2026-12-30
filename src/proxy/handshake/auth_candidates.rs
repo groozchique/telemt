@@ -364,6 +364,9 @@ fn mode_enabled_for_proto_with_policy(
             WebSecretMode::Dd => matches!(proto_tag, ProtoTag::Secure),
         };
     }
+    if is_tls && !config.general.modes.tls {
+        return false;
+    }
     match proto_tag {
         ProtoTag::Secure => {
             if is_tls {
@@ -456,6 +459,30 @@ mod web_mode_tests {
             false,
             MtprotoModePolicy::Web(WebSecretMode::Dd),
         ));
+    }
+
+    #[test]
+    fn tls_transport_requires_tls_mode_for_all_proto_tags() {
+        let mut config = ProxyConfig::default();
+        config.general.modes.tls = false;
+        config.general.modes.classic = true;
+        config.general.modes.secure = true;
+
+        assert!(!mode_enabled_for_proto(&config, ProtoTag::Secure, true));
+        assert!(!mode_enabled_for_proto(
+            &config,
+            ProtoTag::Intermediate,
+            true
+        ));
+        assert!(!mode_enabled_for_proto(&config, ProtoTag::Abridged, true));
+
+        assert!(mode_enabled_for_proto(
+            &config,
+            ProtoTag::Intermediate,
+            false
+        ));
+        assert!(mode_enabled_for_proto(&config, ProtoTag::Abridged, false));
+        assert!(mode_enabled_for_proto(&config, ProtoTag::Secure, false));
     }
 }
 
