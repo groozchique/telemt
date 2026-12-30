@@ -323,6 +323,7 @@ fn insert_stream(state: &mut SessionState, stream_id: u32) {
             instance: u64::from(stream_id),
             inbound: std::collections::VecDeque::new(),
             receive_window: frame::INITIAL_STREAM_WINDOW,
+            unreported_read_bytes: 0,
             send_credit: u64::from(frame::INITIAL_STREAM_WINDOW),
             down_queued_bytes: 0,
             read_waker: None,

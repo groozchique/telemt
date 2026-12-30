@@ -48,15 +48,17 @@ struct Slot {
 struct Channel {
     confirmed: u64,
     committed: u64,
+    provisional: bool,
     slots: [Option<Slot>; MAX_WINDOW],
     notify: Arc<Notify>,
 }
 
 impl Channel {
-    fn new() -> Self {
+    fn new(provisional: bool) -> Self {
         Self {
             confirmed: 0,
             committed: 0,
+            provisional,
             slots: [None; MAX_WINDOW],
             notify: Arc::new(Notify::new()),
         }
@@ -69,6 +71,7 @@ pub(super) struct ConveyorState {
     mode: Option<bool>,
     next_owner: u64,
     channels: HashMap<Option<u32>, Channel>,
+    provisional_channels: usize,
 }
 
 impl Default for ConveyorState {
@@ -78,11 +81,22 @@ impl Default for ConveyorState {
             mode: None,
             next_owner: 1,
             channels: HashMap::new(),
+            provisional_channels: 0,
         }
     }
 }
 
 impl ConveyorState {
+    /// Clears provisional accounting once a lane enters `carrier_lanes`.
+    pub(super) fn mark_lane_bound(&mut self, lane_id: u32) {
+        if let Some(channel) = self.channels.get_mut(&Some(lane_id))
+            && channel.provisional
+        {
+            channel.provisional = false;
+            self.provisional_channels = self.provisional_channels.saturating_sub(1);
+        }
+    }
+
     /// Publishes commit history under the same lock as frame application.
     pub(super) fn commit(&mut self, lane: Option<u32>, sequence: u64, digest: TokenHash) {
         if self.mode != Some(true) {
@@ -102,11 +116,17 @@ impl ConveyorState {
 
     /// Detaches retired-lane ordering state for notification after unlocking.
     pub(super) fn remove(&mut self, lane: Option<u32>) -> Option<Arc<Notify>> {
-        self.channels.remove(&lane).map(|channel| channel.notify)
+        self.channels.remove(&lane).map(|channel| {
+            if channel.provisional {
+                self.provisional_channels = self.provisional_channels.saturating_sub(1);
+            }
+            channel.notify
+        })
     }
 
     /// Detaches all waiter notifications for the session's deferred close effects.
     pub(super) fn clear(&mut self) -> Vec<Arc<Notify>> {
+        self.provisional_channels = 0;
         self.channels
             .drain()
             .map(|(_, channel)| channel.notify)
@@ -206,12 +226,7 @@ impl WebSession {
                 .max_streams_per_session
                 .saturating_add(self.limits.max_tombstones_per_session)
                 .saturating_add(1);
-            let provisional = state
-                .conveyor
-                .channels
-                .keys()
-                .filter(|id| id.is_some_and(|id| !state.carrier_lanes.contains_key(&id)))
-                .count();
+            let provisional = state.conveyor.provisional_channels;
             if state.conveyor.channels.len() >= limit
                 || (lane.is_some_and(|id| !state.carrier_lanes.contains_key(&id))
                     && state.carrier_lanes.len().saturating_add(provisional) >= limit)
@@ -240,11 +255,17 @@ impl WebSession {
         };
         state.conveyor.mode = Some(true);
         state.conveyor.next_owner = next_owner;
-        let channel = state
-            .conveyor
-            .channels
-            .entry(lane)
-            .or_insert_with(Channel::new);
+        let is_provisional = lane.is_some_and(|id| !state.carrier_lanes.contains_key(&id));
+        let conveyor = &mut state.conveyor;
+        let channel = match conveyor.channels.entry(lane) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if is_provisional {
+                    conveyor.provisional_channels += 1;
+                }
+                entry.insert(Channel::new(is_provisional))
+            }
+        };
         channel.confirmed = floor;
         for slot in &mut channel.slots {
             if slot.is_some_and(|slot| slot.sequence <= floor) {
@@ -408,8 +429,13 @@ impl Drop for ConveyorClaim {
             if slot.is_some_and(|slot| !slot.committed && slot.owner == self.owner) {
                 *slot = None;
             }
-            if channel.committed == 0 && channel.slots.iter().all(Option::is_none) {
-                state.conveyor.channels.remove(&self.lane);
+            if channel.committed == 0
+                && channel.slots.iter().all(Option::is_none)
+                && let Some(removed) = state.conveyor.channels.remove(&self.lane)
+                && removed.provisional
+            {
+                state.conveyor.provisional_channels =
+                    state.conveyor.provisional_channels.saturating_sub(1);
             }
         }
         drop(state);

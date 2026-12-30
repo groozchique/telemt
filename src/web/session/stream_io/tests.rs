@@ -9,6 +9,7 @@ use bytes::Bytes;
 use tokio::io::ReadBuf;
 
 use super::super::{InboundChunk, StreamIdentity, StreamState, WebSession};
+use super::{WINDOW_UPDATE_THRESHOLD, WritePoll};
 use crate::config::{
     WebCarrier, WebLimitsConfig, WebRuntimeProfile, WebSecretMode, WebTimeoutsConfig,
 };
@@ -180,6 +181,7 @@ fn insert_stream(session: &WebSession, stream: StreamIdentity, send_credit: u64)
             instance: stream.instance,
             inbound: VecDeque::new(),
             receive_window: frame::INITIAL_STREAM_WINDOW,
+            unreported_read_bytes: 0,
             send_credit,
             down_queued_bytes: 0,
             read_waker: None,
@@ -251,7 +253,7 @@ fn write_clones_waker_only_after_releasing_session_lock() {
 
     assert!(matches!(
         session.poll_write(stream, &mut context, b"x"),
-        Poll::Pending
+        WritePoll::PendingCredit
     ));
     assert_eq!(probe.clones.load(Ordering::Acquire), 1);
     assert!(!probe.clone_while_locked.load(Ordering::Acquire));
@@ -331,4 +333,35 @@ fn concurrent_read_registration_and_data_publication_never_lose_readiness() {
             assert!(stream_state.read_waker.is_none());
         }
     });
+}
+
+#[test]
+fn read_defers_window_update_until_threshold_is_reached() {
+    let session = session();
+    let stream = StreamIdentity { id: 1, instance: 1 };
+    insert_stream(&session, stream, u64::from(frame::INITIAL_STREAM_WINDOW));
+    {
+        let mut state = session.state.lock();
+        let stream_state = state.streams.get_mut(&stream.id).unwrap();
+        stream_state.inbound.push_back(InboundChunk {
+            bytes: Bytes::from(vec![b'a'; 64]),
+            offset: 0,
+        });
+    }
+    let waker = Waker::from(Arc::new(WakeCounter(AtomicUsize::new(0))));
+    let mut context = Context::from_waker(&waker);
+    let mut small = [0u8; 64];
+    let mut read = ReadBuf::new(&mut small);
+    assert!(matches!(
+        session.poll_read(stream, &mut context, &mut read),
+        Poll::Ready(Ok(()))
+    ));
+    assert_eq!(read.filled().len(), 64);
+    {
+        let state = session.state.lock();
+        assert_eq!(state.streams[&stream.id].unreported_read_bytes, 64);
+        assert!(state.pending_urgent_frames.is_empty());
+        assert!(state.pending_windows.is_empty());
+        assert!(WINDOW_UPDATE_THRESHOLD > 64);
+    }
 }

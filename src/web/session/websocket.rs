@@ -1,9 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use sha2::{Digest, Sha256};
-
-use super::uplink::{AppliedProgress, inbound_reservation, validate_batch};
+use super::uplink::{AppliedProgress, validate_and_reserve_batch};
 use super::{
     DeferredSessionEffects, PendingClass, StreamIdentity, WebSession, WebSocketLaneClaim,
     inbound_queue_cost, insert_carrier_lane,
@@ -198,7 +196,6 @@ impl WebSession {
         {
             return Err(ManagerError::Protocol);
         }
-        let digest = Sha256::digest(body).into();
         let mut opened = Vec::new();
         let mut committed = false;
         let mut healthy = None;
@@ -230,32 +227,22 @@ impl WebSession {
             {
                 return Err(ManagerError::Closed);
             }
-            let Some(lane) = state.carrier_lanes.get_mut(&lane_id) else {
+            let Some(lane) = state.carrier_lanes.get(&lane_id) else {
                 return Err(ManagerError::Closed);
             };
             if sequence == 0 || sequence != lane.last_up_sequence.saturating_add(1) {
                 return Err(ManagerError::Protocol);
             }
-            if lane.up_active {
-                return Err(ManagerError::Concurrent);
-            }
-            lane.up_active = true;
-            if !validate_batch(&state, &frames) {
-                if let Some(lane) = state.carrier_lanes.get_mut(&lane_id) {
-                    lane.up_active = false;
-                }
+            let Some((reserve_bytes, reserve_items)) = validate_and_reserve_batch(&state, &frames)
+            else {
                 return Err(ManagerError::Protocol);
-            }
-            let (reserve_bytes, reserve_items) = inbound_reservation(&state, &frames);
+            };
             if !self.reserve_locked(
                 &mut state,
                 reserve_bytes,
                 reserve_items,
                 PendingClass::Uplink,
             ) {
-                if let Some(lane) = state.carrier_lanes.get_mut(&lane_id) {
-                    lane.up_active = false;
-                }
                 return Err(ManagerError::Backpressure);
             }
             let mut unused_bytes = reserve_bytes;
@@ -274,12 +261,8 @@ impl WebSession {
                 &mut progress,
             );
             self.release_locked(&mut state, &mut effects, unused_bytes, unused_items, false);
-            if let Some(lane) = state.carrier_lanes.get_mut(&lane_id) {
-                lane.up_active = false;
-                if applied {
-                    lane.last_up_sequence = sequence;
-                    lane.last_up_digest = digest;
-                }
+            if applied && let Some(lane) = state.carrier_lanes.get_mut(&lane_id) {
+                lane.last_up_sequence = sequence;
             }
             self.touch_peer_locked(
                 &mut state,

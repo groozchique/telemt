@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -118,8 +118,13 @@ impl WebSession {
             self.close(SessionCloseReason::Protocol);
             return Err(ManagerError::Protocol);
         }
-        let digest: TokenHash =
-            claim.map_or_else(|| Sha256::digest(body).into(), |(_, digest)| digest);
+        let digest: TokenHash = if let Some((_, digest)) = claim {
+            digest
+        } else if self.carrier().uses_websocket() {
+            [0u8; 32]
+        } else {
+            Sha256::digest(body).into()
+        };
         let mut opened = Vec::new();
         let mut committed = false;
         let mut healthy = None;
@@ -133,7 +138,10 @@ impl WebSession {
             if let Some((claim, _)) = claim {
                 claim.validate_locked(&state, &digest)?;
             }
-            if sequence == state.last_up_sequence && sequence != 0 {
+            if !self.carrier().uses_websocket()
+                && sequence == state.last_up_sequence
+                && sequence != 0
+            {
                 return if bool::from(state.last_up_digest.ct_eq(&digest)) {
                     self.touch_peer_locked(&mut state, Instant::now(), observation);
                     Ok((sequence, false))
@@ -148,13 +156,13 @@ impl WebSession {
                 self.close(SessionCloseReason::Protocol);
                 return Err(ManagerError::Protocol);
             }
-            if !validate_batch(&state, &frames) {
+            let Some((reserve_bytes, reserve_items)) = validate_and_reserve_batch(&state, &frames)
+            else {
                 drop(state);
                 self.close(SessionCloseReason::Protocol);
                 return Err(ManagerError::Protocol);
-            }
+            };
             self.touch_peer_locked(&mut state, Instant::now(), observation);
-            let (reserve_bytes, reserve_items) = inbound_reservation(&state, &frames);
             if !self.reserve_locked(
                 &mut state,
                 reserve_bytes,
@@ -272,6 +280,7 @@ impl WebSession {
                             instance: stream.instance,
                             inbound: VecDeque::new(),
                             receive_window: frame::INITIAL_STREAM_WINDOW,
+                            unreported_read_bytes: 0,
                             send_credit: u64::from(frame::INITIAL_STREAM_WINDOW),
                             down_queued_bytes: 0,
                             read_waker: None,
@@ -322,6 +331,9 @@ impl WebSession {
                         .insert(value.stream_id, stream.instance);
                     let (bytes, items) = inbound_queue_cost(&stream.inbound);
                     self.release_locked(state, effects, bytes, items, false);
+                    if self.carrier().uses_lanes() {
+                        self.drain_lane_pending_frames_locked(state, effects, value.stream_id);
+                    }
                     self.remember_closed_locked(state, effects, value.stream_id);
                     if let Some(waker) = stream.read_waker {
                         effects.wake(waker);
@@ -391,93 +403,120 @@ impl Drop for UplinkGuard<'_> {
     }
 }
 
-pub(super) fn validate_batch(state: &SessionState, frames: &[Frame<'_>]) -> bool {
-    let mut live = state
-        .streams
-        .iter()
-        .map(|(id, stream)| (*id, (stream.receive_window, stream.send_credit)))
-        .collect::<HashMap<_, _>>();
-    let mut closed = HashSet::new();
-    for value in frames {
+pub(super) fn validate_and_reserve_batch(
+    state: &SessionState,
+    frames: &[Frame<'_>],
+) -> Option<(usize, usize)> {
+    if let [value] = frames {
         if value.stream_id == 0 {
-            if value.frame_type != FrameType::Pong {
-                return false;
-            }
-            continue;
+            return (value.frame_type == FrameType::Pong).then_some((0, 0));
         }
         let was_closed = state.closed_streams.contains(&value.stream_id)
-            || state.closing_streams.contains_key(&value.stream_id)
-            || closed.contains(&value.stream_id);
-        match value.frame_type {
+            || state.closing_streams.contains_key(&value.stream_id);
+        return match value.frame_type {
             FrameType::Open => {
-                if live.contains_key(&value.stream_id) || was_closed {
-                    return false;
-                }
-                live.insert(
-                    value.stream_id,
-                    (
-                        frame::INITIAL_STREAM_WINDOW,
-                        u64::from(frame::INITIAL_STREAM_WINDOW),
-                    ),
-                );
+                (!was_closed && !state.streams.contains_key(&value.stream_id)).then_some((0, 0))
             }
             FrameType::Data if !was_closed => {
-                let Some((receive_window, send_credit)) = live.get_mut(&value.stream_id) else {
-                    return false;
-                };
-                let Ok(payload_len) = u32::try_from(value.payload.len()) else {
-                    return false;
-                };
-                if payload_len > *receive_window {
-                    return false;
+                let stream = state.streams.get(&value.stream_id)?;
+                let payload_len = u32::try_from(value.payload.len()).ok()?;
+                if payload_len > stream.receive_window {
+                    return None;
                 }
-                *receive_window -= payload_len;
-                let _ = send_credit;
+                Some((value.payload.len().saturating_add(QUEUE_ITEM_COST), 1))
             }
             FrameType::Window if !was_closed => {
-                let Some((_, send_credit)) = live.get_mut(&value.stream_id) else {
-                    return false;
-                };
-                let Ok(amount) = frame::window_amount(value.payload) else {
-                    return false;
-                };
-                *send_credit = send_credit
-                    .saturating_add(u64::from(amount))
-                    .min(u64::from(u32::MAX));
+                state.streams.get(&value.stream_id)?;
+                frame::window_amount(value.payload).ok()?;
+                Some((0, 0))
             }
-            FrameType::Close if !was_closed => {
-                if live.remove(&value.stream_id).is_none() {
-                    return false;
-                }
-                closed.insert(value.stream_id);
-            }
-            FrameType::Data | FrameType::Window | FrameType::Close => {}
-            _ => return false,
-        }
+            FrameType::Close if !was_closed => state
+                .streams
+                .contains_key(&value.stream_id)
+                .then_some((0, 0)),
+            FrameType::Data | FrameType::Window | FrameType::Close => Some((0, 0)),
+            _ => None,
+        };
     }
-    true
-}
-
-pub(super) fn inbound_reservation(state: &SessionState, frames: &[Frame<'_>]) -> (usize, usize) {
-    let mut live = state.streams.keys().copied().collect::<HashSet<_>>();
+    if frames.is_empty() {
+        return Some((0, 0));
+    }
+    let mut overlay: HashMap<u32, Option<u32>> = HashMap::new();
     let mut bytes = 0usize;
     let mut items = 0usize;
     for value in frames {
+        if value.stream_id == 0 {
+            if value.frame_type != FrameType::Pong {
+                return None;
+            }
+            continue;
+        }
+        let id = value.stream_id;
+        let was_closed = match overlay.get(&id) {
+            Some(None) => true,
+            Some(Some(_)) => false,
+            None => state.closed_streams.contains(&id) || state.closing_streams.contains_key(&id),
+        };
         match value.frame_type {
             FrameType::Open => {
-                live.insert(value.stream_id);
+                if was_closed {
+                    return None;
+                }
+                let already_live = match overlay.get(&id) {
+                    Some(Some(_)) => true,
+                    Some(None) => false,
+                    None => state.streams.contains_key(&id),
+                };
+                if already_live {
+                    return None;
+                }
+                overlay.insert(id, Some(frame::INITIAL_STREAM_WINDOW));
             }
-            FrameType::Data if live.contains(&value.stream_id) => {
+            FrameType::Data if !was_closed => {
+                let receive_window = match overlay.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        entry.into_mut().as_mut()?
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let initial = state.streams.get(&id)?.receive_window;
+                        entry.insert(Some(initial)).as_mut()?
+                    }
+                };
+                let payload_len = u32::try_from(value.payload.len()).ok()?;
+                if payload_len > *receive_window {
+                    return None;
+                }
+                *receive_window -= payload_len;
                 bytes = bytes.saturating_add(value.payload.len() + QUEUE_ITEM_COST);
                 items = items.saturating_add(1);
             }
-            FrameType::Close => {
-                live.remove(&value.stream_id);
+            FrameType::Window if !was_closed => {
+                let is_live = match overlay.get(&id) {
+                    Some(Some(_)) => true,
+                    Some(None) => false,
+                    None => state.streams.contains_key(&id),
+                };
+                if !is_live {
+                    return None;
+                }
+                frame::window_amount(value.payload).ok()?;
             }
-            _ => {}
+            FrameType::Close if !was_closed => {
+                let is_live = match overlay.get(&id) {
+                    Some(Some(_)) => true,
+                    Some(None) => false,
+                    None => state.streams.contains_key(&id),
+                };
+                if !is_live {
+                    return None;
+                }
+                overlay.insert(id, None);
+            }
+            FrameType::Data | FrameType::Window | FrameType::Close => {}
+            _ => return None,
         }
     }
-    (bytes, items)
+    Some((bytes, items))
 }
 
 #[cfg(test)]

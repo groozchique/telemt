@@ -256,6 +256,11 @@ impl WebSession {
                         && !state.streams.contains_key(&lane_id)
                         && state.closed_streams.contains(&lane_id)
                     {
+                        if expected_instance.is_some() {
+                            self.release_lane_locked(&mut state, &mut effects, lane_id);
+                        }
+                        drop(state);
+                        effects.finish();
                         return Ok(PollResult {
                             body: Bytes::new(),
                             next_cursor: cursor,
@@ -295,6 +300,18 @@ impl WebSession {
                         && !state.streams.contains_key(&lane_id)
                         && state.closed_streams.contains(&lane_id)
                     {
+                        if expected_instance.is_some()
+                            && state.carrier_lanes.get(&lane_id).is_some_and(|lane| {
+                                lane.instance == instance
+                                    && lane.pending_frames.is_empty()
+                                    && lane.unacked.is_none()
+                            })
+                        {
+                            let mut effects = DeferredSessionEffects::new();
+                            self.release_lane_locked(&mut state, &mut effects, lane_id);
+                            drop(state);
+                            effects.finish();
+                        }
                         return Ok(PollResult {
                             body: Bytes::new(),
                             next_cursor: cursor,
@@ -337,7 +354,7 @@ impl WebSession {
         }
         if frame_type == FrameType::Window {
             let coalesced = state.carrier_lanes.get(&stream_id).and_then(|lane| {
-                let index = lane.pending_windows.get(&stream_id).copied()?;
+                let index = lane.pending_window_index?;
                 let queued = lane.pending_frames.get(index)?;
                 let previous = u32::from_be_bytes(
                     queued.encoded[frame::HEADER_BYTES..frame::HEADER_BYTES + 4]
@@ -445,7 +462,7 @@ impl WebSession {
             lane.pending_items += 1;
         }
         if frame_type == FrameType::Window {
-            lane.pending_windows.insert(stream_id, index);
+            lane.pending_window_index = Some(index);
         }
         effects.notify(Arc::clone(&lane.notify));
         true
@@ -467,6 +484,39 @@ impl WebSession {
         if let Some(lane) = state.carrier_lanes.get(&stream_id) {
             effects.notify(Arc::clone(&lane.notify));
         }
+    }
+
+    /// Drains unsent pending frames for one lane while preserving its unacked replay state.
+    pub(super) fn drain_lane_pending_frames_locked(
+        &self,
+        state: &mut SessionState,
+        effects: &mut DeferredSessionEffects,
+        lane_id: u32,
+    ) {
+        let Some(lane) = state.carrier_lanes.get_mut(&lane_id) else {
+            return;
+        };
+        if lane.pending_frames.is_empty() {
+            return;
+        }
+        let mut data_bytes = 0usize;
+        let mut data_items = 0usize;
+        let mut control_bytes = 0usize;
+        let mut control_items = 0usize;
+        for queued in lane.pending_frames.drain(..) {
+            if queued.control {
+                control_bytes = control_bytes.saturating_add(queued.cost);
+                control_items = control_items.saturating_add(1);
+            } else {
+                data_bytes = data_bytes.saturating_add(queued.cost);
+                data_items = data_items.saturating_add(1);
+            }
+        }
+        lane.pending_bytes = lane.pending_bytes.saturating_sub(data_bytes);
+        lane.pending_items = lane.pending_items.saturating_sub(data_items);
+        lane.pending_window_index = None;
+        self.release_locked(state, effects, data_bytes, data_items, false);
+        self.release_locked(state, effects, control_bytes, control_items, true);
     }
 
     /// Retires exact lane queues and ordering history, deferring every waiter notification.

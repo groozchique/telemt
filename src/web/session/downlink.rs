@@ -359,7 +359,7 @@ impl WebSession {
                 self.release_locked(state, effects, release_bytes, release_items, false);
                 return false;
             };
-            if let Some(&index) = lane.pending_windows.get(&stream_id)
+            if let Some(index) = lane.pending_window_index
                 && let Some(queued) = lane.pending_frames.get_mut(index)
             {
                 let previous = u32::from_be_bytes(
@@ -461,7 +461,7 @@ impl WebSession {
                 control: true,
                 cost,
             });
-            lane.pending_windows.insert(stream_id, index);
+            lane.pending_window_index = Some(index);
             effects.notify(Arc::clone(&lane.notify));
         } else {
             let index = state.pending_urgent_frames.len();

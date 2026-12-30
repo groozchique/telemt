@@ -4,7 +4,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use super::uplink::{AppliedProgress, inbound_reservation, validate_batch};
+use super::uplink::{AppliedProgress, validate_and_reserve_batch};
 use super::{
     DeferredSessionEffects, PendingClass, SessionCloseReason, WebSession, insert_carrier_lane,
 };
@@ -58,6 +58,8 @@ impl WebSession {
         let mut opened = Vec::new();
         let mut committed = false;
         let mut healthy = None;
+        let mut created_lane = false;
+        let is_committed;
         let mut effects = DeferredSessionEffects::new();
         let result = {
             let mut state = self.state.lock();
@@ -109,11 +111,11 @@ impl WebSession {
                     return Err(ManagerError::Limit);
                 }
             }
-            let (last_sequence, last_digest, up_active) = state
+            let (last_sequence, last_digest) = state
                 .carrier_lanes
                 .get(&lane_id)
-                .map_or((0, [0; 32], false), |lane| {
-                    (lane.last_up_sequence, lane.last_up_digest, lane.up_active)
+                .map_or((0, [0; 32]), |lane| {
+                    (lane.last_up_sequence, lane.last_up_digest)
                 });
             if sequence == last_sequence && sequence != 0 {
                 return if bool::from(last_digest.ct_eq(&digest)) {
@@ -134,57 +136,42 @@ impl WebSession {
                 self.close(SessionCloseReason::Protocol);
                 return Err(ManagerError::Protocol);
             }
-            if up_active {
-                return Err(ManagerError::Concurrent);
-            }
-            if !validate_batch(&state, &frames) {
+            let Some((reserve_bytes, reserve_items)) = validate_and_reserve_batch(&state, &frames)
+            else {
                 drop(state);
                 self.close(SessionCloseReason::Protocol);
                 return Err(ManagerError::Protocol);
-            }
+            };
             self.touch_peer_locked(
                 &mut state,
                 Instant::now(),
                 WebSessionLifecycleObservation::HttpActivityAfterGap,
             );
-            let (reserve_bytes, reserve_items) = inbound_reservation(&state, &frames);
             if !self.reserve_locked(
                 &mut state,
                 reserve_bytes,
                 reserve_items,
                 PendingClass::Uplink,
             ) {
-                if let Some(lane) = state.carrier_lanes.get_mut(&lane_id) {
-                    lane.up_active = false;
-                }
                 return Err(ManagerError::Backpressure);
             }
-            if new_lane && insert_carrier_lane(&mut state, lane_id).is_none() {
-                self.release_locked(
-                    &mut state,
-                    &mut effects,
-                    reserve_bytes,
-                    reserve_items,
-                    false,
-                );
-                drop(state);
-                effects.finish();
-                self.close(SessionCloseReason::Protocol);
-                return Err(ManagerError::Protocol);
+            if new_lane {
+                if insert_carrier_lane(&mut state, lane_id).is_none() {
+                    self.release_locked(
+                        &mut state,
+                        &mut effects,
+                        reserve_bytes,
+                        reserve_items,
+                        false,
+                    );
+                    drop(state);
+                    effects.finish();
+                    self.close(SessionCloseReason::Protocol);
+                    return Err(ManagerError::Protocol);
+                }
+                state.conveyor.mark_lane_bound(lane_id);
+                created_lane = true;
             }
-            let Some(lane) = state.carrier_lanes.get_mut(&lane_id) else {
-                self.release_locked(
-                    &mut state,
-                    &mut effects,
-                    reserve_bytes,
-                    reserve_items,
-                    false,
-                );
-                drop(state);
-                effects.finish();
-                return Err(ManagerError::Closed);
-            };
-            lane.up_active = true;
             let mut unused_bytes = reserve_bytes;
             let mut unused_items = reserve_items;
             let mut progress = AppliedProgress::default();
@@ -199,17 +186,15 @@ impl WebSession {
                 &mut progress,
             );
             self.release_locked(&mut state, &mut effects, unused_bytes, unused_items, false);
-            if let Some(lane) = state.carrier_lanes.get_mut(&lane_id) {
-                lane.up_active = false;
-                if applied {
-                    lane.last_up_sequence = sequence;
-                    lane.last_up_digest = digest;
-                }
+            if applied && let Some(lane) = state.carrier_lanes.get_mut(&lane_id) {
+                lane.last_up_sequence = sequence;
+                lane.last_up_digest = digest;
             }
             if applied {
                 state.conveyor.commit(Some(lane_id), sequence, digest);
                 (committed, healthy) = self.record_uplink_progress_locked(&mut state, progress);
             }
+            is_committed = state.negotiation_phase == super::SessionNegotiationPhase::Committed;
             applied.then_some(sequence).ok_or(ManagerError::Closed)
         };
         effects.finish();
@@ -225,8 +210,10 @@ impl WebSession {
             drop(opened);
             return result;
         }
-        if self.automatic_carrier && !self.is_carrier_committed() {
-            self.lane_open_notify.notify_waiters();
+        if self.automatic_carrier && !is_committed {
+            if created_lane {
+                self.lane_open_notify.notify_waiters();
+            }
             return Err(ManagerError::Backpressure);
         }
         if committed {
@@ -235,7 +222,9 @@ impl WebSession {
         if let Some(claim) = healthy {
             self.finish_carrier_health(claim);
         }
-        self.lane_open_notify.notify_waiters();
+        if created_lane {
+            self.lane_open_notify.notify_waiters();
+        }
         for completion in opened {
             self.spawn_stream(completion, false);
         }

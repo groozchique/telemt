@@ -172,13 +172,8 @@ impl WebSession {
                 peer_port,
             );
         }
-        if let Some(queued) = queued {
-            if !queued {
-                self.close(SessionCloseReason::Backpressure);
-            }
-            if self.carrier().is_multiplexed() {
-                self.down_notify.notify_waiters();
-            }
+        if queued == Some(false) {
+            self.close(SessionCloseReason::Backpressure);
         }
     }
 }

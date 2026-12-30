@@ -458,6 +458,7 @@ async fn exact_lane_teardown_wakes_stream_after_releasing_session_lock() {
             instance: stream.instance,
             inbound: VecDeque::new(),
             receive_window: frame::INITIAL_STREAM_WINDOW,
+            unreported_read_bytes: 0,
             send_credit: u64::from(frame::INITIAL_STREAM_WINDOW),
             down_queued_bytes: 0,
             read_waker: Some(read_waker),

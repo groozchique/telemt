@@ -81,6 +81,7 @@ fn stream(session: &WebSession, carrier: WebCarrier) -> Option<u32> {
             instance: 1,
             inbound: VecDeque::new(),
             receive_window: frame::INITIAL_STREAM_WINDOW,
+            unreported_read_bytes: 0,
             send_credit: 0,
             down_queued_bytes: 0,
             read_waker: None,

@@ -59,6 +59,7 @@ mod conveyor;
 pub(crate) use conveyor::{ConveyorError, conveyor_waiter_limit};
 // Logical stream polling owns cancellation-safe waker registration.
 mod stream_io;
+pub(crate) use stream_io::WritePoll;
 
 /// Conservative allocator and container overhead charged to every queued item.
 pub(crate) const QUEUE_ITEM_COST: usize = 256;
@@ -101,6 +102,7 @@ struct StreamState {
     instance: u64,
     inbound: VecDeque<InboundChunk>,
     receive_window: u32,
+    unreported_read_bytes: u32,
     send_credit: u64,
     down_queued_bytes: usize,
     read_waker: Option<Waker>,
@@ -133,13 +135,12 @@ struct CarrierLane {
     pending_items: usize,
     resident: Arc<resident::ResidentCounters>,
     pending_frames: VecDeque<QueuedFrame>,
-    pending_windows: HashMap<u32, usize>,
+    pending_window_index: Option<usize>,
     unacked: Option<DownBatch>,
     down_cursor: u64,
     down_epoch: u64,
     last_up_sequence: u64,
     last_up_digest: TokenHash,
-    up_active: bool,
     notify: Arc<Notify>,
 }
 
@@ -151,13 +152,12 @@ impl CarrierLane {
             pending_items: 0,
             resident: Arc::new(resident::ResidentCounters::default()),
             pending_frames: VecDeque::new(),
-            pending_windows: HashMap::new(),
+            pending_window_index: None,
             unacked: None,
             down_cursor: 0,
             down_epoch: 0,
             last_up_sequence: 0,
             last_up_digest: [0; 32],
-            up_active: false,
             notify: Arc::new(Notify::new()),
         }
     }

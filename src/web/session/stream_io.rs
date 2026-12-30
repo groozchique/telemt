@@ -10,6 +10,15 @@ use super::{DeferredSessionEffects, QUEUE_ITEM_COST, SessionCloseReason, Session
 use super::{StreamIdentity, WebSession};
 use crate::web::frame;
 
+const WINDOW_UPDATE_THRESHOLD: u32 = 256 * 1024;
+
+/// Distinguishes per-stream credit stalls from global queue-budget stalls.
+pub(crate) enum WritePoll {
+    Ready(io::Result<usize>),
+    PendingCredit,
+    PendingBudget,
+}
+
 enum ReadAttempt {
     Ready,
     Pending,
@@ -18,7 +27,8 @@ enum ReadAttempt {
 
 enum WriteAttempt {
     Ready(usize),
-    Pending,
+    PendingCredit,
+    PendingBudget,
     Closed,
 }
 
@@ -49,7 +59,23 @@ impl WebSession {
         output: &mut ReadBuf<'_>,
         waker_slot: &mut Option<Waker>,
     ) -> ReadAttempt {
-        let (count, finished) = {
+        let (has_pending_window, awaiting_first_downlink) = if self.carrier().uses_lanes() {
+            state
+                .carrier_lanes
+                .get(&stream.id)
+                .map_or((false, false), |lane| {
+                    (
+                        lane.pending_window_index.is_some(),
+                        self.automatic_carrier && lane.down_cursor == 0 && lane.unacked.is_none(),
+                    )
+                })
+        } else {
+            (
+                state.pending_windows.contains_key(&stream.id),
+                self.automatic_carrier && state.down_cursor == 0 && state.unacked.is_none(),
+            )
+        };
+        let (count, finished, window_credit) = {
             let Some(stream_state) = state
                 .streams
                 .get_mut(&stream.id)
@@ -70,16 +96,37 @@ impl WebSession {
                 stream_state.inbound.pop_front();
             }
             stream_state.receive_window = stream_state.receive_window.saturating_add(count as u32);
-            (count, finished)
+            stream_state.unreported_read_bytes = stream_state
+                .unreported_read_bytes
+                .saturating_add(count as u32);
+            let window_credit = if stream_state.unreported_read_bytes >= WINDOW_UPDATE_THRESHOLD
+                || ((has_pending_window || awaiting_first_downlink)
+                    && stream_state.unreported_read_bytes > 0)
+            {
+                std::mem::take(&mut stream_state.unreported_read_bytes)
+            } else {
+                0
+            };
+            (count, finished, window_credit)
         };
         let overhead = if finished { QUEUE_ITEM_COST } else { 0 };
+        if window_credit == 0 {
+            self.release_locked(
+                state,
+                effects,
+                count + overhead,
+                usize::from(finished),
+                false,
+            );
+            return ReadAttempt::Ready;
+        }
         if !self.release_and_queue_window_locked(
             state,
             effects,
             count + overhead,
             usize::from(finished),
             stream.id,
-            count as u32,
+            window_credit,
         ) {
             return ReadAttempt::Backpressure;
         }
@@ -105,9 +152,9 @@ impl WebSession {
         stream: StreamIdentity,
         cx: &mut Context<'_>,
         input: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    ) -> WritePoll {
         if input.is_empty() {
-            return Poll::Ready(Ok(0));
+            return WritePoll::Ready(Ok(0));
         }
         // Cloning an arbitrary RawWaker may invoke caller code, so prepare it
         // before locking session state and drop any unused or replaced handle
@@ -149,7 +196,7 @@ impl WebSession {
             .min(stream_state.send_credit as usize);
         if count == 0 {
             install_waker(&mut stream_state.write_waker, waker_slot);
-            return WriteAttempt::Pending;
+            return WriteAttempt::PendingCredit;
         }
         if !self.queue_data_locked(state, effects, stream.id, &input[..count]) {
             if let Some(stream_state) = state
@@ -159,7 +206,7 @@ impl WebSession {
             {
                 install_waker(&mut stream_state.write_waker, waker_slot);
             }
-            return WriteAttempt::Pending;
+            return WriteAttempt::PendingBudget;
         }
         let Some(stream_state) = state
             .streams
@@ -170,9 +217,6 @@ impl WebSession {
         };
         stream_state.send_credit -= count as u64;
         state.activity.touch_progress(Instant::now());
-        if self.carrier().is_multiplexed() {
-            effects.notify(Arc::clone(&self.down_notify));
-        }
         WriteAttempt::Ready(count)
     }
 
@@ -199,11 +243,12 @@ fn install_waker(slot: &mut Option<Waker>, waker_slot: &mut Option<Waker>) {
     }
 }
 
-fn finish_write_attempt(attempt: WriteAttempt) -> Poll<io::Result<usize>> {
+fn finish_write_attempt(attempt: WriteAttempt) -> WritePoll {
     match attempt {
-        WriteAttempt::Ready(count) => Poll::Ready(Ok(count)),
-        WriteAttempt::Pending => Poll::Pending,
-        WriteAttempt::Closed => Poll::Ready(Err(io::Error::new(
+        WriteAttempt::Ready(count) => WritePoll::Ready(Ok(count)),
+        WriteAttempt::PendingCredit => WritePoll::PendingCredit,
+        WriteAttempt::PendingBudget => WritePoll::PendingBudget,
+        WriteAttempt::Closed => WritePoll::Ready(Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "WEB logical stream is closed",
         ))),

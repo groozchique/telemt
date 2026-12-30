@@ -68,7 +68,13 @@ impl WebSession {
             return Err(ManagerError::Backpressure);
         };
         effects.retain_staging_permit(staging);
-        let mut body = BytesMut::with_capacity(body_len);
+        let total_count = bulk_front_count + urgent_count + bulk_tail_count;
+        let mut single_body: Option<Bytes> = None;
+        let mut multi_body = if total_count > 1 {
+            BytesMut::with_capacity(body_len)
+        } else {
+            BytesMut::new()
+        };
         let mut data_bytes = 0usize;
         let mut data_items = 0usize;
         let mut control_bytes = 0usize;
@@ -76,7 +82,12 @@ impl WebSession {
         let mut account_popped =
             |queued: super::super::QueuedFrame,
              streams: &mut std::collections::HashMap<u32, super::super::StreamState>| {
-                body.extend_from_slice(&queued.encoded);
+                let encoded_len = queued.encoded.len();
+                if total_count == 1 {
+                    single_body = Some(queued.encoded.freeze());
+                } else {
+                    multi_body.extend_from_slice(&queued.encoded);
+                }
                 if queued.control {
                     control_bytes += queued.cost;
                     control_items += 1;
@@ -86,9 +97,9 @@ impl WebSession {
                     if queued.frame_type == FrameType::Data
                         && let Some(stream) = streams.get_mut(&queued.stream_id)
                     {
-                        stream.down_queued_bytes = stream.down_queued_bytes.saturating_sub(
-                            queued.encoded.len().saturating_sub(frame::HEADER_BYTES),
-                        );
+                        stream.down_queued_bytes = stream
+                            .down_queued_bytes
+                            .saturating_sub(encoded_len.saturating_sub(frame::HEADER_BYTES));
                     }
                 }
             };
@@ -151,7 +162,8 @@ impl WebSession {
             control_items,
         };
         let lease = PendingResponseLease::new(self, counts, None);
-        let body = Bytes::from_owner(OwnedBatchBody::new(body.freeze(), Arc::clone(&lease)));
+        let body = single_body.unwrap_or_else(|| multi_body.freeze());
+        let body = Bytes::from_owner(OwnedBatchBody::new(body, Arc::clone(&lease)));
         Ok(DownBatch {
             body,
             lease,

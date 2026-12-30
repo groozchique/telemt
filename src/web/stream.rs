@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::futures::OwnedNotified;
 
-use crate::web::session::{StreamIdentity, WebSession};
+use crate::web::session::{StreamIdentity, WebSession, WritePoll};
 
 /// Async byte stream that maps one WEB stream identifier onto carrier frames.
 pub(crate) struct WebLogicalStream {
@@ -43,10 +43,16 @@ impl AsyncWrite for WebLogicalStream {
         cx: &mut Context<'_>,
         input: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let result = self.session.poll_write(self.stream, cx, input);
-        if !result.is_pending() {
-            self.budget_wait = None;
-            return result;
+        match self.session.poll_write(self.stream, cx, input) {
+            WritePoll::Ready(result) => {
+                self.budget_wait = None;
+                return Poll::Ready(result);
+            }
+            WritePoll::PendingCredit => {
+                self.budget_wait = None;
+                return Poll::Pending;
+            }
+            WritePoll::PendingBudget => {}
         }
 
         // Register before retrying so a concurrent global-capacity release cannot be lost.
@@ -65,11 +71,15 @@ impl AsyncWrite for WebLogicalStream {
             self.budget_wait = None;
         }
         match self.session.poll_write(self.stream, cx, input) {
-            Poll::Ready(result) => {
+            WritePoll::Ready(result) => {
                 self.budget_wait = None;
                 Poll::Ready(result)
             }
-            Poll::Pending => Poll::Pending,
+            WritePoll::PendingCredit => {
+                self.budget_wait = None;
+                Poll::Pending
+            }
+            WritePoll::PendingBudget => Poll::Pending,
         }
     }
 
