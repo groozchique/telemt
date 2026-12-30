@@ -97,11 +97,11 @@ pub(super) fn canonical_u64_header<B>(request: &Request<B>, name: &'static str) 
         || value.is_empty()
         || value.starts_with('+')
         || (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
     {
         return None;
     }
-    let parsed = value.parse::<u64>().ok()?;
-    (parsed.to_string() == value).then_some(parsed)
+    value.parse::<u64>().ok()
 }
 
 /// Parses strict bridge negotiation metadata without trusting it for authentication.

@@ -327,8 +327,9 @@ async fn empty_long_poll_cannot_steal_the_reserved_head_body_capacity() {
             .unwrap();
         tails.push((client, cancel, task));
     }
+    let expected_body_bytes = frame::encode(FrameType::Pong, 0, &[]).len() * 2;
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while used("body_bytes") != 64 {
+        while used("body_bytes") != expected_body_bytes {
             tokio::task::yield_now().await;
         }
     })

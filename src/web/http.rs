@@ -188,21 +188,26 @@ async fn handle_request(
         return generic_not_found();
     };
     let mut host_storage = [0u8; 253];
-    // Keep the header owner independent from the moved request on the legacy path.
-    let host_header = request.headers().get(header::HOST).cloned();
+    let host_overflow: String;
     let host = if config.web.allow_wildcard_hosts {
         let Some(host) = request::wildcard_request_host(&request, &mut host_storage) else {
             return generic_not_found();
         };
         host
     } else {
-        if canonical_request_host(&request).is_none() {
-            return generic_not_found();
-        }
-        let Some(value) = host_header.as_ref().and_then(|value| value.to_str().ok()) else {
+        let Some(canonical) = canonical_request_host(&request) else {
             return generic_not_found();
         };
-        value.strip_suffix(":443").unwrap_or(value)
+        if canonical.len() <= host_storage.len() {
+            host_storage[..canonical.len()].copy_from_slice(canonical.as_bytes());
+            match std::str::from_utf8(&host_storage[..canonical.len()]) {
+                Ok(host) => host,
+                Err(_) => return generic_not_found(),
+            }
+        } else {
+            host_overflow = canonical.to_owned();
+            host_overflow.as_str()
+        }
     };
     let Some(vhost) = web_runtime.route(host).cloned() else {
         return generic_not_found();

@@ -26,6 +26,9 @@ use crate::web::trace::TraceRoute;
 
 // Codec buffers and fixed driver state are charged before HTTP 101 commits.
 const BASE_BUDGET_BYTES: usize = 132 * 1024;
+// Read up to one 32 KiB chunk per syscall and serve frame-bounded slices from memory
+// (paired with 32 KiB tungstenite READ_BUFFER_BYTES = 64 KiB total within BASE_BUDGET_BYTES).
+const WEBSOCKET_READ_BUFFER_BYTES: usize = 32 * 1024;
 const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// Accepted connection IO retains the process HTTP slot after an upgrade.
@@ -95,22 +98,27 @@ enum WebSocketReadState {
 }
 
 struct WebSocketReadBoundary {
-    buffered: Bytes,
+    buffered: Vec<u8>,
+    buffered_pos: usize,
+    buffered_len: usize,
     state: WebSocketReadState,
     fragmented_message: bool,
 }
 
 impl WebSocketReadBoundary {
     fn new(buffered: Bytes) -> Self {
+        let buffered_len = buffered.len();
         Self {
-            buffered,
+            buffered: buffered.to_vec(),
+            buffered_pos: 0,
+            buffered_len,
             state: Self::new_header(),
             fragmented_message: false,
         }
     }
 
     fn has_buffered(&self) -> bool {
-        !self.buffered.is_empty()
+        self.buffered_pos < self.buffered_len
     }
 
     fn fragmented_message(&self) -> bool {
@@ -130,8 +138,21 @@ impl WebSocketReadBoundary {
         requested.min(boundary)
     }
 
-    fn observe(&mut self, bytes: &[u8]) {
-        match &mut self.state {
+    fn take_buffered(&mut self, maximum: usize, dst: &mut ReadBuf<'_>) {
+        let available = maximum.min(self.buffered_len - self.buffered_pos);
+        let end = self.buffered_pos + available;
+        let slice = &self.buffered[self.buffered_pos..end];
+        Self::observe_state(&mut self.state, &mut self.fragmented_message, slice);
+        dst.put_slice(slice);
+        self.buffered_pos = end;
+        if self.buffered_pos == self.buffered_len {
+            self.buffered_pos = 0;
+            self.buffered_len = 0;
+        }
+    }
+
+    fn observe_state(state: &mut WebSocketReadState, fragmented_message: &mut bool, bytes: &[u8]) {
+        match state {
             WebSocketReadState::Header {
                 bytes: header,
                 filled,
@@ -152,8 +173,8 @@ impl WebSocketReadBoundary {
                 if *filled == *target {
                     let finished = header[0] & 0x80 != 0;
                     match header[0] & 0x0f {
-                        0 if finished => self.fragmented_message = false,
-                        1 | 2 if !finished => self.fragmented_message = true,
+                        0 if finished => *fragmented_message = false,
+                        1 | 2 if !finished => *fragmented_message = true,
                         _ => {}
                     }
                     let payload = match header[1] & 0x7f {
@@ -166,7 +187,7 @@ impl WebSocketReadBoundary {
                         .unwrap_or(usize::MAX),
                         _ => unreachable!(),
                     };
-                    self.state = if payload == 0 {
+                    *state = if payload == 0 {
                         Self::new_header()
                     } else {
                         WebSocketReadState::Payload { remaining: payload }
@@ -177,7 +198,7 @@ impl WebSocketReadBoundary {
                 debug_assert!(bytes.len() <= *remaining);
                 *remaining -= bytes.len();
                 if *remaining == 0 {
-                    self.state = Self::new_header();
+                    *state = Self::new_header();
                 }
             }
         }
@@ -206,26 +227,28 @@ impl AsyncRead for ConnectionIo {
         if maximum == 0 {
             return Poll::Ready(Ok(()));
         }
-        if !boundary.buffered.is_empty() {
-            let bytes = boundary
-                .buffered
-                .split_to(maximum.min(boundary.buffered.len()));
-            boundary.observe(&bytes);
-            buffer.put_slice(&bytes);
+        if boundary.has_buffered() {
+            boundary.take_buffered(maximum, buffer);
             return Poll::Ready(Ok(()));
         }
-        let unfilled = buffer.initialize_unfilled_to(maximum);
-        let mut limited = ReadBuf::new(unfilled);
-        match Pin::new(&mut this.stream).poll_read(context, &mut limited) {
-            Poll::Ready(Ok(())) => {
-                let filled = limited.filled().len();
-                boundary.observe(limited.filled());
-                buffer.advance(filled);
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
+        if boundary.buffered.len() < WEBSOCKET_READ_BUFFER_BYTES {
+            boundary.buffered.resize(WEBSOCKET_READ_BUFFER_BYTES, 0);
         }
+        let read = {
+            let mut read_buf = ReadBuf::new(&mut boundary.buffered[..WEBSOCKET_READ_BUFFER_BYTES]);
+            match Pin::new(&mut this.stream).poll_read(context, &mut read_buf) {
+                Poll::Ready(Ok(())) => read_buf.filled().len(),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        };
+        if read == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        boundary.buffered_pos = 0;
+        boundary.buffered_len = read;
+        boundary.take_buffered(maximum, buffer);
+        Poll::Ready(Ok(()))
     }
 }
 

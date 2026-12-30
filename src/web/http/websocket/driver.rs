@@ -17,7 +17,9 @@ use crate::web::session::{
 };
 use crate::web::trace::{TraceDirection, TraceWebSocketContext};
 
-const READ_BUFFER_BYTES: usize = 64 * 1024;
+// Split 64 KiB read buffering evenly with ConnectionIo::WEBSOCKET_READ_BUFFER_BYTES
+// so total fixed codec + connection read buffering stays within BASE_BUDGET_BYTES.
+const READ_BUFFER_BYTES: usize = 32 * 1024;
 const WRITE_BUFFER_BYTES: usize = 64 * 1024;
 
 // Cancellation-safe message I/O and budget retries remain separate from carrier loops.

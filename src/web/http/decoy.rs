@@ -96,9 +96,19 @@ fn static_entry<B>(
     route: Option<&str>,
     status: StatusCode,
 ) -> HttpResponse {
-    let fallback = format!("/{}", site.index);
-    let not_found = site.assets.contains_key("/404.html").then_some("/404.html");
-    let route = route.or(not_found).unwrap_or(&fallback);
+    let not_found = if route.is_none() && site.assets.contains_key("/404.html") {
+        Some("/404.html")
+    } else {
+        None
+    };
+    let fallback;
+    let route = match route.or(not_found) {
+        Some(route) => route,
+        None => {
+            fallback = format!("/{}", site.index);
+            fallback.as_str()
+        }
+    };
     let Some(asset) = site.assets.get(route) else {
         return generic_not_found();
     };

@@ -119,12 +119,14 @@ pub(super) async fn collect_body(
     allow_empty: bool,
 ) -> Result<CollectedBody, CollectBodyError> {
     let request_deadline = super::request_deadline(&request);
-    let exceeds_limit = request.body().size_hint().lower() > limit as u64
-        || request
-            .body()
-            .size_hint()
-            .upper()
-            .is_some_and(|upper| upper > limit as u64);
+    let size_hint = request.body().size_hint();
+    let exceeds_limit = size_hint.lower() > limit as u64
+        || size_hint.upper().is_some_and(|upper| upper > limit as u64);
+    let reserved_bytes = size_hint
+        .upper()
+        .and_then(|upper| usize::try_from(upper).ok())
+        .map_or(limit, |upper| upper.min(limit))
+        .max(1);
     let (parts, body) = request.into_parts();
     if exceeds_limit {
         return Err(CollectBodyError::Invalid(Request::from_parts(
@@ -132,7 +134,7 @@ pub(super) async fn collect_body(
             Empty::new(),
         )));
     }
-    let Some((reader_budget, body_budget)) = runtime.try_body_budget(limit) else {
+    let Some((reader_budget, mut body_budget)) = runtime.try_body_budget(reserved_bytes) else {
         return Err(CollectBodyError::Limit);
     };
     let _deadline_lease = match request_deadline {
@@ -153,6 +155,10 @@ pub(super) async fn collect_body(
         }
     };
     drop(reader_budget);
+    let excess = body_budget.num_permits().saturating_sub(body.len().max(1));
+    if excess > 0 {
+        drop(body_budget.split(excess));
+    }
     let request = Request::from_parts(parts, Empty::new());
     if !allow_empty && body.is_empty() {
         return Err(CollectBodyError::Invalid(request));
