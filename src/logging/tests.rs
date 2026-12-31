@@ -99,3 +99,37 @@ fn test_syslog_priority_for_level_mapping() {
         libc::LOG_DEBUG
     );
 }
+
+#[test]
+fn test_non_blocking_writer_flushes_on_guard_drop() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let (mut writer, guard) = build_non_blocking_writer(SharedBuf(sink.clone()));
+    writer.write_all(b"hello stderr\n").unwrap();
+    drop(writer);
+    drop(guard);
+
+    assert_eq!(sink.lock().unwrap().as_slice(), b"hello stderr\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sanitize_syslog_c_message_replaces_nul_bytes() {
+    let cleaned = sanitize_syslog_c_message("before\0after");
+    assert_eq!(cleaned.to_str().unwrap(), "before after");
+}

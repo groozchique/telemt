@@ -81,8 +81,11 @@ pub struct LoggingOptions {
     pub strict_runtime_paths: bool,
 }
 
-/// Guard that must be held to keep file logging active.
-/// When dropped, flushes and closes log files.
+/// Bounded line buffer for non-blocking stderr logging so slow log drivers never stall Tokio workers.
+const NON_BLOCKING_STDERR_BUFFERED_LINES: usize = 4096;
+
+/// Guard that must be held to keep background logging active.
+/// When dropped, flushes buffered log lines and closes log outputs.
 pub struct LoggingGuard {
     _guard: Option<tracing_appender::non_blocking::WorkerGuard>,
 }
@@ -92,16 +95,26 @@ impl LoggingGuard {
         Self { _guard: guard }
     }
 
-    /// Creates a no-op guard for stderr/syslog logging.
+    /// Creates a no-op guard for synchronous destinations.
     pub fn noop() -> Self {
         Self { _guard: None }
     }
 }
 
+fn build_non_blocking_writer<W: std::io::Write + Send + 'static>(
+    writer: W,
+) -> (tracing_appender::non_blocking::NonBlocking, LoggingGuard) {
+    let (non_blocking, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(NON_BLOCKING_STDERR_BUFFERED_LINES)
+        .lossy(true)
+        .finish(writer);
+    (non_blocking, LoggingGuard::new(Some(guard)))
+}
+
 /// Initialize the tracing subscriber with the specified options.
 ///
 /// Returns a reload handle for dynamic log level changes and a guard
-/// that must be kept alive for file logging.
+/// that must be kept alive for background logging.
 pub fn init_logging(
     opts: &LoggingOptions,
     initial_filter: &str,
@@ -113,16 +126,18 @@ pub fn init_logging(
 
     match &opts.destination {
         LogDestination::Stderr => {
+            let (non_blocking, guard) = build_non_blocking_writer(std::io::stderr());
             let fmt_layer = fmt::Layer::default()
                 .with_ansi(!opts.disable_colors)
-                .with_target(true);
+                .with_target(true)
+                .with_writer(non_blocking);
 
             tracing_subscriber::registry()
                 .with(filter_layer)
                 .with(fmt_layer)
                 .init();
 
-            (filter_handle, LoggingGuard::noop())
+            (filter_handle, guard)
         }
 
         #[cfg(unix)]
@@ -198,6 +213,16 @@ fn syslog_priority_for_level(level: &tracing::Level) -> libc::c_int {
 }
 
 #[cfg(unix)]
+fn sanitize_syslog_c_message(msg: &str) -> std::ffi::CString {
+    if msg.contains('\0') {
+        let cleaned = msg.replace('\0', " ");
+        std::ffi::CString::new(cleaned).expect("NUL bytes already replaced")
+    } else {
+        std::ffi::CString::new(msg).expect("checked no interior NUL bytes")
+    }
+}
+
+#[cfg(unix)]
 impl std::io::Write for SyslogWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let msg = String::from_utf8_lossy(buf);
@@ -207,8 +232,7 @@ impl std::io::Write for SyslogWriter {
             return Ok(buf.len());
         }
 
-        let c_msg = std::ffi::CString::new(msg.as_bytes())
-            .unwrap_or_else(|_| std::ffi::CString::new("(invalid utf8)").unwrap());
+        let c_msg = sanitize_syslog_c_message(msg);
 
         unsafe {
             libc::syslog(

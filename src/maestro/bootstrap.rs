@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tracing::{info, warn};
-use tracing_subscriber::{EnvFilter, fmt, prelude::*, reload as tracing_reload};
 
 use crate::config::{LogLevel, ProxyConfig};
 use crate::startup::{COMPONENT_CONFIG_LOAD, COMPONENT_TRACING_INIT, StartupTracker};
@@ -33,7 +32,7 @@ pub(super) struct BootstrapState {
     pub(super) effective_log_level: LogLevel,
     /// Process-owned dynamic tracing filter.
     pub(super) runtime_log_filter: runtime_tasks::RuntimeLogFilter,
-    /// Keeps the file logging worker alive until process shutdown.
+    /// Keeps the background logging worker alive until process shutdown.
     pub(super) logging_guard: Option<crate::logging::LoggingGuard>,
 }
 
@@ -262,43 +261,13 @@ pub(super) async fn bootstrap(
         )
         .await;
 
-    let (filter_handle, logging_guard) = match log_destination {
-        crate::logging::LogDestination::Stderr => {
-            let (filter_layer, filter_handle) =
-                tracing_reload::Layer::new(EnvFilter::new(&initial_filter_spec));
-            let fmt_layer = if config.general.disable_colors {
-                fmt::Layer::default().with_ansi(false)
-            } else {
-                fmt::Layer::default().with_ansi(true)
-            };
-            tracing_subscriber::registry()
-                .with(filter_layer)
-                .with(fmt_layer)
-                .init();
-            (filter_handle, None)
-        }
-        #[cfg(unix)]
-        crate::logging::LogDestination::Syslog => {
-            let logging_opts = crate::logging::LoggingOptions {
-                destination: log_destination,
-                disable_colors: true,
-                strict_runtime_paths,
-            };
-            let (filter_handle, guard) =
-                crate::logging::init_logging(&logging_opts, &initial_filter_spec);
-            (filter_handle, Some(guard))
-        }
-        crate::logging::LogDestination::File { .. } => {
-            let logging_opts = crate::logging::LoggingOptions {
-                destination: log_destination,
-                disable_colors: true,
-                strict_runtime_paths,
-            };
-            let (filter_handle, guard) =
-                crate::logging::init_logging(&logging_opts, &initial_filter_spec);
-            (filter_handle, Some(guard))
-        }
+    let logging_opts = crate::logging::LoggingOptions {
+        destination: log_destination,
+        disable_colors: config.general.disable_colors,
+        strict_runtime_paths,
     };
+    let (filter_handle, guard) = crate::logging::init_logging(&logging_opts, &initial_filter_spec);
+    let logging_guard = Some(guard);
     let runtime_log_filter = runtime_tasks::RuntimeLogFilter::new(filter_handle);
 
     startup_tracker
