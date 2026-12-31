@@ -241,7 +241,6 @@ pub(super) async fn prepare_runtime(
         rng.clone(),
         ip_tracker.clone(),
         beobachten.clone(),
-        me_pool.clone(),
         shared_state.clone(),
         me_ready_tx.clone(),
         runtime_task_scope.clone(),

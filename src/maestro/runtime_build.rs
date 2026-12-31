@@ -194,7 +194,6 @@ pub(crate) async fn prepare_runtime(
         rng.clone(),
         ip_tracker.clone(),
         beobachten.clone(),
-        me_pool.clone(),
         proxy_shared.clone(),
         me_ready_tx.clone(),
         task_scope.clone(),

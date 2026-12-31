@@ -294,17 +294,74 @@ pub async fn fetch_proxy_config_via_upstream(
 mod cycle;
 use cycle::run_update_cycle;
 
+fn apply_me_runtime_policies(pool: &MePool, cfg: &ProxyConfig) {
+    pool.update_runtime_transport_policy(
+        cfg.general.me_socks_kdf_policy,
+        cfg.general.me_route_backpressure_enabled,
+        cfg.general.me_route_fairshare_enabled,
+        cfg.general.me_route_backpressure_base_timeout_ms,
+        cfg.general.me_route_backpressure_high_timeout_ms,
+        cfg.general.me_route_backpressure_high_watermark_pct,
+        cfg.general.me_reader_route_data_wait_ms,
+    );
+    pool.update_runtime_reinit_policy(
+        cfg.general.hardswap,
+        cfg.general.me_pool_drain_ttl_secs,
+        cfg.general.me_instadrain,
+        cfg.general.me_pool_drain_threshold,
+        cfg.general.me_pool_drain_soft_evict_enabled,
+        cfg.general.me_pool_drain_soft_evict_grace_secs,
+        cfg.general.me_pool_drain_soft_evict_per_writer,
+        cfg.general.me_pool_drain_soft_evict_budget_per_core,
+        cfg.general.me_pool_drain_soft_evict_cooldown_ms,
+        cfg.general.effective_me_pool_force_close_secs(),
+        cfg.general.me_pool_min_fresh_ratio,
+        cfg.general.me_hardswap_warmup_delay_min_ms,
+        cfg.general.me_hardswap_warmup_delay_max_ms,
+        cfg.general.me_hardswap_warmup_extra_passes,
+        cfg.general.me_hardswap_warmup_pass_backoff_base_ms,
+        cfg.general.me_bind_stale_mode,
+        cfg.general.me_bind_stale_ttl_secs,
+        cfg.general.me_secret_atomic_snapshot,
+        cfg.general.me_deterministic_writer_sort,
+        cfg.general.me_writer_pick_mode,
+        cfg.general.me_writer_pick_sample_size,
+        cfg.general.me_single_endpoint_shadow_writers,
+        cfg.general.me_single_endpoint_outage_mode_enabled,
+        cfg.general.me_single_endpoint_outage_disable_quarantine,
+        cfg.general.me_single_endpoint_outage_backoff_min_ms,
+        cfg.general.me_single_endpoint_outage_backoff_max_ms,
+        cfg.general.me_single_endpoint_shadow_rotate_every_secs,
+        cfg.general.me_floor_mode,
+        cfg.general.me_adaptive_floor_idle_secs,
+        cfg.general.me_adaptive_floor_min_writers_single_endpoint,
+        cfg.general.me_adaptive_floor_min_writers_multi_endpoint,
+        cfg.general.me_adaptive_floor_recover_grace_secs,
+        cfg.general.me_adaptive_floor_writers_per_core_total,
+        cfg.general.me_adaptive_floor_cpu_cores_override,
+        cfg.general
+            .me_adaptive_floor_max_extra_writers_single_per_core,
+        cfg.general
+            .me_adaptive_floor_max_extra_writers_multi_per_core,
+        cfg.general.me_adaptive_floor_max_active_writers_per_core,
+        cfg.general.me_adaptive_floor_max_warm_writers_per_core,
+        cfg.general.me_adaptive_floor_max_active_writers_global,
+        cfg.general.me_adaptive_floor_max_warm_writers_global,
+        cfg.general.me_health_interval_ms_unhealthy,
+        cfg.general.me_health_interval_ms_healthy,
+        cfg.general.me_warn_rate_limit_ms,
+    );
+}
+
 pub async fn me_config_updater(
     pool: Arc<MePool>,
     mut config_rx: watch::Receiver<Arc<ProxyConfig>>,
     reinit_tx: mpsc::Sender<MeReinitTrigger>,
 ) {
     let mut state = UpdaterState::default();
-    let mut update_every_secs = config_rx
-        .borrow()
-        .general
-        .effective_update_every_secs()
-        .max(1);
+    let initial_cfg = config_rx.borrow_and_update().clone();
+    apply_me_runtime_policies(&pool, initial_cfg.as_ref());
+    let mut update_every_secs = initial_cfg.general.effective_update_every_secs().max(1);
     let mut update_every = Duration::from_secs(update_every_secs);
     let mut next_tick = tokio::time::Instant::now() + update_every;
     info!(update_every_secs, "ME config updater started");
@@ -334,52 +391,8 @@ pub async fn me_config_updater(
                     warn!("ME config updater stopped: config channel closed");
                     break;
                 }
-                let cfg = config_rx.borrow().clone();
-                pool.update_runtime_reinit_policy(
-                    cfg.general.hardswap,
-                    cfg.general.me_pool_drain_ttl_secs,
-                    cfg.general.me_instadrain,
-                    cfg.general.me_pool_drain_threshold,
-                    cfg.general.me_pool_drain_soft_evict_enabled,
-                    cfg.general.me_pool_drain_soft_evict_grace_secs,
-                    cfg.general.me_pool_drain_soft_evict_per_writer,
-                    cfg.general.me_pool_drain_soft_evict_budget_per_core,
-                    cfg.general.me_pool_drain_soft_evict_cooldown_ms,
-                    cfg.general.effective_me_pool_force_close_secs(),
-                    cfg.general.me_pool_min_fresh_ratio,
-                    cfg.general.me_hardswap_warmup_delay_min_ms,
-                    cfg.general.me_hardswap_warmup_delay_max_ms,
-                    cfg.general.me_hardswap_warmup_extra_passes,
-                    cfg.general.me_hardswap_warmup_pass_backoff_base_ms,
-                    cfg.general.me_bind_stale_mode,
-                    cfg.general.me_bind_stale_ttl_secs,
-                    cfg.general.me_secret_atomic_snapshot,
-                    cfg.general.me_deterministic_writer_sort,
-                    cfg.general.me_writer_pick_mode,
-                    cfg.general.me_writer_pick_sample_size,
-                    cfg.general.me_single_endpoint_shadow_writers,
-                    cfg.general.me_single_endpoint_outage_mode_enabled,
-                    cfg.general.me_single_endpoint_outage_disable_quarantine,
-                    cfg.general.me_single_endpoint_outage_backoff_min_ms,
-                    cfg.general.me_single_endpoint_outage_backoff_max_ms,
-                    cfg.general.me_single_endpoint_shadow_rotate_every_secs,
-                    cfg.general.me_floor_mode,
-                    cfg.general.me_adaptive_floor_idle_secs,
-                    cfg.general.me_adaptive_floor_min_writers_single_endpoint,
-                    cfg.general.me_adaptive_floor_min_writers_multi_endpoint,
-                    cfg.general.me_adaptive_floor_recover_grace_secs,
-                    cfg.general.me_adaptive_floor_writers_per_core_total,
-                    cfg.general.me_adaptive_floor_cpu_cores_override,
-                    cfg.general.me_adaptive_floor_max_extra_writers_single_per_core,
-                    cfg.general.me_adaptive_floor_max_extra_writers_multi_per_core,
-                    cfg.general.me_adaptive_floor_max_active_writers_per_core,
-                    cfg.general.me_adaptive_floor_max_warm_writers_per_core,
-                    cfg.general.me_adaptive_floor_max_active_writers_global,
-                    cfg.general.me_adaptive_floor_max_warm_writers_global,
-                    cfg.general.me_health_interval_ms_unhealthy,
-                    cfg.general.me_health_interval_ms_healthy,
-                    cfg.general.me_warn_rate_limit_ms,
-                );
+                let cfg = config_rx.borrow_and_update().clone();
+                apply_me_runtime_policies(&pool, cfg.as_ref());
                 let new_secs = cfg.general.effective_update_every_secs().max(1);
                 if new_secs == update_every_secs {
                     continue;
@@ -439,5 +452,91 @@ mod tests {
         assert_eq!(res.0, 4);
         assert_eq!(res.1, "91.108.4.195".parse::<IpAddr>().unwrap());
         assert_eq!(res.2, 8888);
+    }
+
+    #[tokio::test]
+    async fn me_config_updater_applies_transport_policy_on_startup_and_reload() {
+        use crate::config::MeSocksKdfPolicy;
+        use std::sync::atomic::Ordering;
+
+        let pool = crate::transport::middle_proxy::pool_writer_security_tests::make_pool().await;
+        pool.update_runtime_transport_policy(
+            MeSocksKdfPolicy::Strict,
+            false,
+            false,
+            25,
+            120,
+            80,
+            2,
+        );
+
+        // Simulate a reload that happened while direct-first ME bootstrap was still running.
+        let mut pre_start_reload = ProxyConfig::default();
+        pre_start_reload.general.me_route_backpressure_enabled = true;
+        pre_start_reload.general.me_route_fairshare_enabled = true;
+        pre_start_reload.general.me_socks_kdf_policy = MeSocksKdfPolicy::Compat;
+        pre_start_reload.general.me_reader_route_data_wait_ms = 9;
+
+        let (cfg_tx, cfg_rx) = watch::channel(Arc::new(pre_start_reload.clone()));
+        let (reinit_tx, _reinit_rx) = mpsc::channel(4);
+        let updater = tokio::spawn(me_config_updater(pool.clone(), cfg_rx, reinit_tx));
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !pool
+                .transport_policy
+                .me_route_backpressure_enabled
+                .load(Ordering::Relaxed)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("startup sync must apply latest transport policy");
+        assert!(
+            pool.transport_policy
+                .me_route_fairshare_enabled
+                .load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            pool.transport_policy
+                .me_reader_route_data_wait_ms
+                .load(Ordering::Relaxed),
+            9
+        );
+
+        // Live hot-reload after startup must also propagate to MePool.
+        let mut hot_reload = pre_start_reload;
+        hot_reload.general.me_route_backpressure_enabled = false;
+        hot_reload.general.me_route_fairshare_enabled = false;
+        hot_reload.general.me_reader_route_data_wait_ms = 17;
+        cfg_tx.send(Arc::new(hot_reload)).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pool
+                .transport_policy
+                .me_reader_route_data_wait_ms
+                .load(Ordering::Relaxed)
+                != 17
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("hot-reload must update MePool transport policy");
+        assert!(
+            !pool
+                .transport_policy
+                .me_route_backpressure_enabled
+                .load(Ordering::Relaxed)
+        );
+        assert!(
+            !pool
+                .transport_policy
+                .me_route_fairshare_enabled
+                .load(Ordering::Relaxed)
+        );
+
+        drop(cfg_tx);
+        updater.await.unwrap();
     }
 }
